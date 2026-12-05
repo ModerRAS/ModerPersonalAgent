@@ -37,6 +37,8 @@
 - `POST /agents/{id}/archive`
 - `GET /agents/{id}/versions`
 - `POST /agents/{id}/versions` 追加不可变版本并切换当前版本。
+- `POST /agents/{id}/delegations`
+- `GET /agents/{id}/messages` 只返回该 Agent 发出或收到的 Agent 消息，不返回它的对话历史。
 
 创建 Agent 时可以省略 `model_profile_id`，此时使用名为 `default` 的模型配置。`agent_type` 默认 `specialist`。
 
@@ -123,4 +125,12 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 批准后把审批标为 approved 并写入 `consumed_at`，然后执行原来的工具调用，再继续这次 Run 的模型循环。拒绝或过期把 Run 标为 failed，不调用处理函数。重复决定返回 409。当前没有登录，决定者记为 `local-operator`。
 
-Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。
+## Delegation
+
+`POST /agents/{id}/delegations` 的请求包含 `agent_name`、`instruction` 和可选的 `idempotency_key`。发起方必须是启用中的 Router 或专业 Agent。目标必须是唯一的启用中专业或临时 Agent。新建成功返回 201。相同幂等键再次提交返回 200，`replayed` 为 true，并且不会再执行。
+
+响应包含 `request`、`reply`、`receiver_run`、`target_name` 和 `replayed`。`receiver_run.fork_type` 为 `delegation`，`trigger_type` 为 `agent`。直接通过 HTTP 发起时没有父 Run，`parent_run_id` 为空。目标的原有对话不会出现在回复或新 Thread 里。
+
+内置工具 `delegate` 接受 `agent_name`、`instruction` 和可选的 `idempotency_key`。它由当前 Run 的 Agent 发起。委派中的 Run 再次调用时失败，并且不会创建下一层对话。目标 Run 为 unknown 时，这次工具调用和当前 Run 也标为 unknown，不自动重试。目标仍在 waiting 时，工具结果只包含状态 `waiting`，不包含对方历史。
+
+Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，`/tool delegate 名字 指令` 调用委派。其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。

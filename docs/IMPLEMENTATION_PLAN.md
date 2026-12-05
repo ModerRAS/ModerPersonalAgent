@@ -46,11 +46,11 @@ P2-03 把每个步骤实现成任务私有 Thread 上的一次 Agent Run，按�
 
 | ID | 标题 | 依赖 | 状态 |
 | --- | --- | --- | --- |
-| P3-01 | Router、专业 Agent、临时 Agent 的调度规则 | P1-01 | TODO |
-| P3-02 | Agent Message Bus 与 Delegation | P3-01, P0-04 | TODO |
+| P3-01 | Router、专业 Agent、临时 Agent 的调度规则 | P1-01 | DONE |
+| P3-02 | Agent Message Bus 与 Delegation | P3-01, P0-04 | DONE |
 | P3-03 | 并发池与产物共享边界 | P3-02 | TODO |
 
-数据表已经存在。没有消息投递器。
+P3-01 和 P3-02 允许 Router 与专业 Agent 把一条指令委派给一个启用中的专业或临时 Agent。临时 Agent 不能发起。不能委派给自己或 Router。同名 Agent 多于一个时拒绝。目标在新的私有 Thread 上运行，只看到指令，调用方只收到回复文本。委派中的 Run 不能再委派。相同幂等键直接返回原结果。目标结果为 unknown 时不自动重试。P3-03 的产物共享还没有实现；Run 的全局和单 Agent 并发上限已经在运行。
 
 ## Phase 4：记忆与上下文
 

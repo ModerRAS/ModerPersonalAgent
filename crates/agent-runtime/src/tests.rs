@@ -7,10 +7,11 @@ use personal_agent_common::{now_ms, AgentStatus, AppError, Clock, RunStatus, Uui
 use personal_agent_database::repo::{
     create_task, ensure_builtin_tools, ensure_defaults, get_agent, get_model_profile_by_name,
     insert_agent, insert_message, insert_model_request, insert_run, insert_snapshot, insert_thread,
-    insert_tool, list_messages, list_running_tasks, list_runs, list_runs_for_task, list_tool_calls,
-    recover_incomplete_runs, set_agent_status, transition_run, transition_step, transition_task,
-    NewAgent, NewMessage, NewModelRequest, NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread,
-    NewTool, SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
+    insert_tool, list_agent_messages, list_messages, list_running_tasks, list_runs,
+    list_runs_for_task, list_threads, list_tool_calls, recover_incomplete_runs, set_agent_status,
+    transition_run, transition_step, transition_task, NewAgent, NewMessage, NewModelRequest,
+    NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread, NewTool, SeedDefaults, Transition,
+    DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
 };
 use personal_agent_database::{Database, DatabaseSettings};
 use personal_agent_model::{
@@ -18,7 +19,7 @@ use personal_agent_model::{
 };
 use tokio::sync::Notify;
 
-use crate::{AgentRuntime, HandleMessage, RuntimeConfig, TaskSpec, TaskStepSpec};
+use crate::{AgentRuntime, DelegationSpec, HandleMessage, RuntimeConfig, TaskSpec, TaskStepSpec};
 
 struct ScriptClock {
     values: std::sync::Mutex<Vec<i64>>,
@@ -1722,5 +1723,302 @@ async fn recovering_an_unknown_step_does_not_continue_the_task() {
     assert_eq!(task.status, RunStatus::Unknown);
     assert_eq!(steps[0].status, "unknown");
     assert!(provider.calls().is_empty());
+    shutdown(db, path).await;
+}
+
+async fn named_agent(db: &Database, name: &str, agent_type: &str) -> Uuid {
+    let profile = get_model_profile_by_name(db, DEFAULT_PROFILE_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    insert_agent(
+        db,
+        NewAgent {
+            name: name.into(),
+            description: String::new(),
+            agent_type: agent_type.into(),
+            system_prompt: "只根据用户消息回答。".into(),
+            model_profile_id: Some(profile.id),
+            is_system: false,
+            is_temporary: agent_type == "temporary",
+            created_by: "test".into(),
+            tool_permissions_json: "{}".into(),
+            skill_bindings_json: "[]".into(),
+            runtime_config_json: "{}".into(),
+            budget_config_json: "{}".into(),
+            now_ms: 1_700_000_000_000,
+        },
+    )
+    .await
+    .unwrap()
+    .id
+}
+
+fn fixed_runtime(db: Database, provider: Arc<MockProvider>) -> AgentRuntime {
+    runtime(
+        db,
+        provider,
+        Arc::new(ScriptClock {
+            values: std::sync::Mutex::new(vec![1_700_000_000_000]),
+        }),
+        config(),
+    )
+}
+
+async fn say(runtime: &AgentRuntime, thread_id: Uuid, content: &str) -> crate::RunOutcome {
+    runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: content.into(),
+            on_delta: None,
+            task_id: None,
+            task_step_id: None,
+        })
+        .await
+        .unwrap()
+}
+
+fn delegation(sender: Uuid, name: &str, instruction: &str, key: Option<&str>) -> DelegationSpec {
+    DelegationSpec {
+        sender_agent_id: sender,
+        sender_run_id: None,
+        agent_name: name.into(),
+        instruction: instruction.into(),
+        idempotency_key: key.map(str::to_string),
+    }
+}
+
+fn request_text(request: &personal_agent_model::ModelRequest) -> String {
+    request
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn delegation_hides_the_other_thread_and_returns_only_the_reply() {
+    let (db, path) = setup().await;
+    let specialist = seed(&db, 32_000).await;
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
+    let router = named_agent(&db, "总控", "router").await;
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = fixed_runtime(db.clone(), provider.clone());
+    let private_thread = thread(&db, specialist).await;
+    say(&runtime, private_thread, "机密编号").await;
+    let router_thread = thread(&db, router).await;
+    let outcome = say(&runtime, router_thread, "/tool delegate 研究 公开问题").await;
+    assert_eq!(outcome.run.status, RunStatus::Succeeded);
+    let assistant = outcome.assistant_message.unwrap().content;
+    assert!(assistant.contains("echo: 公开问题"), "{assistant}");
+    assert!(!assistant.contains("机密编号"), "{assistant}");
+
+    let private_messages = list_messages(&db, private_thread, 20, 0).await.unwrap();
+    assert!(private_messages
+        .iter()
+        .any(|message| message.content.contains("机密编号")));
+    assert!(private_messages
+        .iter()
+        .all(|message| !message.content.contains("公开问题")));
+
+    let child_threads = list_threads(&db, Some(specialist), 20, 0).await.unwrap();
+    let delegation_thread = child_threads
+        .iter()
+        .find(|item| item.id != private_thread)
+        .expect("委派应使用新的私有对话");
+    let child_messages = list_messages(&db, delegation_thread.id, 20, 0)
+        .await
+        .unwrap();
+    let child_text = child_messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(child_text.contains("公开问题"), "{child_text}");
+    assert!(!child_text.contains("机密编号"), "{child_text}");
+    let child_runs = list_runs(&db, Some(delegation_thread.id), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(child_runs.len(), 1);
+    assert_eq!(child_runs[0].fork_type, "delegation");
+    assert_eq!(child_runs[0].trigger_type, "agent");
+    assert_eq!(child_runs[0].parent_run_id, Some(outcome.run.id));
+
+    for request in provider.calls() {
+        let text = request_text(&request);
+        if text.contains("公开问题") {
+            assert!(!text.contains("机密编号"), "{text}");
+        }
+    }
+    let bus = list_agent_messages(&db, router, 20, 0).await.unwrap();
+    let bus_text = bus
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(bus_text.contains("公开问题"), "{bus_text}");
+    assert!(!bus_text.contains("机密编号"), "{bus_text}");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn delegation_rejects_self_router_temporary_and_nested_calls() {
+    let (db, path) = setup().await;
+    let specialist = seed(&db, 32_000).await;
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
+    let router = named_agent(&db, "总控", "router").await;
+    let other = named_agent(&db, "另一个", "specialist").await;
+    let temporary = named_agent(&db, "临时", "temporary").await;
+    let disabled = named_agent(&db, "停用", "specialist").await;
+    set_agent_status(&db, disabled, AgentStatus::Disabled, 1_700_000_000_001)
+        .await
+        .unwrap();
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = fixed_runtime(db.clone(), provider.clone());
+
+    let temporary_err = runtime
+        .delegate(delegation(temporary, "研究", "你好", None))
+        .await
+        .expect_err("临时 Agent 不能委派");
+    assert!(
+        temporary_err.to_string().contains("临时"),
+        "{temporary_err}"
+    );
+    let self_err = runtime
+        .delegate(delegation(router, "总控", "你好", None))
+        .await
+        .expect_err("不能委派给自己");
+    assert!(self_err.to_string().contains("自己"), "{self_err}");
+    let router_err = runtime
+        .delegate(delegation(specialist, "总控", "你好", None))
+        .await
+        .expect_err("不能委派给 Router");
+    assert!(router_err.to_string().contains("Router"), "{router_err}");
+    let missing = runtime
+        .delegate(delegation(router, "停用", "你好", None))
+        .await
+        .expect_err("停用的 Agent 不可用");
+    assert!(matches!(missing, AppError::NotFound { .. }), "{missing}");
+    assert!(provider.calls().is_empty());
+    assert!(list_threads(&db, Some(other), 10, 0)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let router_thread = thread(&db, router).await;
+    let outcome = say(
+        &runtime,
+        router_thread,
+        "/tool delegate 研究 /tool delegate 另一个 再问一次",
+    )
+    .await;
+    assert_eq!(outcome.run.status, RunStatus::Failed);
+    assert!(list_threads(&db, Some(other), 10, 0)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(
+        provider.calls().iter().all(|request| {
+            request
+                .messages
+                .iter()
+                .filter(|message| message.role == "user")
+                .all(|message| message.content != "再问一次")
+        }),
+        "嵌套委派不应把指令交给第三个 Agent"
+    );
+    assert_eq!(provider.calls().len(), 2);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn repeated_delegation_key_does_not_run_the_target_again() {
+    let (db, path) = setup().await;
+    seed(&db, 32_000).await;
+    let router = named_agent(&db, "总控", "router").await;
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = fixed_runtime(db.clone(), provider.clone());
+    let first = runtime
+        .delegate(delegation(router, "研究", "公开问题", Some("same-key")))
+        .await
+        .unwrap();
+    assert!(!first.replayed);
+    assert_eq!(
+        first.receiver_run.as_ref().unwrap().status,
+        RunStatus::Succeeded
+    );
+    assert_eq!(first.reply.as_ref().unwrap().content, "echo: 公开问题");
+    let calls = provider.calls().len();
+    let second = runtime
+        .delegate(delegation(router, "研究", "公开问题", Some("same-key")))
+        .await
+        .unwrap();
+    assert!(second.replayed);
+    assert_eq!(
+        second.receiver_run.as_ref().unwrap().id,
+        first.receiver_run.as_ref().unwrap().id
+    );
+    assert_eq!(provider.calls().len(), calls);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn unknown_delegation_is_not_retried() {
+    let (db, path) = setup().await;
+    let specialist = seed(&db, 32_000).await;
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
+    let router = named_agent(&db, "总控", "router").await;
+    let provider = Arc::new(MockProvider::from_fn(|request| {
+        let user = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        Box::pin(async move {
+            if user == "丢失" {
+                return Err(ModelError::ResponseLost {
+                    message: "连接在发出请求后中断".into(),
+                });
+            }
+            if let Some(rest) = user.strip_prefix("/tool delegate ") {
+                let (name, instruction) = rest.split_once(' ').unwrap_or((rest, ""));
+                return Ok(ModelResponse {
+                    output: ModelOutput::ToolCalls(vec![ToolCallRequest {
+                        id: "mock-tool".into(),
+                        name: "delegate".into(),
+                        arguments_json: serde_json::json!({
+                            "agent_name": name,
+                            "instruction": instruction,
+                        })
+                        .to_string(),
+                    }]),
+                    usage: TokenUsage {
+                        input_tokens: 1,
+                        output_tokens: 1,
+                        cached_tokens: 0,
+                        reasoning_tokens: 0,
+                    },
+                    provider_request_id: Some("mock".into()),
+                });
+            }
+            text_response(&format!("echo: {user}"))
+        })
+    }));
+    let runtime = fixed_runtime(db.clone(), provider.clone());
+    let router_thread = thread(&db, router).await;
+    let outcome = say(&runtime, router_thread, "/tool delegate 研究 丢失").await;
+    assert_eq!(outcome.run.status, RunStatus::Unknown);
+    assert_eq!(provider.calls().len(), 2);
+    let threads = list_threads(&db, Some(specialist), 10, 0).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    let child = list_runs(&db, Some(threads[0].id), 10, 0).await.unwrap();
+    assert_eq!(child[0].status, RunStatus::Unknown);
+    let bus = list_agent_messages(&db, router, 10, 0).await.unwrap();
+    assert_eq!(bus.len(), 1);
+    assert_eq!(bus[0].status, "pending");
+    assert_eq!(bus[0].message_type, "delegation");
     shutdown(db, path).await;
 }

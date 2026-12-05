@@ -1038,3 +1038,156 @@ async fn approval_requires_the_same_payload_hash_before_echo_runs() {
     assert_eq!(calls[0]["status"], "succeeded");
     assert_eq!(calls[0]["result_json"], r#"{"text":"审批"}"#);
 }
+
+#[tokio::test]
+async fn delegation_keeps_each_agents_history_private() {
+    let server = Server::spawn(0);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let (status, agents, _) = send(&client, "GET", &format!("{base}/agents"), None).await;
+    assert_eq!(status, StatusCode::OK, "{agents}\n{}", server.logs());
+    let router_id = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["agent_type"] == "router")
+        .and_then(|agent| agent["id"].as_str())
+        .unwrap()
+        .to_string();
+    let (status, specialist, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({
+            "name": "研究",
+            "system_prompt": "只回答用户。"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{specialist}\n{}",
+        server.logs()
+    );
+    let specialist_id = specialist["id"].as_str().unwrap();
+    let (status, private_thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({ "agent_id": specialist_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{private_thread}");
+    let private_thread_id = private_thread["id"].as_str().unwrap();
+    let (status, secret, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{private_thread_id}/messages"),
+        Some(json!({ "content": "机密编号" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{secret}\n{}", server.logs());
+    assert_eq!(secret["run"]["status"], "succeeded");
+
+    let (status, missing, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents/{router_id}/delegations"),
+        Some(json!({
+            "agent_name": "不存在",
+            "instruction": "公开问题"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "{missing}\n{}",
+        server.logs()
+    );
+
+    let (status, created, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents/{router_id}/delegations"),
+        Some(json!({
+            "agent_name": "研究",
+            "instruction": "公开问题",
+            "idempotency_key": "e2e-delegation"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}\n{}", server.logs());
+    assert_eq!(created["replayed"], false);
+    assert_eq!(created["reply"]["content"], "echo: 公开问题");
+    assert_eq!(created["receiver_run"]["status"], "succeeded");
+    assert_eq!(created["receiver_run"]["fork_type"], "delegation");
+    assert_eq!(created["receiver_run"]["trigger_type"], "agent");
+    assert!(created["receiver_run"]["parent_run_id"].is_null());
+    let receiver_run_id = created["receiver_run"]["id"].as_str().unwrap().to_string();
+    let receiver_thread_id = created["receiver_run"]["thread_id"].as_str().unwrap();
+    assert_ne!(receiver_thread_id, private_thread_id);
+
+    let (status, private_messages, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/threads/{private_thread_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{private_messages}");
+    let private_text = private_messages.to_string();
+    assert!(private_text.contains("机密编号"), "{private_text}");
+    assert!(!private_text.contains("公开问题"), "{private_text}");
+
+    let (status, shared, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/threads/{receiver_thread_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    let shared_text = shared.to_string();
+    assert!(shared_text.contains("公开问题"), "{shared_text}");
+    assert!(shared_text.contains("echo: 公开问题"), "{shared_text}");
+    assert!(!shared_text.contains("机密编号"), "{shared_text}");
+
+    let (status, replayed, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents/{router_id}/delegations"),
+        Some(json!({
+            "agent_name": "研究",
+            "instruction": "公开问题",
+            "idempotency_key": "e2e-delegation"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replayed}\n{}", server.logs());
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["receiver_run"]["id"], receiver_run_id);
+    let (status, shared_again, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/threads/{receiver_thread_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shared_again}");
+    assert_eq!(shared_again.as_array().unwrap().len(), 2);
+
+    let (status, bus, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/agents/{router_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bus}");
+    let bus_text = bus.to_string();
+    assert!(bus_text.contains("公开问题"), "{bus_text}");
+    assert!(!bus_text.contains("机密编号"), "{bus_text}");
+}

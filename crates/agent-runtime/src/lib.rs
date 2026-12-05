@@ -1,7 +1,8 @@
 //! Agent Runtime 执行一次 Run：构建上下文、调用模型、经 Tool Gateway 执行工具，并保存原始历史。
-//! 反思和 Worker 不在这一轮实现。未注册或被拒绝的工具不会执行。
+//! 委派会为对方新建私有对话，只把回复交还调用方。反思和 Worker 仍未实现。
 
 mod context;
+mod delegation;
 mod gate;
 mod tasks;
 mod tools;
@@ -34,6 +35,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 pub use context::{build_context, HistoryItem, BUILDER_VERSION};
+pub use delegation::{DelegationSpec, DelegationView};
 pub use tasks::{TaskSpec, TaskStepSpec, TaskView};
 
 use gate::Gate;
@@ -196,6 +198,14 @@ impl AgentRuntime {
             },
         )
         .await?;
+        let delegated = delegation::delegation_parent(&thread.metadata_json);
+        let (parent_run_id, fork_type, trigger_type) = if let Some(parent) = delegated {
+            (parent, "delegation", "agent")
+        } else if input.task_id.is_some() {
+            (None, "normal", "system")
+        } else {
+            (None, "normal", "user")
+        };
         let run = insert_run(
             &self.db,
             NewRun {
@@ -204,14 +214,9 @@ impl AgentRuntime {
                 thread_id: thread.id,
                 task_id: input.task_id,
                 task_step_id: input.task_step_id,
-                parent_run_id: None,
-                fork_type: "normal".into(),
-                trigger_type: if input.task_id.is_some() {
-                    "system"
-                } else {
-                    "user"
-                }
-                .into(),
+                parent_run_id,
+                fork_type: fork_type.into(),
+                trigger_type: trigger_type.into(),
                 input_json: Some(json!({ "content": content }).to_string()),
                 created_at: now,
             },
@@ -688,19 +693,22 @@ impl AgentRuntime {
                     assistant_message: None,
                 }));
             }
-            let execution = self
-                .tools
-                .execute(ToolRequest {
-                    agent_id,
-                    run_id,
-                    model_request_id,
-                    call_index: i64::from(index as u32),
-                    provider_call_id: call.id,
-                    name: call.name,
-                    arguments_json: call.arguments_json,
-                    now_ms,
-                })
-                .await?;
+            let request = ToolRequest {
+                agent_id,
+                run_id,
+                model_request_id,
+                call_index: i64::from(index as u32),
+                provider_call_id: call.id,
+                name: call.name,
+                arguments_json: call.arguments_json,
+                now_ms,
+            };
+            let worker = self.clone();
+            let delegator = tools::tool_delegator(move |request, arguments| {
+                let worker = worker.clone();
+                async move { worker.perform_tool_delegation(request, arguments).await }
+            });
+            let execution = self.tools.execute(request, Some(delegator)).await?;
             self.record_tool_messages(&current, &execution.call, now_ms)
                 .await?;
             *tool_calls_used = tool_calls_used.saturating_add(1);

@@ -18,6 +18,15 @@ use serde_json::{json, Value};
 
 type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, ToolFailure>> + Send>>;
 type Handler = Arc<dyn Fn(Value) -> HandlerFuture + Send + Sync>;
+pub(crate) type ToolDelegator = Arc<dyn Fn(ToolRequest, Value) -> HandlerFuture + Send + Sync>;
+
+pub(crate) fn tool_delegator<F, Fut>(handler: F) -> ToolDelegator
+where
+    F: Fn(ToolRequest, Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, ToolFailure>> + Send + 'static,
+{
+    Arc::new(move |request, arguments| Box::pin(handler(request, arguments)))
+}
 
 #[derive(Debug)]
 pub struct ToolFailure {
@@ -92,7 +101,11 @@ impl ToolGateway {
             .insert(name.into(), handler);
     }
 
-    pub async fn execute(&self, request: ToolRequest) -> Result<ToolExecution, AppError> {
+    pub async fn execute(
+        &self,
+        request: ToolRequest,
+        delegator: Option<ToolDelegator>,
+    ) -> Result<ToolExecution, AppError> {
         let arguments = match serde_json::from_str::<Value>(&request.arguments_json) {
             Ok(value) => value,
             Err(_) => {
@@ -175,7 +188,10 @@ impl ToolGateway {
                 .await
             }
             "approval" => self.begin_approval(&request, &tool, &arguments).await,
-            "auto" => self.execute_auto(&request, &tool, arguments).await,
+            "auto" => {
+                self.execute_auto(&request, &tool, arguments, delegator)
+                    .await
+            }
             _ => {
                 self.reject(
                     &request,
@@ -243,6 +259,7 @@ impl ToolGateway {
         request: &ToolRequest,
         tool: &ToolVersionRecord,
         arguments: Value,
+        delegator: Option<ToolDelegator>,
     ) -> Result<ToolExecution, AppError> {
         let key = idempotency_key(
             &tool.idempotency,
@@ -350,7 +367,7 @@ impl ToolGateway {
             }
             Err(err) => return Err(err),
         };
-        self.await_handler(running.id, request.run_id, tool, arguments)
+        self.await_handler(running.id, request, tool, arguments, delegator)
             .await
     }
 
@@ -396,52 +413,94 @@ impl ToolGateway {
                 )
                 .await;
         }
-        self.await_handler(call.id, call.agent_run_id, &tool, arguments)
+        let run = get_run(&self.db, call.agent_run_id).await?;
+        let request = ToolRequest {
+            agent_id: run.agent_id,
+            run_id: run.id,
+            model_request_id: call.model_request_id,
+            call_index: call.call_index,
+            provider_call_id: call.provider_call_id.clone().unwrap_or_default(),
+            name: call.tool_name.clone(),
+            arguments_json: call.arguments_json.clone(),
+            now_ms: self.clock.now_ms(),
+        };
+        self.await_handler(call.id, &request, &tool, arguments, None)
             .await
     }
 
     async fn await_handler(
         &self,
         running_id: Uuid,
-        run_id: Uuid,
+        request: &ToolRequest,
         tool: &ToolVersionRecord,
         arguments: Value,
+        delegator: Option<ToolDelegator>,
     ) -> Result<ToolExecution, AppError> {
-        let handler = self
-            .handlers
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(&tool.name)
-            .cloned();
-        let Some(handler) = handler else {
-            let call = update_tool_call(
-                &self.db,
-                ToolCallUpdate {
-                    id: running_id,
-                    expected_status: "running".into(),
-                    status: "failed".into(),
-                    result_json: None,
-                    error_json: Some(error_json(
-                        "TOOL_ERROR",
-                        &format!("工具 {} 没有云端执行器，没有执行", tool.name),
-                    )),
-                    finished_at: self.clock.now_ms(),
-                },
-            )
-            .await?;
-            return Ok(ToolExecution {
-                call,
-                halt: Some(ToolHalt {
-                    status: RunStatus::Failed,
-                    code: "TOOL_ERROR".into(),
-                    message: format!("工具 {} 没有云端执行器，没有执行", tool.name),
-                }),
-            });
+        let run_id = request.run_id;
+        let invocation = if tool.name == "delegate" {
+            let Some(delegator) = delegator else {
+                let call = update_tool_call(
+                    &self.db,
+                    ToolCallUpdate {
+                        id: running_id,
+                        expected_status: "running".into(),
+                        status: "failed".into(),
+                        result_json: None,
+                        error_json: Some(error_json(
+                            "TOOL_ERROR",
+                            "委派没有绑定到运行时，没有执行",
+                        )),
+                        finished_at: self.clock.now_ms(),
+                    },
+                )
+                .await?;
+                return Ok(ToolExecution {
+                    call,
+                    halt: Some(ToolHalt {
+                        status: RunStatus::Failed,
+                        code: "TOOL_ERROR".into(),
+                        message: "委派没有绑定到运行时，没有执行".into(),
+                    }),
+                });
+            };
+            delegator(request.clone(), arguments.clone())
+        } else {
+            let handler = self
+                .handlers
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(&tool.name)
+                .cloned();
+            let Some(handler) = handler else {
+                let call = update_tool_call(
+                    &self.db,
+                    ToolCallUpdate {
+                        id: running_id,
+                        expected_status: "running".into(),
+                        status: "failed".into(),
+                        result_json: None,
+                        error_json: Some(error_json(
+                            "TOOL_ERROR",
+                            &format!("工具 {} 没有云端执行器，没有执行", tool.name),
+                        )),
+                        finished_at: self.clock.now_ms(),
+                    },
+                )
+                .await?;
+                return Ok(ToolExecution {
+                    call,
+                    halt: Some(ToolHalt {
+                        status: RunStatus::Failed,
+                        code: "TOOL_ERROR".into(),
+                        message: format!("工具 {} 没有云端执行器，没有执行", tool.name),
+                    }),
+                });
+            };
+            handler(arguments.clone())
         };
         let timeout = Duration::from_millis(tool.timeout_ms.max(1) as u64);
-        let handler_future = handler(arguments.clone());
         let finished = tokio::select! {
-            result = handler_future => HandlerFinish::Done(result),
+            result = invocation => HandlerFinish::Done(result),
             _ = tokio::time::sleep(timeout) => HandlerFinish::Timeout,
             _ = self.wait_cancelled(run_id) => HandlerFinish::Cancelled,
         };

@@ -123,3 +123,16 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 7. When 失败策略为 manual_recovery 且步骤失败时，Personal Agent shall 把任务停在 waiting，并在 resume 后继续无关步骤。
 8. When 步骤结果为 unknown 时，Personal Agent shall 把任务标为 unknown，并且 shall 不自动重试或启动新步骤。
 9. When 用户在步骤执行期间取消任务时，Personal Agent shall 保留任务和该步骤的 cancelled 状态。
+
+### 需求 10 - 多 Agent 委派
+
+**用户故事：** 作为用户，我希望一个 Agent 把一条指令交给另一个 Agent，同时双方的既有对话仍然各自保留。
+
+#### 验收标准
+
+1. When Router 或专业 Agent 委派给一个启用中的专业或临时 Agent 时，Personal Agent shall 在目标的新私有 Thread 上执行该指令，并且 shall 只把助手回复交还发起方。
+2. Personal Agent shall 不把发起方或其他 Thread 的历史放进目标的模型上下文。
+3. When 发起方是临时 Agent，或目标是自己、Router、未启用或不唯一时，Personal Agent shall 拒绝委派，并且 shall 不调用目标模型。
+4. While 当前 Run 已经是委派，when 它再次委派时，Personal Agent shall 拒绝，并且 shall 不为下一层创建对话。
+5. When 委派幂等键已经存在时，Personal Agent shall 返回原来的记录，并且 shall 不重新执行。
+6. When 目标执行结果为 unknown 时，Personal Agent shall 把发起方标为 unknown，并且 shall 不自动重试。

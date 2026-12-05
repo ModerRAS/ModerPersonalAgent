@@ -13,15 +13,17 @@ use futures::stream::{self, Stream};
 use personal_agent_common::{now_ms, parse_id, AgentStatus, AppError, RunStatus, Uuid};
 use personal_agent_database::repo::{
     archive_thread, get_agent, get_approval, get_model_profile, get_model_profile_by_name, get_run,
-    get_thread, insert_agent, insert_agent_version, insert_thread, list_agent_versions,
-    list_agents, list_approvals, list_messages, list_model_profiles, list_runs, list_threads,
-    list_tool_calls, set_agent_status, transition_run, update_agent_profile, AgentProfilePatch,
-    AgentRecord, AgentVersionRecord, ApprovalRecord, MessageRecord, ModelProfileRecord, NewAgent,
-    NewAgentVersion, NewThread, RunRecord, ThreadRecord, ToolCallRecord, Transition,
+    get_thread, insert_agent, insert_agent_version, insert_thread, list_agent_messages,
+    list_agent_versions, list_agents, list_approvals, list_messages, list_model_profiles,
+    list_runs, list_threads, list_tool_calls, set_agent_status, transition_run,
+    update_agent_profile, AgentMessageRecord, AgentProfilePatch, AgentRecord, AgentVersionRecord,
+    ApprovalRecord, MessageRecord, ModelProfileRecord, NewAgent, NewAgentVersion, NewThread,
+    RunRecord, ThreadRecord, ToolCallRecord, Transition,
 };
 use personal_agent_database::Database;
 use personal_agent_runtime::{
-    AgentRuntime, HandleMessage, RunOutcome, TaskSpec, TaskStepSpec, TaskView,
+    AgentRuntime, DelegationSpec, DelegationView, HandleMessage, RunOutcome, TaskSpec,
+    TaskStepSpec, TaskView,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -47,6 +49,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/:id/enable", post(enable_agent))
         .route("/api/v1/agents/:id/disable", post(disable_agent))
         .route("/api/v1/agents/:id/archive", post(archive_agent))
+        .route("/api/v1/agents/:id/delegations", post(delegate_agent))
+        .route("/api/v1/agents/:id/messages", get(list_agent_message_route))
         .route(
             "/api/v1/agents/:id/versions",
             get(list_versions).post(create_version),
@@ -260,6 +264,50 @@ async fn archive_agent(
     Path(id): Path<String>,
 ) -> Result<Json<AgentRecord>, ApiError> {
     change_status(&state, &id, AgentStatus::Archived).await
+}
+
+#[derive(Debug, Deserialize)]
+struct DelegateBody {
+    agent_name: String,
+    instruction: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+async fn delegate_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<DelegateBody>,
+) -> Result<(StatusCode, Json<DelegationView>), ApiError> {
+    let view = state
+        .runtime
+        .delegate(DelegationSpec {
+            sender_agent_id: parse_id(&id)?,
+            sender_run_id: None,
+            agent_name: body.agent_name,
+            instruction: body.instruction,
+            idempotency_key: body.idempotency_key,
+        })
+        .await?;
+    let status = if view.replayed {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(view)))
+}
+
+async fn list_agent_message_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Vec<AgentMessageRecord>>, ApiError> {
+    let agent_id = parse_id(&id)?;
+    let _ = get_agent(&state.db, agent_id).await?;
+    let (limit, offset) = page(&query);
+    Ok(Json(
+        list_agent_messages(&state.db, agent_id, limit, offset).await?,
+    ))
 }
 
 async fn change_status(

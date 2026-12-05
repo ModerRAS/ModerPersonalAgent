@@ -237,6 +237,8 @@ pub async fn ensure_builtin_tools(
     let echo_schema = r#"{"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"}}}"#;
     let clock_input = r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
     let clock_output = r#"{"type":"object","additionalProperties":false,"required":["unix_ms"],"properties":{"unix_ms":{"type":"integer"}}}"#;
+    let delegate_input = r#"{"type":"object","additionalProperties":false,"required":["agent_name","instruction"],"properties":{"agent_name":{"type":"string"},"instruction":{"type":"string"},"idempotency_key":{"type":"string"}}}"#;
+    let delegate_output = r#"{"type":"object","additionalProperties":false,"required":["agent_name","status","reply","receiver_run_id"],"properties":{"agent_name":{"type":"string"},"status":{"type":"string"},"reply":{"type":"string"},"receiver_run_id":{"type":"string"}}}"#;
     ensure_one(
         db,
         NewTool {
@@ -263,6 +265,22 @@ pub async fn ensure_builtin_tools(
             permission_policy: "auto".into(),
             timeout_ms: 1_000,
             idempotency: "unknown".into(),
+            now_ms,
+        },
+    )
+    .await?;
+    ensure_one(
+        db,
+        NewTool {
+            name: "delegate".into(),
+            description:
+                "把一条指令交给另一个 Agent，只收回它的回复。不会读取对方的历史或私有记忆。".into(),
+            execution_location: "cloud".into(),
+            input_schema_json: delegate_input.into(),
+            output_schema_json: delegate_output.into(),
+            permission_policy: "auto".into(),
+            timeout_ms: 120_000,
+            idempotency: "non_idempotent".into(),
             now_ms,
         },
     )

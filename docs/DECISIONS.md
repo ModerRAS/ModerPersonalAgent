@@ -93,3 +93,7 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 ## ADR-023 任务执行
 
 每个步骤是任务私有 Thread 上的一次 Agent Run，这样历史、工具和取消都复用现有执行器。调度一次只取一个依赖已满足的步骤，不并行。`unknown` 表示副作用可能已经发生，任务停住，不重试，也不启动新步骤。`retry_then_fail` 只重试已确认失败的步骤。`manual_recovery` 的 resume 不恢复仍在 waiting 的审批。启动时先恢复 Run，再恢复任务；步骤已经是 unknown 时不继续调用模型。
+
+## ADR-024 委派不共享对话
+
+委派只传递一条指令。目标 Agent 在新的私有 Thread 上执行，上下文里没有调用方或其他 Thread 的历史。调用方只保存目标的助手回复。Router 和专业 Agent 可以发起；临时 Agent 不能。目标必须是唯一的启用中专业或临时 Agent，不能是自己，也不能是 Router。已经处于委派中的 Run 不能再委派。幂等键命中时返回已有记录，不创建第二次执行。目标 Run 为 unknown 时，调用方也记为 unknown，不自动重试。

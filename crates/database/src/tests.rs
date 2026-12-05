@@ -2,13 +2,13 @@ use personal_agent_common::{new_id, AgentStatus, RunStatus, Uuid};
 
 use crate::repo::{
     archive_thread, create_task, ensure_builtin_tools, ensure_defaults, fts_match_query, get_agent,
-    get_run, get_thread, insert_agent, insert_agent_version, insert_message, insert_model_request,
-    insert_run, insert_snapshot, insert_thread, insert_tool_call, list_agent_versions,
-    list_messages, list_tool_calls, list_transitions, recover_incomplete_runs, search_messages,
-    set_agent_status, settle_model_request, transition_run, AgentProfilePatch, ModelSettlement,
-    NewAgent, NewAgentVersion, NewMessage, NewModelRequest, NewRun, NewSnapshot, NewTask,
-    NewTaskStep, NewThread, NewToolCall, SeedDefaults, Transition, DEFAULT_PROFILE_NAME,
-    DEFAULT_ROUTER_PROMPT,
+    get_run, get_thread, insert_agent, insert_agent_message, insert_agent_version, insert_message,
+    insert_model_request, insert_run, insert_snapshot, insert_thread, insert_tool_call,
+    list_agent_messages, list_agent_versions, list_messages, list_tool_calls, list_transitions,
+    recover_incomplete_runs, search_messages, set_agent_status, settle_model_request,
+    transition_run, AgentProfilePatch, ModelSettlement, NewAgent, NewAgentMessage, NewAgentVersion,
+    NewMessage, NewModelRequest, NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread, NewToolCall,
+    SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
 };
 use crate::{Database, DatabaseSettings, DbError};
 
@@ -903,5 +903,59 @@ async fn task_cycle_is_rejected_and_idempotency_key_returns_the_same_task() {
         .unwrap();
     assert_eq!(tasks, 1);
     assert_eq!(steps, 2);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn agent_messages_keep_idempotency_and_participant_scope() {
+    let (db, path) = setup().await;
+    let left = insert_agent(&db, sample_agent("甲", 1)).await.unwrap();
+    let right = insert_agent(&db, sample_agent("乙", 2)).await.unwrap();
+    let other = insert_agent(&db, sample_agent("丙", 3)).await.unwrap();
+    let message = insert_agent_message(
+        &db,
+        NewAgentMessage {
+            sender_agent_id: left.id,
+            receiver_agent_id: right.id,
+            sender_run_id: None,
+            receiver_run_id: None,
+            message_type: "delegation".into(),
+            subject: "委派".into(),
+            content: "只传递这条指令".into(),
+            payload_json: "{}".into(),
+            correlation_id: None,
+            reply_to_message_id: None,
+            idempotency_key: Some("once".into()),
+            status: "pending".into(),
+            now_ms: 4,
+        },
+    )
+    .await
+    .unwrap();
+    let duplicate = insert_agent_message(
+        &db,
+        NewAgentMessage {
+            sender_agent_id: left.id,
+            receiver_agent_id: right.id,
+            sender_run_id: None,
+            receiver_run_id: None,
+            message_type: "delegation".into(),
+            subject: "委派".into(),
+            content: "另一条".into(),
+            payload_json: "{}".into(),
+            correlation_id: None,
+            reply_to_message_id: None,
+            idempotency_key: Some("once".into()),
+            status: "pending".into(),
+            now_ms: 5,
+        },
+    )
+    .await;
+    assert!(duplicate.is_err(), "相同幂等键不能写入第二条消息");
+    let visible = list_agent_messages(&db, left.id, 10, 0).await.unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, message.id);
+    let hidden = list_agent_messages(&db, other.id, 10, 0).await.unwrap();
+    assert!(hidden.is_empty());
     shutdown(db, path).await;
 }

@@ -167,6 +167,23 @@ pub async fn get_agent(db: &Database, id: Uuid) -> Result<AgentRecord, AppError>
         .ok_or_else(|| not_found("Agent", id))
 }
 
+pub async fn list_active_agents_by_name(
+    db: &Database,
+    name: &str,
+) -> Result<Vec<AgentRecord>, AppError> {
+    let rows = sqlx::query(&format!(
+        "{AGENT_SELECT} WHERE a.name = ?1 AND a.status = 'active' ORDER BY a.created_at ASC"
+    ))
+    .bind(name)
+    .fetch_all(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    rows.iter()
+        .map(map_agent)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(AppError::from)
+}
+
 pub async fn list_agents(
     db: &Database,
     status: Option<AgentStatus>,

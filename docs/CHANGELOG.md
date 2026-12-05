@@ -15,5 +15,6 @@
 - 接入 Tool Gateway：内置只读 echo 和 clock，Schema 校验，auto / approval / deny，幂等复用，超时和取消，重启时把 running 工具调用标为 unknown。
 - 接入 Task Engine：按依赖顺序执行步骤，支持四种失败策略、幂等键、执行中取消，以及 unknown 步骤停止任务且不自动继续。
 - 审批通过前复核 payload hash。摘要一致才执行工具并继续原来的 Run；拒绝、过期或摘要不一致都不会调用处理函数。
+- 接入多 Agent 委派：私有 Thread、只回传回复、幂等键、拒绝自己、Router 和临时发起方，以及 unknown 不自动重试。
 
-还没有 Worker、事件、记忆写入、Reflection、登录和 Web 界面。
+还没有 Worker、事件、记忆写入、Reflection、产物共享、登录和 Web 界面。

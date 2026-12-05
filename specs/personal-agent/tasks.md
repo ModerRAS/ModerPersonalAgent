@@ -36,7 +36,11 @@
 - 复核 payload hash，通过后执行工具并继续 Run；拒绝、过期和摘要不一致不执行
 - _需求: 8
 
-- [ ] 7. 接入多 Agent 消息、记忆、Reflection 和事件
+- [x] 7. 接入多 Agent 委派
+- Router 和专业 Agent 可把一条指令交给专业或临时 Agent。私有 Thread、只回传回复、幂等键、拒绝嵌套和 unknown 不重试都有测试
+- _需求: 7, 10
+
+- [ ] 7.1 接入记忆、Reflection 和事件
 - 不默认共享私有记忆，Reflection 不修改主 Run
 - _需求: 5, 7
 
