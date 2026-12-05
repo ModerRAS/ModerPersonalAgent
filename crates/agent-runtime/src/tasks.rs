@@ -732,6 +732,135 @@ impl AgentRuntime {
         Ok(())
     }
 
+    pub(crate) async fn settle_task_after_run(
+        &self,
+        run: &personal_agent_database::repo::RunRecord,
+    ) -> Result<(), AppError> {
+        let (Some(task_id), Some(step_id)) = (run.task_id, run.task_step_id) else {
+            return Ok(());
+        };
+        let steps = list_steps(self.db(), task_id).await?;
+        let Some(step) = steps.into_iter().find(|step| step.id == step_id) else {
+            return Ok(());
+        };
+        if step.status != "waiting" {
+            return Ok(());
+        }
+        let task = get_task(self.db(), task_id).await?;
+        let now = self.now_ms();
+        match run.status {
+            RunStatus::Succeeded => {
+                transition_step(
+                    self.db(),
+                    step.id,
+                    "waiting",
+                    "succeeded",
+                    now,
+                    Some(run.id),
+                    None,
+                    false,
+                )
+                .await?;
+                if task.status == RunStatus::Waiting {
+                    transition_task(
+                        self.db(),
+                        task_id,
+                        RunStatus::Waiting,
+                        RunStatus::Running,
+                        now,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    self.drive(task_id, false).await?;
+                }
+            }
+            RunStatus::Unknown => {
+                transition_step(
+                    self.db(),
+                    step.id,
+                    "waiting",
+                    "unknown",
+                    now,
+                    Some(run.id),
+                    None,
+                    false,
+                )
+                .await?;
+                if task.status == RunStatus::Waiting {
+                    transition_task(
+                        self.db(),
+                        task_id,
+                        RunStatus::Waiting,
+                        RunStatus::Running,
+                        now,
+                        None,
+                        None,
+                    )
+                    .await?;
+                }
+                let task = get_task(self.db(), task_id).await?;
+                self.mark_task(
+                    &task,
+                    RunStatus::Unknown,
+                    "UNKNOWN_SIDE_EFFECT",
+                    "步骤执行结果不确定，没有自动继续",
+                )
+                .await?;
+            }
+            RunStatus::Cancelled => {
+                transition_step(
+                    self.db(),
+                    step.id,
+                    "waiting",
+                    "cancelled",
+                    now,
+                    Some(run.id),
+                    None,
+                    false,
+                )
+                .await?;
+                if matches!(task.status, RunStatus::Waiting | RunStatus::Running) {
+                    self.mark_task(&task, RunStatus::Cancelled, "CANCELLED", "任务步骤已取消")
+                        .await?;
+                }
+            }
+            RunStatus::Failed => {
+                transition_step(
+                    self.db(),
+                    step.id,
+                    "waiting",
+                    "running",
+                    now,
+                    Some(run.id),
+                    None,
+                    false,
+                )
+                .await?;
+                self.fail_step(&task, &step, run.id, run.error_json.clone())
+                    .await?;
+                let current = get_task(self.db(), task_id).await?;
+                if current.status == RunStatus::Waiting
+                    && current.failure_policy != "manual_recovery"
+                {
+                    transition_task(
+                        self.db(),
+                        task_id,
+                        RunStatus::Waiting,
+                        RunStatus::Running,
+                        self.now_ms(),
+                        None,
+                        None,
+                    )
+                    .await?;
+                    self.drive(task_id, false).await?;
+                }
+            }
+            RunStatus::Pending | RunStatus::Running | RunStatus::Waiting => {}
+        }
+        Ok(())
+    }
+
     async fn view(&self, task_id: Uuid, replayed: bool) -> Result<TaskView, AppError> {
         Ok(TaskView {
             task: get_task(self.db(), task_id).await?,

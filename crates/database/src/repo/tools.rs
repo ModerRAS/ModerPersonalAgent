@@ -1,12 +1,13 @@
 //! 工具定义、Schema 子集校验和工具调用记录。
 //! 执行器在 Runtime 里。这里只保证定义不可变、调用可追溯。
 
-use personal_agent_common::{new_id, sha256_hex, AppError, Uuid};
+use personal_agent_common::{new_id, sha256_hex, AppError, RunStatus, Uuid, WaitReason};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{Connection, Row, SqliteConnection};
 
-use super::util::row_uuid;
+use super::runs::{apply_transition, load_run_tx, Transition};
+use super::util::{row_opt_uuid, row_uuid};
 use crate::{Database, DbError};
 
 #[derive(Debug, Clone, Serialize)]
@@ -228,7 +229,11 @@ pub fn idempotency_key(
     sha256_hex(material.as_bytes())
 }
 
-pub async fn ensure_builtin_tools(db: &Database, now_ms: i64) -> Result<(), AppError> {
+pub async fn ensure_builtin_tools(
+    db: &Database,
+    now_ms: i64,
+    echo_policy: &str,
+) -> Result<(), AppError> {
     let echo_schema = r#"{"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"}}}"#;
     let clock_input = r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
     let clock_output = r#"{"type":"object","additionalProperties":false,"required":["unix_ms"],"properties":{"unix_ms":{"type":"integer"}}}"#;
@@ -240,7 +245,7 @@ pub async fn ensure_builtin_tools(db: &Database, now_ms: i64) -> Result<(), AppE
             execution_location: "cloud".into(),
             input_schema_json: echo_schema.into(),
             output_schema_json: echo_schema.into(),
-            permission_policy: "auto".into(),
+            permission_policy: echo_policy.into(),
             timeout_ms: 5_000,
             idempotency: "idempotent".into(),
             now_ms,
@@ -435,6 +440,20 @@ pub async fn find_tool_call_by_idempotency(
         .map_err(AppError::from)
 }
 
+pub async fn get_tool_call(db: &Database, id: Uuid) -> Result<ToolCallRecord, AppError> {
+    let row = sqlx::query(&format!("{CALL_SELECT} WHERE id = ?1"))
+        .bind(id.to_string())
+        .fetch_optional(db.read_pool())
+        .await
+        .map_err(DbError::from)?;
+    row.map(|row| map_call(&row))
+        .transpose()?
+        .ok_or_else(|| AppError::NotFound {
+            resource: "ToolCall",
+            id: id.to_string(),
+        })
+}
+
 pub async fn list_tool_calls(db: &Database, run_id: Uuid) -> Result<Vec<ToolCallRecord>, AppError> {
     let rows = sqlx::query(&format!(
         "{CALL_SELECT} WHERE agent_run_id = ?1 ORDER BY call_index ASC, created_at ASC"
@@ -489,6 +508,277 @@ pub async fn insert_approval(
     })
     .await
     .map_err(AppError::from)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalRecord {
+    pub id: Uuid,
+    pub requested_by_agent_id: Option<Uuid>,
+    pub agent_run_id: Option<Uuid>,
+    pub action_type: String,
+    pub action_description: String,
+    pub request_json: String,
+    pub payload_hash: String,
+    pub status: String,
+    pub decided_by: Option<String>,
+    pub decision_reason: Option<String>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub decided_at: Option<i64>,
+    pub consumed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimedApproval {
+    pub effect: String,
+    pub run: super::runs::RunRecord,
+    pub call: ToolCallRecord,
+}
+
+const APPROVAL_SELECT: &str = "
+SELECT id, requested_by_agent_id, agent_run_id, action_type, action_description, request_json,
+       payload_hash, status, decided_by, decision_reason, created_at, expires_at, decided_at,
+       consumed_at
+FROM approvals
+";
+
+pub async fn get_approval(db: &Database, id: Uuid) -> Result<ApprovalRecord, AppError> {
+    let row = sqlx::query(&format!("{APPROVAL_SELECT} WHERE id = ?1"))
+        .bind(id.to_string())
+        .fetch_optional(db.read_pool())
+        .await
+        .map_err(DbError::from)?;
+    row.map(|row| map_approval(&row))
+        .transpose()?
+        .ok_or_else(|| AppError::NotFound {
+            resource: "Approval",
+            id: id.to_string(),
+        })
+}
+
+pub async fn list_approvals(
+    db: &Database,
+    status: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<ApprovalRecord>, AppError> {
+    let (sql, status) = match status {
+        Some(status) => (
+            format!(
+                "{APPROVAL_SELECT} WHERE status = ?1 ORDER BY created_at ASC LIMIT ?2 OFFSET ?3"
+            ),
+            Some(status.to_string()),
+        ),
+        None => (
+            format!("{APPROVAL_SELECT} ORDER BY created_at ASC LIMIT ?1 OFFSET ?2"),
+            None,
+        ),
+    };
+    let rows = match status {
+        Some(status) => sqlx::query(&sql)
+            .bind(status)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(db.read_pool())
+            .await
+            .map_err(DbError::from)?,
+        None => sqlx::query(&sql)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(db.read_pool())
+            .await
+            .map_err(DbError::from)?,
+    };
+    rows.iter()
+        .map(map_approval)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(AppError::from)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn claim_approval(
+    db: &Database,
+    approval_id: Uuid,
+    tool_call_id: Uuid,
+    arguments_json: &str,
+    payload_hash: &str,
+    decision: &str,
+    decided_by: &str,
+    reason: &str,
+    now_ms: i64,
+) -> Result<ClaimedApproval, AppError> {
+    if decision != "approve" && decision != "reject" {
+        return Err(AppError::Validation {
+            message: "审批决定只能是 approve 或 reject".into(),
+        });
+    }
+    let arguments_json = arguments_json.to_string();
+    let payload_hash = payload_hash.to_string();
+    let decision = decision.to_string();
+    let decided_by = decided_by.to_string();
+    let reason = reason.to_string();
+    db.write(move |mut conn| async move {
+        let result = async {
+            let mut tx = conn.begin().await?;
+            let approval = load_approval_conn(tx.as_mut(), approval_id).await?;
+            if approval.status != "pending" {
+                return Err(DbError::Conflict("审批已经处理".into()));
+            }
+            if approval.payload_hash != payload_hash {
+                return Err(DbError::Invalid(
+                    "审批的 payload hash 与记录不一致，没有执行".into(),
+                ));
+            }
+            let Some(run_id) = approval.agent_run_id else {
+                return Err(DbError::Conflict("审批没有关联 Run".into()));
+            };
+            let call = load_call_conn(tx.as_mut(), tool_call_id).await?;
+            if call.agent_run_id != run_id
+                || call.status != "awaiting_approval"
+                || call.arguments_json != arguments_json
+            {
+                return Err(DbError::Invalid(
+                    "工具参数与待审批记录不一致，没有执行".into(),
+                ));
+            }
+            let run = load_run_tx(&mut tx, run_id).await?;
+            if run.status != RunStatus::Waiting || run.wait_reason != Some(WaitReason::Approval) {
+                return Err(DbError::Conflict("Run 不在等待审批".into()));
+            }
+            let expired = approval.expires_at.is_some_and(|expires| now_ms > expires);
+            let (
+                approval_status,
+                tool_status,
+                run_status,
+                consume,
+                tool_error,
+                run_error,
+                run_reason,
+            ) = if expired {
+                (
+                    "expired",
+                    "failed",
+                    RunStatus::Failed,
+                    false,
+                    Some(approval_error(
+                        "APPROVAL_EXPIRED",
+                        "审批已过期，工具没有执行",
+                    )),
+                    Some(approval_error(
+                        "APPROVAL_EXPIRED",
+                        "审批已过期，工具没有执行",
+                    )),
+                    "审批已过期，工具没有执行",
+                )
+            } else if decision == "reject" {
+                (
+                    "rejected",
+                    "failed",
+                    RunStatus::Failed,
+                    false,
+                    Some(approval_error(
+                        "APPROVAL_REJECTED",
+                        "审批被拒绝，工具没有执行",
+                    )),
+                    Some(approval_error(
+                        "APPROVAL_REJECTED",
+                        "审批被拒绝，工具没有执行",
+                    )),
+                    "审批被拒绝，工具没有执行",
+                )
+            } else {
+                (
+                    "approved",
+                    "running",
+                    RunStatus::Running,
+                    true,
+                    None,
+                    None,
+                    "审批已通过，开始执行工具",
+                )
+            };
+            let changed = sqlx::query(
+                "UPDATE approvals
+                 SET status = ?1, decided_by = ?2, decision_reason = ?3, decided_at = ?4,
+                     consumed_at = ?5
+                 WHERE id = ?6 AND status = 'pending' AND payload_hash = ?7",
+            )
+            .bind(approval_status)
+            .bind(&decided_by)
+            .bind(&reason)
+            .bind(now_ms)
+            .bind(consume.then_some(now_ms))
+            .bind(approval_id.to_string())
+            .bind(&payload_hash)
+            .execute(tx.as_mut())
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(DbError::Conflict("审批状态已经变化".into()));
+            }
+            let changed = if tool_status == "running" {
+                sqlx::query(
+                    "UPDATE tool_calls
+                     SET status = 'running', started_at = COALESCE(started_at, ?1)
+                     WHERE id = ?2 AND status = 'awaiting_approval' AND arguments_json = ?3",
+                )
+                .bind(now_ms)
+                .bind(tool_call_id.to_string())
+                .bind(&arguments_json)
+                .execute(tx.as_mut())
+                .await?
+            } else {
+                sqlx::query(
+                    "UPDATE tool_calls
+                     SET status = 'failed', error_json = ?1, finished_at = ?2
+                     WHERE id = ?3 AND status = 'awaiting_approval' AND arguments_json = ?4",
+                )
+                .bind(&tool_error)
+                .bind(now_ms)
+                .bind(tool_call_id.to_string())
+                .bind(&arguments_json)
+                .execute(tx.as_mut())
+                .await?
+            };
+            if changed.rows_affected() != 1 {
+                return Err(DbError::Conflict("工具调用状态已经变化".into()));
+            }
+            apply_transition(
+                &mut tx,
+                &run,
+                &Transition {
+                    to: run_status,
+                    reason: run_reason.into(),
+                    now_ms,
+                    wait_reason: None,
+                    error_json: run_error,
+                    result_json: None,
+                },
+            )
+            .await?;
+            if approval_status == "approved" {
+                sqlx::query("UPDATE agent_runs SET error_json = NULL WHERE id = ?1")
+                    .bind(run_id.to_string())
+                    .execute(tx.as_mut())
+                    .await?;
+            }
+            let run = load_run_tx(&mut tx, run_id).await?;
+            let call = load_call_conn(tx.as_mut(), tool_call_id).await?;
+            tx.commit().await?;
+            Ok(ClaimedApproval {
+                effect: approval_status.to_string(),
+                run,
+                call,
+            })
+        }
+        .await;
+        (conn, result)
+    })
+    .await
+    .map_err(AppError::from)
+}
+
+fn approval_error(code: &str, message: &str) -> String {
+    format!("{{\"code\":\"{code}\",\"message\":\"{message}\"}}")
 }
 
 fn validate_tool_spec(tool: &NewTool) -> Result<(), AppError> {
@@ -615,6 +905,39 @@ fn map_tool(row: &sqlx::sqlite::SqliteRow) -> Result<ToolVersionRecord, DbError>
         permission_policy: row.try_get("permission_policy")?,
         timeout_ms: row.try_get("timeout_ms")?,
         idempotency: row.try_get("idempotency")?,
+    })
+}
+
+async fn load_approval_conn(
+    conn: &mut SqliteConnection,
+    id: Uuid,
+) -> Result<ApprovalRecord, DbError> {
+    let row = sqlx::query(&format!("{APPROVAL_SELECT} WHERE id = ?1"))
+        .bind(id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+    match row {
+        Some(row) => map_approval(&row),
+        None => Err(DbError::NotFound),
+    }
+}
+
+fn map_approval(row: &sqlx::sqlite::SqliteRow) -> Result<ApprovalRecord, DbError> {
+    Ok(ApprovalRecord {
+        id: row_uuid(row, "id")?,
+        requested_by_agent_id: row_opt_uuid(row, "requested_by_agent_id")?,
+        agent_run_id: row_opt_uuid(row, "agent_run_id")?,
+        action_type: row.try_get("action_type")?,
+        action_description: row.try_get("action_description")?,
+        request_json: row.try_get("request_json")?,
+        payload_hash: row.try_get("payload_hash")?,
+        status: row.try_get("status")?,
+        decided_by: row.try_get("decided_by")?,
+        decision_reason: row.try_get("decision_reason")?,
+        created_at: row.try_get("created_at")?,
+        expires_at: row.try_get("expires_at")?,
+        decided_at: row.try_get("decided_at")?,
+        consumed_at: row.try_get("consumed_at")?,
     })
 }
 

@@ -350,6 +350,63 @@ impl ToolGateway {
             }
             Err(err) => return Err(err),
         };
+        self.await_handler(running.id, request.run_id, tool, arguments)
+            .await
+    }
+
+    pub(crate) async fn execute_approved(
+        &self,
+        call: ToolCallRecord,
+    ) -> Result<ToolExecution, AppError> {
+        let arguments: Value =
+            serde_json::from_str(&call.arguments_json).map_err(|_| AppError::Validation {
+                message: "待审批的工具参数不是有效的 JSON".into(),
+            })?;
+        let Some(tool) = find_tool(&self.db, &call.tool_name).await? else {
+            return self
+                .fail_running(
+                    &call,
+                    "TOOL_ERROR",
+                    "工具已不存在，没有执行",
+                    RunStatus::Failed,
+                )
+                .await;
+        };
+        if call.tool_version != Some(tool.version) || tool.execution_location != "cloud" {
+            return self
+                .fail_running(
+                    &call,
+                    "CONFLICT",
+                    "工具定义已经变化，没有执行已批准的参数",
+                    RunStatus::Failed,
+                )
+                .await;
+        }
+        let schema: Value =
+            serde_json::from_str(&tool.input_schema_json).map_err(|_| AppError::Internal {
+                message: "工具输入 schema 无法解析".into(),
+            })?;
+        if let Err(err) = validate_json_schema(&schema, &arguments) {
+            return self
+                .fail_running(
+                    &call,
+                    "VALIDATION_ERROR",
+                    &format!("工具参数不符合 schema：{err}"),
+                    RunStatus::Failed,
+                )
+                .await;
+        }
+        self.await_handler(call.id, call.agent_run_id, &tool, arguments)
+            .await
+    }
+
+    async fn await_handler(
+        &self,
+        running_id: Uuid,
+        run_id: Uuid,
+        tool: &ToolVersionRecord,
+        arguments: Value,
+    ) -> Result<ToolExecution, AppError> {
         let handler = self
             .handlers
             .lock()
@@ -360,7 +417,7 @@ impl ToolGateway {
             let call = update_tool_call(
                 &self.db,
                 ToolCallUpdate {
-                    id: running.id,
+                    id: running_id,
                     expected_status: "running".into(),
                     status: "failed".into(),
                     result_json: None,
@@ -386,12 +443,12 @@ impl ToolGateway {
         let finished = tokio::select! {
             result = handler_future => HandlerFinish::Done(result),
             _ = tokio::time::sleep(timeout) => HandlerFinish::Timeout,
-            _ = self.wait_cancelled(request.run_id) => HandlerFinish::Cancelled,
+            _ = self.wait_cancelled(run_id) => HandlerFinish::Cancelled,
         };
         let now = self.clock.now_ms();
         match finished {
             HandlerFinish::Done(Ok(result)) => {
-                self.finish_success(running.id, tool, result, now).await
+                self.finish_success(running_id, tool, result, now).await
             }
             HandlerFinish::Done(Err(failure)) => {
                 let status = if failure.unknown { "unknown" } else { "failed" };
@@ -408,7 +465,7 @@ impl ToolGateway {
                 let call = update_tool_call(
                     &self.db,
                     ToolCallUpdate {
-                        id: running.id,
+                        id: running_id,
                         expected_status: "running".into(),
                         status: status.into(),
                         result_json: None,
@@ -431,7 +488,7 @@ impl ToolGateway {
                 let call = update_tool_call(
                     &self.db,
                     ToolCallUpdate {
-                        id: running.id,
+                        id: running_id,
                         expected_status: "running".into(),
                         status: "unknown".into(),
                         result_json: None,
@@ -469,7 +526,7 @@ impl ToolGateway {
                 let call = update_tool_call(
                     &self.db,
                     ToolCallUpdate {
-                        id: running.id,
+                        id: running_id,
                         expected_status: "running".into(),
                         status: status.into(),
                         result_json: None,
@@ -575,6 +632,40 @@ impl ToolGateway {
             call,
             halt: Some(ToolHalt {
                 status: run_status,
+                code: code.to_string(),
+                message: message.to_string(),
+            }),
+        })
+    }
+
+    async fn fail_running(
+        &self,
+        call: &ToolCallRecord,
+        code: &str,
+        message: &str,
+        status: RunStatus,
+    ) -> Result<ToolExecution, AppError> {
+        let call_status = match status {
+            RunStatus::Unknown => "unknown",
+            RunStatus::Cancelled => "cancelled",
+            _ => "failed",
+        };
+        let updated = update_tool_call(
+            &self.db,
+            ToolCallUpdate {
+                id: call.id,
+                expected_status: "running".into(),
+                status: call_status.into(),
+                result_json: None,
+                error_json: Some(error_json(code, message)),
+                finished_at: self.clock.now_ms(),
+            },
+        )
+        .await?;
+        Ok(ToolExecution {
+            call: updated,
+            halt: Some(ToolHalt {
+                status,
                 code: code.to_string(),
                 message: message.to_string(),
             }),

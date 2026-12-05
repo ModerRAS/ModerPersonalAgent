@@ -27,6 +27,10 @@ struct Server {
 
 impl Server {
     fn spawn(delay_ms: u64) -> Self {
+        Self::spawn_with(delay_ms, false)
+    }
+
+    fn spawn_with(delay_ms: u64, echo_requires_approval: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("pa-e2e-{}-{}", std::process::id(), new_id()));
         fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("agent.db");
@@ -66,6 +70,9 @@ seed_router = true
             .stderr(Stdio::piped());
         if delay_ms > 0 {
             command.env("PA_TEST_MODEL_DELAY_MS", delay_ms.to_string());
+        }
+        if echo_requires_approval {
+            command.env("PA_TEST_TOOL_APPROVAL", "echo");
         }
         let mut child = command.spawn().expect("启动 personal-agent 失败");
         let stdout = spawn_reader(child.stdout.take().unwrap());
@@ -931,4 +938,103 @@ async fn cancel_a_running_task_before_the_model_returns() {
     assert_eq!(status, StatusCode::OK, "{stored}");
     assert_eq!(stored["task"]["status"], "cancelled");
     assert_eq!(stored["steps"][0]["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn approval_requires_the_same_payload_hash_before_echo_runs() {
+    let server = Server::spawn_with(0, true);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let (status, agent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({
+            "name": "审批",
+            "system_prompt": "只回答用户。"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}\n{}", server.logs());
+    let agent_id = agent["id"].as_str().unwrap();
+    let (status, thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({ "agent_id": agent_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().unwrap();
+    let (status, waiting, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({ "content": "/tool echo 审批" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{waiting}\n{}", server.logs());
+    assert_eq!(waiting["run"]["status"], "waiting");
+    assert_eq!(waiting["run"]["wait_reason"], "approval");
+    let (status, approvals, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/approvals?status=pending"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approvals}");
+    assert_eq!(approvals.as_array().unwrap().len(), 1);
+    let approval_id = approvals[0]["id"].as_str().unwrap();
+    let payload_hash = approvals[0]["payload_hash"].as_str().unwrap();
+    let (status, mismatch, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/approvals/{approval_id}/decide"),
+        Some(json!({
+            "decision": "approve",
+            "payload_hash": "wrong",
+            "reason": "摘要不对"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{mismatch}\n{}",
+        server.logs()
+    );
+    assert_eq!(mismatch["error"]["code"], "VALIDATION_ERROR");
+    let run_id = waiting["run"]["id"].as_str().unwrap();
+    let (status, still, _) = send(&client, "GET", &format!("{base}/runs/{run_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{still}");
+    assert_eq!(still["status"], "waiting");
+
+    let (status, decided, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/approvals/{approval_id}/decide"),
+        Some(json!({
+            "decision": "approve",
+            "payload_hash": payload_hash,
+            "reason": "同意"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decided}\n{}", server.logs());
+    assert_eq!(decided["run"]["status"], "succeeded");
+    let assistant = decided["assistant_message"]["content"].as_str().unwrap();
+    assert!(assistant.contains("tool-ok"), "{assistant}");
+    assert!(assistant.contains("审批"), "{assistant}");
+    let (status, calls, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/runs/{run_id}/tool-calls"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{calls}");
+    assert_eq!(calls[0]["status"], "succeeded");
+    assert_eq!(calls[0]["result_json"], r#"{"text":"审批"}"#);
 }

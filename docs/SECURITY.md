@@ -10,6 +10,7 @@
 - 审计表拒绝更新和删除。完成的消息和 Agent Version 拒绝改写。
 - 外部模型超时不自动重试。
 - 工具调用经过 Tool Gateway。Schema 不通过、策略为拒绝、工具未注册或执行位置不是 cloud 时不会调用处理函数。内置 echo 和 clock 是只读工具。
+- 审批执行前复核 payload hash。摘要不一致、拒绝或过期都不会调用处理函数。通过时写入 `consumed_at`，重复决定不会再次执行。
 - 任务步骤的 unknown 结果会停止任务，不会自动重试或启动后续步骤。
 - 请求体限制为 1 MB。
 - systemd 示例启用 `NoNewPrivileges`、`PrivateTmp`、`ProtectSystem=strict` 和 `ProtectHome`。
@@ -19,7 +20,7 @@
 - 用户 Session、CSRF、登录频率限制。
 - Secret Store 和主密钥轮换。现在密钥只存在进程环境变量里。
 - 工具路径、主机和操作类型的权限判断。当前没有会访问文件或网络的内置工具。
-- 审批通过后的一次性消费和 payload hash 复核。等待审批时会保存 payload hash，但还不能凭批准继续执行。
+- 把审批决定者从固定的 `local-operator` 换成已登录用户。
 - Prompt Injection 的结构化隔离。系统提示只是文字，不能代替 Tool Gateway。
 - SSRF、路径穿越和符号链接检查。这些要等 HTTP 工具和 Worker 文件系统出现。
 - 审计查询 API。表已经是追加写。

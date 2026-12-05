@@ -28,7 +28,11 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
     let db = Database::connect(&config.database_settings())
         .await
         .context("初始化数据库失败")?;
-    ensure_builtin_tools(&db, now_ms())
+    let echo_policy = match std::env::var("PA_TEST_TOOL_APPROVAL").as_deref() {
+        Ok("echo") => "approval",
+        _ => "auto",
+    };
+    ensure_builtin_tools(&db, now_ms(), echo_policy)
         .await
         .context("注册内置工具失败")?;
     ensure_defaults(

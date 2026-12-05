@@ -113,4 +113,14 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 执行时每个步骤是一次 Agent Run。一次只推进一个依赖已满足的步骤。`unknown` 会停止整个任务，不自动重试，也不启动后续步骤。`fail_fast` 取消尚未开始的步骤。`continue_on_error` 继续执行不依赖失败步骤的其他步骤，并跳过被挡住的步骤。`retry_then_fail` 在 `retry_count < max_retries` 时重新执行该步骤，耗尽后按失败停止。`manual_recovery` 在步骤失败后把任务停在 waiting；`resume` 只继续这种等待，不会恢复仍在等待审批的步骤。`unknown` 任务不能取消。
 
-Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。
+## Approval
+
+- `GET /approvals?status=pending`
+- `GET /approvals/{id}`
+- `POST /approvals/{id}/decide`
+
+决定请求包含 `decision`、`payload_hash` 和可选的 `reason`。`decision` 只能是 `approve` 或 `reject`。`payload_hash` 必须等于创建审批时保存的摘要，也必须等于当前工具参数的 SHA-256。不一致时返回 400，审批保持 pending，工具不会执行。
+
+批准后把审批标为 approved 并写入 `consumed_at`，然后执行原来的工具调用，再继续这次 Run 的模型循环。拒绝或过期把 Run 标为 failed，不调用处理函数。重复决定返回 409。当前没有登录，决定者记为 `local-operator`。
+
+Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。

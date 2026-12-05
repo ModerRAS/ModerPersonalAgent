@@ -68,7 +68,7 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 
 ## ADR-017 审批消费
 
-审批状态保持规格中的 `pending`、`approved`、`rejected`、`expired`、`cancelled`。消费使用 `consumed_at`，不新增 `consumed` 状态。
+审批状态保持规格中的 `pending`、`approved`、`rejected`、`expired`、`cancelled`。消费使用 `consumed_at`，不新增 `consumed` 状态。执行前比较调用方提交的 hash、库存 hash 和当前参数的 SHA-256。三者不一致就不改状态、不调用处理函数。批准和执行开始放在同一个写入事务里，避免两次批准都执行。
 
 ## ADR-018 Worker 队列
 

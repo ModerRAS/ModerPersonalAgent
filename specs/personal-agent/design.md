@@ -41,7 +41,7 @@ Tonic、Protobuf、React 和 Playwright 按路线保留，本轮不引入实现�
 
 ## 执行
 
-`AgentRuntime::handle_user_message` 完成需求 2 到需求 5 和需求 8。`AgentRuntime::run_task` 完成需求 9。模型返回工具调用时，先把该轮模型请求记为成功，再交给 Tool Gateway。内置 `echo` 和 `clock` 在启动时注册。上下文版本号是 `context-builder-v0`。Token 估算是字符数除以 4。并发使用信号量和每个 Agent 的计数。软限制只记日志。Schema 校验目前支持对象、数组和标量类型，以及 required 与 additionalProperties。
+`AgentRuntime::handle_user_message` 完成需求 2 到需求 5 和需求 8。`AgentRuntime::decide_approval` 在 hash 一致时继续被拦住的 Run。`AgentRuntime::run_task` 完成需求 9。模型返回工具调用时，先把该轮模型请求记为成功，再交给 Tool Gateway。内置 `echo` 和 `clock` 在启动时注册。上下文版本号是 `context-builder-v0`。Token 估算是字符数除以 4。并发使用信号量和每个 Agent 的计数。软限制只记日志。Schema 校验目前支持对象、数组和标量类型，以及 required 与 additionalProperties。
 
 任务没有单独的执行器。每个步骤向任务私有 Thread 发送一次用户消息，因此工具、取消和历史与普通对话共用一条路径。调度是串行的：同一时刻只有一个 ready 步骤进入 running。Thread 标识存在 `tasks.input_json` 的 `thread_id` 字段，步骤正文存在 `task_steps.input_json` 的 `content` 字段。启动恢复先处理 Run，再处理 running 任务。
 
@@ -61,4 +61,4 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 ## 未实现但已占位
 
-工具定义、调用、权限和云端只读执行已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。协作、记忆、事件、Worker、审计、Outbox 和 Artifact 仍只有表。审批行会在工具等待时写入，批准后的恢复还没有执行器。Artifact 内容寻址写入、Secret Store 和 Web Console 没有代码。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。
+工具定义、调用、权限、云端只读执行和审批恢复已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。协作、记忆、事件、Worker、审计、Outbox 和 Artifact 仍只有表。Artifact 内容寻址写入、Secret Store 和 Web Console 没有代码。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。

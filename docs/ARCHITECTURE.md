@@ -56,6 +56,6 @@ personal-agent-database ----> SQLite WAL
 
 ## 还没有运行的模块
 
-Tool Gateway 已执行云端只读工具。Task Engine 已按依赖执行步骤。消息总线、Reflection、记忆写入、事件、调度、Worker 和审计查询仍只有表结构或配置项。审批记录会在工具策略为 approval 时创建，但批准后还不能恢复执行。不要从目录名称推断其余模块已经可执行。
+Tool Gateway 已执行云端只读工具。需要审批的调用会停下，直到决定携带相同的 payload hash。Task Engine 已按依赖执行步骤，步骤停在审批时会在批准后继续。消息总线、Reflection、记忆写入、事件、调度、Worker 和审计查询仍只有表结构或配置项。不要从目录名称推断其余模块已经可执行。
 
 目标形态仍然是规格中的模块化单体：Router、常驻专业 Agent、临时 Agent、平行 Reflection、Webhook 加 Reconciliation、出站 Worker。拆分服务或增加基础设施之前，必须先有测试证明单进程方案不够。

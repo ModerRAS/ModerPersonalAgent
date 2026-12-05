@@ -12,12 +12,12 @@ use axum::{Json, Router};
 use futures::stream::{self, Stream};
 use personal_agent_common::{now_ms, parse_id, AgentStatus, AppError, RunStatus, Uuid};
 use personal_agent_database::repo::{
-    archive_thread, get_agent, get_model_profile, get_model_profile_by_name, get_run, get_thread,
-    insert_agent, insert_agent_version, insert_thread, list_agent_versions, list_agents,
-    list_messages, list_model_profiles, list_runs, list_threads, list_tool_calls, set_agent_status,
-    transition_run, update_agent_profile, AgentProfilePatch, AgentRecord, AgentVersionRecord,
-    MessageRecord, ModelProfileRecord, NewAgent, NewAgentVersion, NewThread, RunRecord,
-    ThreadRecord, ToolCallRecord, Transition,
+    archive_thread, get_agent, get_approval, get_model_profile, get_model_profile_by_name, get_run,
+    get_thread, insert_agent, insert_agent_version, insert_thread, list_agent_versions,
+    list_agents, list_approvals, list_messages, list_model_profiles, list_runs, list_threads,
+    list_tool_calls, set_agent_status, transition_run, update_agent_profile, AgentProfilePatch,
+    AgentRecord, AgentVersionRecord, ApprovalRecord, MessageRecord, ModelProfileRecord, NewAgent,
+    NewAgentVersion, NewThread, RunRecord, ThreadRecord, ToolCallRecord, Transition,
 };
 use personal_agent_database::Database;
 use personal_agent_runtime::{
@@ -76,6 +76,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks/:id/steps", get(list_task_step_route))
         .route("/api/v1/tasks/:id/cancel", post(cancel_task_route))
         .route("/api/v1/tasks/:id/resume", post(resume_task_route))
+        .route("/api/v1/approvals", get(list_approval_route))
+        .route("/api/v1/approvals/:id", get(get_approval_route))
+        .route("/api/v1/approvals/:id/decide", post(decide_approval_route))
         .fallback(unknown_route)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
@@ -695,6 +698,49 @@ async fn replay_run_events(
         ),
     );
     Ok(Sse::new(stream::iter(events.into_iter().map(Ok))))
+}
+
+async fn list_approval_route(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Vec<ApprovalRecord>>, ApiError> {
+    let (limit, offset) = page(&query);
+    Ok(Json(
+        list_approvals(&state.db, query.status.as_deref(), limit, offset).await?,
+    ))
+}
+
+async fn get_approval_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ApprovalRecord>, ApiError> {
+    Ok(Json(get_approval(&state.db, parse_id(&id)?).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct DecideApprovalBody {
+    decision: String,
+    payload_hash: String,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn decide_approval_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<DecideApprovalBody>,
+) -> Result<Json<RunOutcome>, ApiError> {
+    Ok(Json(
+        state
+            .runtime
+            .decide_approval(
+                parse_id(&id)?,
+                &body.decision,
+                &body.payload_hash,
+                &body.reason,
+            )
+            .await?,
+    ))
 }
 
 async fn attach_request_id(request: Request<axum::body::Body>, next: Next) -> Response {

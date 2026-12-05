@@ -659,7 +659,7 @@ async fn profile_patch_rejects_blank_names() {
 #[tokio::test]
 async fn restart_marks_a_running_tool_call_unknown() {
     let (db, path) = setup().await;
-    ensure_builtin_tools(&db, 1).await.unwrap();
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
     let agent = insert_agent(&db, sample_agent("工具恢复", 80))
         .await
         .unwrap();

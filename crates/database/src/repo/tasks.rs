@@ -535,8 +535,11 @@ pub fn can_transition_step(from: &str, to: &str) -> bool {
             | ("running", "unknown")
             | ("running", "waiting")
             | ("running", "ready")
-            | ("waiting", "cancelled")
+            | ("waiting", "running")
+            | ("waiting", "succeeded")
             | ("waiting", "failed")
+            | ("waiting", "cancelled")
+            | ("waiting", "unknown")
             | ("failed", "ready")
     )
 }

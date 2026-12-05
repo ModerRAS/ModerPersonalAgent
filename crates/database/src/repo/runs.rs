@@ -702,7 +702,7 @@ async fn recover_in(conn: &mut SqliteConnection, now_ms: i64) -> Result<Recovery
     })
 }
 
-async fn apply_transition(
+pub(crate) async fn apply_transition(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     current: &RunRecord,
     transition: &Transition,
@@ -822,7 +822,7 @@ async fn insert_usage(
     Ok(())
 }
 
-async fn load_run_tx(
+pub(crate) async fn load_run_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     id: Uuid,
 ) -> Result<RunRecord, DbError> {

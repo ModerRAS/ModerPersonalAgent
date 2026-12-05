@@ -105,6 +105,8 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 5. When 幂等工具已经有相同参数的成功结果时，Personal Agent shall 复用该结果，并且 shall 不再次执行处理函数。
 6. When 工具执行位置不是 cloud 时，Personal Agent shall 不在云端代为执行。
 7. While 本次 Run 的工具调用次数达到上限，Personal Agent shall 在执行这批工具之前停止。
+8. When 用户批准等待中的工具且提交的 payload hash 与当前参数一致时，Personal Agent shall 执行该工具并继续原来的 Run。
+9. When payload hash 不一致、审批被拒绝或审批已过期时，Personal Agent shall 不执行处理函数。
 
 ### 需求 9 - 任务执行
 

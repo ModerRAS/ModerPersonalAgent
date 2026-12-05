@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sqlx::Row;
+
 use personal_agent_common::{now_ms, AgentStatus, AppError, Clock, RunStatus, Uuid, WaitReason};
 use personal_agent_database::repo::{
     create_task, ensure_builtin_tools, ensure_defaults, get_agent, get_model_profile_by_name,
@@ -751,7 +753,7 @@ fn scripted_tool(name: &'static str) -> Arc<MockProvider> {
 #[tokio::test]
 async fn echo_tool_result_is_sent_back_to_the_model() {
     let (db, path) = setup().await;
-    ensure_builtin_tools(&db, 1).await.unwrap();
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
     let agent_id = seed(&db, 32_000).await;
     let thread_id = thread(&db, agent_id).await;
     let provider = Arc::new(MockProvider::echo());
@@ -787,7 +789,7 @@ async fn echo_tool_result_is_sent_back_to_the_model() {
 #[tokio::test]
 async fn invalid_tool_arguments_do_not_execute() {
     let (db, path) = setup().await;
-    ensure_builtin_tools(&db, 1).await.unwrap();
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
     let agent_id = seed(&db, 32_000).await;
     let thread_id = thread(&db, agent_id).await;
     let provider = Arc::new(MockProvider::from_fn(|_| {
@@ -909,6 +911,253 @@ async fn approval_policy_waits_without_executing() {
     shutdown(db, path).await;
 }
 
+async fn approval_row(db: &Database, run_id: Uuid) -> (Uuid, String, String) {
+    let row = sqlx::query("SELECT id, payload_hash, status FROM approvals WHERE agent_run_id = ?1")
+        .bind(run_id.to_string())
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+    let id: String = row.try_get("id").unwrap();
+    let hash: String = row.try_get("payload_hash").unwrap();
+    let status: String = row.try_get("status").unwrap();
+    (Uuid::parse_str(&id).unwrap(), hash, status)
+}
+
+#[tokio::test]
+async fn approving_matching_hash_executes_and_continues() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    define_tool(&db, "needs_approval", "approval", "non_idempotent", 1_000).await;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runtime = runtime(
+        db.clone(),
+        scripted_tool("needs_approval"),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let hits_for_handler = Arc::clone(&hits);
+    runtime.register_tool_handler("needs_approval", move |_| {
+        hits_for_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Ok(serde_json::json!({ "n": 1 })) }
+    });
+    let waiting = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "请审批".into(),
+            on_delta: None,
+            task_id: None,
+            task_step_id: None,
+        })
+        .await
+        .unwrap();
+    let (approval_id, payload_hash, status) = approval_row(&db, waiting.run.id).await;
+    assert_eq!(status, "pending");
+    let mismatch = runtime
+        .decide_approval(approval_id, "approve", "wrong", "摘要不对")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mismatch, AppError::Validation { .. }),
+        "{mismatch}"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(approval_row(&db, waiting.run.id).await.2, "pending");
+
+    let outcome = runtime
+        .decide_approval(approval_id, "approve", &payload_hash, "同意")
+        .await
+        .unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Succeeded);
+    assert_eq!(outcome.assistant_message.unwrap().content, "tool-ok");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let calls = list_tool_calls(&db, outcome.run.id).await.unwrap();
+    assert_eq!(calls[0].status, "succeeded");
+    assert_eq!(calls[0].result_json.as_deref(), Some(r#"{"n":1}"#));
+    let consumed: Option<i64> =
+        sqlx::query_scalar("SELECT consumed_at FROM approvals WHERE id = ?1")
+            .bind(approval_id.to_string())
+            .fetch_one(db.read_pool())
+            .await
+            .unwrap();
+    assert!(consumed.is_some());
+    let again = runtime
+        .decide_approval(approval_id, "approve", &payload_hash, "再来一次")
+        .await
+        .unwrap_err();
+    assert!(matches!(again, AppError::Conflict { .. }), "{again}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn rejecting_or_expiring_an_approval_does_not_execute() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    define_tool(&db, "needs_approval", "approval", "non_idempotent", 1_000).await;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runtime = runtime(
+        db.clone(),
+        scripted_tool("needs_approval"),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let hits_for_handler = Arc::clone(&hits);
+    runtime.register_tool_handler("needs_approval", move |_| {
+        hits_for_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Ok(serde_json::json!({ "n": 1 })) }
+    });
+    let waiting = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "请拒绝".into(),
+            on_delta: None,
+            task_id: None,
+            task_step_id: None,
+        })
+        .await
+        .unwrap();
+    let (approval_id, payload_hash, _) = approval_row(&db, waiting.run.id).await;
+    let rejected = runtime
+        .decide_approval(approval_id, "reject", &payload_hash, "不同意")
+        .await
+        .unwrap();
+    assert_eq!(rejected.run.status, RunStatus::Failed);
+    assert!(rejected
+        .run
+        .error_json
+        .unwrap()
+        .contains("APPROVAL_REJECTED"));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(approval_row(&db, waiting.run.id).await.2, "rejected");
+    let calls = list_tool_calls(&db, rejected.run.id).await.unwrap();
+    assert_eq!(calls[0].status, "failed");
+
+    let thread_id = thread(&db, agent_id).await;
+    let waiting = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "会过期".into(),
+            on_delta: None,
+            task_id: None,
+            task_step_id: None,
+        })
+        .await
+        .unwrap();
+    let (approval_id, payload_hash, _) = approval_row(&db, waiting.run.id).await;
+    let id = approval_id.to_string();
+    db.write(move |mut conn| async move {
+        let result = sqlx::query("UPDATE approvals SET expires_at = 1 WHERE id = ?1")
+            .bind(id)
+            .execute(&mut conn)
+            .await
+            .map(|_| ())
+            .map_err(personal_agent_database::DbError::from);
+        (conn, result)
+    })
+    .await
+    .unwrap();
+    let expired = runtime
+        .decide_approval(approval_id, "approve", &payload_hash, "太晚")
+        .await
+        .unwrap();
+    assert_eq!(expired.run.status, RunStatus::Failed);
+    assert!(expired.run.error_json.unwrap().contains("APPROVAL_EXPIRED"));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(approval_row(&db, waiting.run.id).await.2, "expired");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn approved_task_step_continues_until_the_task_succeeds() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    define_tool(&db, "needs_approval", "approval", "non_idempotent", 1_000).await;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider = Arc::new(MockProvider::from_fn(|request| {
+        let last_user = request
+            .messages
+            .iter()
+            .rposition(|message| message.role == "user");
+        let content = last_user
+            .map(|index| request.messages[index].content.clone())
+            .unwrap_or_default();
+        let has_tool = last_user
+            .map(|index| {
+                request.messages[index + 1..]
+                    .iter()
+                    .any(|message| message.role == "tool")
+            })
+            .unwrap_or(false);
+        Box::pin(async move {
+            if content == "完成" {
+                return text_response("echo: 完成");
+            }
+            if has_tool {
+                return text_response("tool-ok");
+            }
+            Ok(ModelResponse {
+                output: ModelOutput::ToolCalls(vec![ToolCallRequest {
+                    id: "call".into(),
+                    name: "needs_approval".into(),
+                    arguments_json: r#"{"text":"same"}"#.into(),
+                }]),
+                usage: TokenUsage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cached_tokens: 0,
+                    reasoning_tokens: 0,
+                },
+                provider_request_id: None,
+            })
+        })
+    }));
+    let runtime = task_runtime(db.clone(), provider);
+    let hits_for_handler = Arc::clone(&hits);
+    runtime.register_tool_handler("needs_approval", move |_| {
+        hits_for_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Ok(serde_json::json!({ "n": 1 })) }
+    });
+    let waiting = runtime
+        .run_task(TaskSpec {
+            title: "需要批准".into(),
+            description: String::new(),
+            assigned_agent_id: agent_id,
+            failure_policy: "fail_fast".into(),
+            idempotency_key: None,
+            steps: vec![
+                task_step("审批", "请审批", 0, vec![]),
+                task_step("收尾", "完成", 0, vec![0]),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(waiting.task.status, RunStatus::Waiting);
+    assert_eq!(waiting.steps[0].status, "waiting");
+    assert_eq!(waiting.steps[1].status, "pending");
+    let run = list_runs_for_task(&db, waiting.task.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let (approval_id, payload_hash, _) = approval_row(&db, run.id).await;
+    runtime
+        .decide_approval(approval_id, "approve", &payload_hash, "继续任务")
+        .await
+        .unwrap();
+    let task = personal_agent_database::repo::get_task(&db, waiting.task.id)
+        .await
+        .unwrap();
+    let steps = personal_agent_database::repo::list_steps(&db, waiting.task.id)
+        .await
+        .unwrap();
+    assert_eq!(task.status, RunStatus::Succeeded);
+    assert_eq!(steps[0].status, "succeeded");
+    assert_eq!(steps[1].status, "succeeded");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    shutdown(db, path).await;
+}
+
 #[tokio::test]
 async fn tool_timeout_is_unknown_and_is_not_retried() {
     let (db, path) = setup().await;
@@ -1000,7 +1249,7 @@ async fn idempotent_tool_replays_a_previous_success() {
 #[tokio::test]
 async fn tool_call_limit_stops_before_execution() {
     let (db, path) = setup().await;
-    ensure_builtin_tools(&db, 1).await.unwrap();
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
     let agent_id = seed(&db, 32_000).await;
     let thread_id = thread(&db, agent_id).await;
     let provider = Arc::new(MockProvider::echo());
@@ -1119,7 +1368,7 @@ fn task_runtime(db: Database, provider: Arc<MockProvider>) -> AgentRuntime {
 #[tokio::test]
 async fn dependent_steps_run_in_order_and_keep_history() {
     let (db, path) = setup().await;
-    ensure_builtin_tools(&db, 1).await.unwrap();
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
     let agent_id = seed(&db, 32_000).await;
     let provider = Arc::new(MockProvider::echo());
     let runtime = task_runtime(db.clone(), provider.clone());

@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use personal_agent_common::{
-    exceeds_limit, new_id, utc_day_start_ms, utc_month_start_ms, AppError, Clock, RunStatus, Uuid,
-    WaitReason,
+    exceeds_limit, new_id, sha256_hex, utc_day_start_ms, utc_month_start_ms, AppError, Clock,
+    RunStatus, Uuid, WaitReason,
 };
 use personal_agent_database::repo::{
-    finish_run, get_agent, get_model_profile, get_run, get_thread, insert_message,
-    insert_model_request, insert_run, insert_snapshot, recent_messages, settle_model_request,
-    sum_cost_since, sum_run_cost, sum_run_tokens, transition_run, MessageRecord, ModelSettlement,
+    claim_approval, finish_run, get_agent, get_approval, get_model_profile, get_run, get_thread,
+    get_tool_call, insert_message, insert_model_request, insert_run, insert_snapshot,
+    list_messages, list_tool_calls, recent_messages, settle_model_request, sum_cost_since,
+    sum_run_cost, sum_run_tokens, transition_run, AgentRecord, MessageRecord, ModelSettlement,
     NewMessage, NewModelRequest, NewRun, NewSnapshot, RunFinish, RunRecord, ToolCallRecord,
     Transition,
 };
@@ -236,13 +237,132 @@ impl AgentRuntime {
             "Agent Run 开始"
         );
 
+        self.drive_run(user_message, run, agent, now, 0, input.on_delta)
+            .await
+    }
+
+    pub async fn decide_approval(
+        &self,
+        approval_id: Uuid,
+        decision: &str,
+        payload_hash: &str,
+        reason: &str,
+    ) -> Result<RunOutcome, AppError> {
+        if decision != "approve" && decision != "reject" {
+            return Err(AppError::Validation {
+                message: "审批决定只能是 approve 或 reject".into(),
+            });
+        }
+        let approval = get_approval(&self.db, approval_id).await?;
+        if approval.status != "pending" {
+            return Err(AppError::Conflict {
+                message: "审批已经处理".into(),
+            });
+        }
+        let run_id = approval.agent_run_id.ok_or_else(|| AppError::Conflict {
+            message: "审批没有关联 Run".into(),
+        })?;
+        let request: Value =
+            serde_json::from_str(&approval.request_json).map_err(|_| AppError::Validation {
+                message: "审批请求不是有效的 JSON".into(),
+            })?;
+        let tool_call_id = request
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(|| AppError::Validation {
+                message: "审批请求缺少工具调用".into(),
+            })?;
+        let call = get_tool_call(&self.db, tool_call_id).await?;
+        let live_hash = sha256_hex(call.arguments_json.as_bytes());
+        if payload_hash != approval.payload_hash || live_hash != approval.payload_hash {
+            return Err(AppError::Validation {
+                message: "审批摘要与当前工具参数不一致，没有执行".into(),
+            });
+        }
+        let existing = get_run(&self.db, run_id).await?;
+        let agent = get_agent(&self.db, existing.agent_id).await?;
+        if agent.status.as_str() != "active" {
+            return Err(AppError::Conflict {
+                message: "Agent 未启用，不能继续执行".into(),
+            });
+        }
+        let thread = get_thread(&self.db, existing.thread_id).await?;
+        if thread.status != "active" {
+            return Err(AppError::Conflict {
+                message: "对话已归档，不能继续执行".into(),
+            });
+        }
+        let user_message = self.latest_user_message(existing.thread_id).await?;
+        let claimed = claim_approval(
+            &self.db,
+            approval_id,
+            tool_call_id,
+            &call.arguments_json,
+            payload_hash,
+            decision,
+            "local-operator",
+            reason,
+            self.now_ms(),
+        )
+        .await?;
+        let outcome = if claimed.effect == "approved" {
+            let _permit = self.gate.try_acquire(agent.id)?;
+            let execution = self.tools.execute_approved(claimed.call).await?;
+            let now = self.now_ms();
+            self.record_tool_result(&claimed.run, &execution.call, now)
+                .await?;
+            if let Some(halt) = execution.halt {
+                self.apply_halt(&user_message, claimed.run.id, now, halt)
+                    .await?
+            } else {
+                let used = list_tool_calls(&self.db, claimed.run.id).await?.len() as u32;
+                let running = get_run(&self.db, claimed.run.id).await?;
+                let started_at = running.started_at.unwrap_or(now);
+                self.drive_run(user_message, running, agent, started_at, used, None)
+                    .await?
+            }
+        } else {
+            self.record_tool_result(&claimed.run, &claimed.call, self.now_ms())
+                .await?;
+            RunOutcome {
+                user_message,
+                run: claimed.run,
+                assistant_message: None,
+            }
+        };
+        self.settle_task_after_run(&outcome.run).await?;
+        let run = get_run(&self.db, outcome.run.id).await?;
+        Ok(RunOutcome { run, ..outcome })
+    }
+
+    async fn latest_user_message(&self, thread_id: Uuid) -> Result<MessageRecord, AppError> {
+        let messages = list_messages(&self.db, thread_id, 500, 0).await?;
+        messages
+            .into_iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .ok_or_else(|| AppError::Validation {
+                message: "找不到触发这次执行的用户消息".into(),
+            })
+    }
+
+    async fn drive_run(
+        &self,
+        user_message: MessageRecord,
+        run: RunRecord,
+        agent: AgentRecord,
+        started_at: i64,
+        mut tool_calls_used: u32,
+        on_delta: Option<mpsc::Sender<String>>,
+    ) -> Result<RunOutcome, AppError> {
+        let thread_id = user_message.thread_id;
         let budget = resolve_budget(&self.config, &agent.budget_config_json)?;
-        let mut tool_calls_used = 0u32;
         let rounds = self.config.max_iterations.max(1);
         for _round in 0..rounds {
             let checked_at = self.clock.now_ms();
             if budget.max_run_duration_ms > 0
-                && checked_at.saturating_sub(now) > budget.max_run_duration_ms
+                && checked_at.saturating_sub(started_at) > budget.max_run_duration_ms
             {
                 return self
                     .fail_before_model(
@@ -268,7 +388,7 @@ impl AgentRuntime {
                     .await;
             }
 
-            let history = recent_messages(&self.db, thread.id, self.config.history_limit).await?;
+            let history = recent_messages(&self.db, thread_id, self.config.history_limit).await?;
             let items = history
                 .iter()
                 .map(|message| HistoryItem {
@@ -421,7 +541,7 @@ impl AgentRuntime {
                 match item {
                     Ok(StreamItem::Delta(delta)) => {
                         text.push_str(&delta);
-                        if let Some(sender) = &input.on_delta {
+                        if let Some(sender) = &on_delta {
                             if sender.send(delta).await.is_err() {
                                 // 客户端已经断开，执行和持久化继续。
                             }
@@ -494,7 +614,7 @@ impl AgentRuntime {
                         result_json: Some(json!({ "kind": "text" }).to_string()),
                         error_json: None,
                         assistant: Some(NewMessage {
-                            thread_id: thread.id,
+                            thread_id,
                             agent_id: agent.id,
                             agent_run_id: Some(run.id),
                             role: "assistant".into(),
@@ -654,6 +774,18 @@ impl AgentRuntime {
             },
         )
         .await?;
+        if call.status != "awaiting_approval" {
+            self.record_tool_result(run, call, now_ms).await?;
+        }
+        Ok(())
+    }
+
+    async fn record_tool_result(
+        &self,
+        run: &RunRecord,
+        call: &ToolCallRecord,
+        now_ms: i64,
+    ) -> Result<(), AppError> {
         let result_body = call
             .result_json
             .clone()
