@@ -1,6 +1,6 @@
 # 安全
 
-当前进程没有登录。默认绑定 `127.0.0.1:8080`。在认证完成前，不要把端口公布到公网，也不要去掉本机绑定后直接交给反向代理以外的网络。
+默认绑定 `127.0.0.1:8080`。未配置 `auth.password_env` 时，HTTP 是本机开放模式，不能改绑到非环回地址。配置后，管理 API 需要登录会话和 CSRF。Webhook 仍用 HMAC，不走会话。
 
 ## 已经落实
 
@@ -22,10 +22,8 @@
 
 ## 还没有落实
 
-- 用户 Session、CSRF、登录频率限制。
 - Secret Store 和主密钥轮换。现在密钥只存在进程环境变量里。
 - 工具路径、主机和操作类型的权限判断。当前没有会访问文件或网络的内置工具。
-- 把审批决定者从固定的 `local-operator` 换成已登录用户。
 - Prompt Injection 的结构化隔离。系统提示只是文字，不能代替 Tool Gateway。
 - SSRF、路径穿越和符号链接检查。这些要等 HTTP 工具和 Worker 文件系统出现。
 - 审计查询 API。表已经是追加写。
@@ -37,4 +35,8 @@ GitHub、网页、文件、邮件和 Worker 返回的文本都应按不可信数
 
 ## 日志
 
-结构化日志可以包含 `agent_id`、`agent_run_id`、`thread_id`。不要记录 API Key、Webhook 密钥、配对码、Worker 凭据、Cookie、SSH 私钥或完整的供应商错误正文。
+结构化日志可以包含 `agent_id`、`agent_run_id`、`thread_id`。不要记录 API Key、Webhook 密钥、操作者密码、配对码、Worker 凭据、Cookie、SSH 私钥或完整的供应商错误正文。
+
+## 登录
+
+`auth.password_env` 指向环境变量名。密码不进配置和数据库。会话 Cookie `pa_session` 是 HttpOnly、SameSite=Strict，数据库只保存它的 SHA-256。CSRF 令牌同样只存哈希，修改请求要带 `X-CSRF-Token`。连续错误登录会暂时拒绝。启用登录后，审批的 `decided_by` 是配置里的操作者名称。

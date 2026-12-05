@@ -299,6 +299,7 @@ impl AgentRuntime {
         decision: &str,
         payload_hash: &str,
         reason: &str,
+        decided_by: &str,
     ) -> Result<RunOutcome, AppError> {
         if decision != "approve" && decision != "reject" {
             return Err(AppError::Validation {
@@ -353,7 +354,7 @@ impl AgentRuntime {
             &call.arguments_json,
             payload_hash,
             decision,
-            "local-operator",
+            decided_by,
             reason,
             self.now_ms(),
         )

@@ -195,3 +195,17 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 6. When Worker 在任务开始前断开，Personal Agent shall 把任务放回队列。
 7. When Worker 在任务开始后断开，Personal Agent shall 把任务和 Run 标为 unknown，并且 shall 不自动再执行。
 8. While 尚未启用 TLS，when 配置把 Worker gRPC 绑定到非环回地址，Personal Agent shall 拒绝启动。
+
+### 需求 15 - 登录与管理界面
+
+**用户故事：** 作为操作者，我希望用密码进入管理界面，并让审批记录下是谁做的决定。
+
+#### 验收标准
+
+1. While 没有配置密码环境变量，when 把 HTTP 绑定到非环回地址，Personal Agent shall 拒绝启动。
+2. When 密码不正确时，Personal Agent shall 拒绝登录，并且 shall 不在响应或日志中回显密码。
+3. While 已启用登录，when 请求没有有效会话，Personal Agent shall 拒绝管理 API。健康检查、登录和带 HMAC 的 Webhook 除外。
+4. While 已启用登录，when 修改请求没有匹配的 CSRF 令牌，Personal Agent shall 拒绝该请求。
+5. When 操作者批准一条审批，Personal Agent shall 把决定者记为已登录的操作者。
+6. When 进程重新打开同一数据库，Personal Agent shall 仍然接受尚未过期且未吊销的会话。
+7. When 操作者打开管理界面，Personal Agent shall 提供创建 Agent、发起对话、发送消息和决定审批的页面。

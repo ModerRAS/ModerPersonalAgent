@@ -1,9 +1,13 @@
-//! 用户侧 HTTP API。认证留到后续阶段，因此服务只应绑定本机或由反向代理保护。
+//! 用户侧 HTTP API。未配置登录密码时只应绑定本机。
+
+mod auth;
+
+pub use auth::{AuthGate, Operator};
 
 use std::convert::Infallible;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event, Sse};
@@ -41,10 +45,20 @@ use tokio_stream::StreamExt;
 pub struct AppState {
     pub db: Database,
     pub runtime: AgentRuntime,
+    /// `None` 表示本机开放模式，审批决定者记为 `local-operator`。
+    pub auth: Option<AuthGate>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(auth::console_page))
+        .route("/console", get(auth::console_page))
+        .route(
+            "/api/v1/session",
+            get(auth::session_route)
+                .post(auth::login_route)
+                .delete(auth::logout_route),
+        )
         .route("/api/v1/health", get(health))
         .route("/api/v1/ready", get(ready))
         .route("/api/v1/agents", get(list_agent_route).post(create_agent))
@@ -133,6 +147,10 @@ pub fn router(state: AppState) -> Router {
         .fallback(unknown_route)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::guard,
+        ))
         .layer(axum::middleware::from_fn(attach_request_id))
         .with_state(state)
 }
@@ -1029,6 +1047,7 @@ struct DecideApprovalBody {
 
 async fn decide_approval_route(
     State(state): State<AppState>,
+    Extension(operator): Extension<Operator>,
     Path(id): Path<String>,
     Json(body): Json<DecideApprovalBody>,
 ) -> Result<Json<RunOutcome>, ApiError> {
@@ -1039,6 +1058,7 @@ async fn decide_approval_route(
             &body.decision,
             &body.payload_hash,
             &body.reason,
+            &operator.name,
         )
         .await?;
     state.runtime.maybe_auto_reflect(&outcome.run).await;
@@ -1395,7 +1415,7 @@ async fn attach_request_id(request: Request<axum::body::Body>, next: Next) -> Re
     response
 }
 
-struct ApiError(AppError);
+pub(crate) struct ApiError(pub(crate) AppError);
 
 impl From<AppError> for ApiError {
     fn from(err: AppError) -> Self {
@@ -1409,6 +1429,7 @@ impl IntoResponse for ApiError {
             "VALIDATION_ERROR" => StatusCode::BAD_REQUEST,
             "NOT_FOUND" => StatusCode::NOT_FOUND,
             "CONFLICT" => StatusCode::CONFLICT,
+            "UNAUTHENTICATED" => StatusCode::UNAUTHORIZED,
             "PERMISSION_ERROR" => StatusCode::FORBIDDEN,
             "BUDGET_EXCEEDED" | "OVERLOADED" => StatusCode::TOO_MANY_REQUESTS,
             "UNKNOWN_SIDE_EFFECT" | "PROVIDER_ERROR" => StatusCode::BAD_GATEWAY,

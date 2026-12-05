@@ -35,7 +35,7 @@ Tonic 和 Protobuf 已用于环回地址上的 Worker 流。React 和 Playwright
 
 ## 数据
 
-九个迁移位于 `crates/database/migrations`。写路径是一个 actor：调用方把闭包送进有界通道，单连接执行并返回结果。读路径是连接池。事务不能包含网络请求。
+十个迁移位于 `crates/database/migrations`。写路径是一个 actor：调用方把闭包送进有界通道，单连接执行并返回结果。读路径是连接池。事务不能包含网络请求。
 
 标识使用 UUIDv7。时间使用 UTC 毫秒。费用使用整数微单位，0 表示该限制未启用。
 
@@ -69,4 +69,4 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 ## 未实现但已占位
 
-工具定义、调用、权限、云端只读执行和审批恢复已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。委派和 Agent 消息投递已经接入。记忆的版本、授权、检索和上下文注入已经接入。反思的平行 Run、过期、只读和接受后注入已经接入。事件入口、Webhook HMAC、触发器投递、进程内 Outbox 和调度已经接入。Outbox 还没有外部 HTTP 出口。环回地址上的 Worker gRPC、配对哈希和 `local_echo` 派发已经接入。TLS、真实本机能力、Reconciliation、任意 cron、审计查询和 Artifact 仍未实现。Artifact 内容寻址写入、Secret Store 和 Web Console 没有代码。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。独立的上下文检查器还没有实现。
+工具定义、调用、权限、云端只读执行和审批恢复已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。委派和 Agent 消息投递已经接入。记忆的版本、授权、检索和上下文注入已经接入。反思的平行 Run、过期、只读和接受后注入已经接入。事件入口、Webhook HMAC、触发器投递、进程内 Outbox 和调度已经接入。Outbox 还没有外部 HTTP 出口。环回地址上的 Worker gRPC、配对哈希和 `local_echo` 派发已经接入。单用户登录、CSRF 和管理界面已经接入。TLS、真实本机能力、Reconciliation、任意 cron、审计查询和 Artifact 仍未实现。Artifact 内容寻址写入和 Secret Store 没有代码。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。独立的上下文检查器还没有实现。

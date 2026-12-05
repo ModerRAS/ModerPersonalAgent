@@ -63,6 +63,12 @@ default_policy = "risk_based"
 root = "/var/lib/personal-agent/artifacts"
 max_upload_bytes = 104857600
 
+[auth]
+# 非空时，这个环境变量的值是操作者密码。密码不写入配置或数据库。
+password_env = ""
+operator_name = "operator"
+session_ttl_seconds = 43200
+
 [logging]
 level = "info"
 json = true

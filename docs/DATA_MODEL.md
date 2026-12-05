@@ -1,6 +1,6 @@
 # 数据模型
 
-事实来源是 `crates/database/migrations/`。下面是当前九个迁移的约束摘要。改表时先加迁移，再改这段说明。
+事实来源是 `crates/database/migrations/`。下面是当前十个迁移的约束摘要。改表时先加迁移，再改这段说明。
 
 通用约定：主键 TEXT，存 UUIDv7。时间是 UTC Unix 毫秒 INTEGER。JSON 列使用 `json_valid()`。可空幂等键使用部分唯一索引，避免多个 NULL 互相冲突。
 
@@ -53,6 +53,10 @@
 
 - `worker_pairing_codes` 只保存配对码的 SHA-256。明文只在创建响应里出现一次。过期或已消费的码不能再次使用。
 - `worker_credentials` 只保存长期凭据的 SHA-256。吊销 Worker 时，仍为 active 的凭据一并标为 revoked。
+
+## 0010 登录会话
+
+- `operator_sessions` 只保存会话令牌和 CSRF 的 SHA-256。密码不进数据库。吊销写入 `revoked_at`，过期会话不能继续使用。
 
 ## 0007 文件与安全
 

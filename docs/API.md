@@ -11,6 +11,7 @@
 | VALIDATION_ERROR | 400 |
 | NOT_FOUND | 404 |
 | CONFLICT | 409 |
+| UNAUTHENTICATED | 401 |
 | PERMISSION_ERROR | 403 |
 | BUDGET_EXCEEDED | 429 |
 | OVERLOADED | 429 |
@@ -19,7 +20,7 @@
 | STORAGE_ERROR | 500 |
 | INTERNAL_ERROR | 500 |
 
-本轮没有认证。服务应绑定本机。
+未配置 `auth.password_env` 时，服务应绑定本机，审批决定者是 `local-operator`。配置后，除健康检查、`GET/POST /session` 和 Webhook 外都需要会话。修改请求还要带 `X-CSRF-Token`。管理界面在 `/`。
 
 ## 系统
 
@@ -126,7 +127,13 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 决定请求包含 `decision`、`payload_hash` 和可选的 `reason`。`decision` 只能是 `approve` 或 `reject`。`payload_hash` 必须等于创建审批时保存的摘要，也必须等于当前工具参数的 SHA-256。不一致时返回 400，审批保持 pending，工具不会执行。
 
-批准后把审批标为 approved 并写入 `consumed_at`，然后执行原来的工具调用，再继续这次 Run 的模型循环。拒绝或过期把 Run 标为 failed，不调用处理函数。重复决定返回 409。当前没有登录，决定者记为 `local-operator`。
+批准后把审批标为 approved 并写入 `consumed_at`，然后执行原来的工具调用，再继续这次 Run 的模型循环。拒绝或过期把 Run 标为 failed，不调用处理函数。重复决定返回 409。启用登录时，`decided_by` 是操作者名称；否则是 `local-operator`。
+
+## 登录
+
+- `GET /session` 返回 `auth_required`、`authenticated` 和 `operator`。
+- `POST /session` 提交 `{ "password": "..." }`。成功时设置 `pa_session` 和 `pa_csrf` Cookie，响应里的 `csrf_token` 只出现这一次。密码错误返回 403，并且不回显密码。尝试过多返回 429。
+- `DELETE /session` 需要会话和 CSRF，吊销当前会话。
 
 ## Delegation
 

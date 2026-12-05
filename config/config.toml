@@ -62,6 +62,11 @@ default_policy = "risk_based"
 root = "data/artifacts"
 max_upload_bytes = 104857600
 
+[auth]
+password_env = ""
+operator_name = "operator"
+session_ttl_seconds = 43200
+
 [logging]
 level = "info"
 json = true

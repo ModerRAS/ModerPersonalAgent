@@ -118,6 +118,7 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
     let state = AppState {
         db: db.clone(),
         runtime: runtime.clone(),
+        auth: load_auth(config)?,
     };
     Ok(Server {
         router: router(state),
@@ -126,6 +127,22 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
         runtime,
         worker_grpc,
     })
+}
+
+fn load_auth(config: &Config) -> anyhow::Result<Option<personal_agent_api::AuthGate>> {
+    let name = config.auth.password_env.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let password = std::env::var(name).unwrap_or_default();
+    if password.chars().count() < 8 {
+        anyhow::bail!("环境变量 {name} 必须至少包含 8 个字符");
+    }
+    Ok(Some(personal_agent_api::AuthGate::new(
+        password,
+        config.auth.operator_name.trim().to_string(),
+        (config.auth.session_ttl_seconds as i64).saturating_mul(1_000),
+    )))
 }
 
 fn runtime_config(config: &Config) -> RuntimeConfig {

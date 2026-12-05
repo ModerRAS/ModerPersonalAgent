@@ -113,3 +113,7 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 ## ADR-028 Worker 凭据和已开始任务
 
 配对码和长期凭据只保存 SHA-256，明文不进 `workers` 表，也不写日志。配对码消费和 Worker 登记放在调用方顺序完成；码过期、已用或不存在时返回同一句“无效”，不回显原文。gRPC 在有 TLS 之前拒绝非环回绑定。能力声明不是授权，云端仍不执行 `execution_location=worker` 的工具。幂等工具只在上一次调用已经 succeeded 时复用结果。未开始的 Job 在断线后回到队列。已经写入 `started_at` 的 Job 标为 unknown，Run 先从 waiting 回到 running，再进入 unknown，不自动派发第二次。等待中的 Run 不能直接改成 unknown。
+
+## ADR-029 单用户会话
+
+操作者密码只放在 `auth.password_env` 指向的环境变量里，不写入配置文件或数据库。会话令牌和 CSRF 令牌只保存 SHA-256。Cookie `pa_session` 是 HttpOnly、SameSite=Strict。修改请求必须带 `X-CSRF-Token`，并且和库存哈希一致。错误密码和过多尝试的错误信息不包含提交的密码。启用登录后，审批 `decided_by` 使用配置中的操作者名称。未启用时服务只能绑定环回地址，决定者保持 `local-operator`。Webhook 继续使用 HMAC，不要求会话。

@@ -106,13 +106,13 @@ P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记�
 
 | ID | 标题 | 依赖 | 状态 |
 | --- | --- | --- | --- |
-| P9-01 | 单用户登录、Session、CSRF | P1-07 | TODO |
+| P9-01 | 单用户登录、Session、CSRF | P1-07 | DONE |
 | P9-02 | Secret Store，主密钥不进数据库 | P0-02 | TODO |
 | P9-03 | Approval 绑定 payload hash，一次性消费 | P2-02 | TODO |
 | P9-04 | Audit 查询接口 | P0-03 | TODO |
-| P9-05 | React 管理界面 | P9-01, P1-07 | TODO |
+| P9-05 | 管理界面 | P9-01, P1-07 | DONE |
 
-在 P9-01 完成前，服务必须继续绑定本机或由外部反向代理限制来源。
+配置 `auth.password_env` 后，除健康检查、登录和 Webhook 外，API 需要会话和 CSRF。密码只存在该环境变量里。未配置时只允许绑定环回地址，审批决定者记为 `local-operator`。管理界面在 `/`，由同一进程提供。
 
 ## Phase 10：可靠性与发布
 

@@ -963,7 +963,13 @@ async fn approving_matching_hash_executes_and_continues() {
     let (approval_id, payload_hash, status) = approval_row(&db, waiting.run.id).await;
     assert_eq!(status, "pending");
     let mismatch = runtime
-        .decide_approval(approval_id, "approve", "wrong", "摘要不对")
+        .decide_approval(
+            approval_id,
+            "approve",
+            "wrong",
+            "摘要不对",
+            "local-operator",
+        )
         .await
         .unwrap_err();
     assert!(
@@ -974,7 +980,13 @@ async fn approving_matching_hash_executes_and_continues() {
     assert_eq!(approval_row(&db, waiting.run.id).await.2, "pending");
 
     let outcome = runtime
-        .decide_approval(approval_id, "approve", &payload_hash, "同意")
+        .decide_approval(
+            approval_id,
+            "approve",
+            &payload_hash,
+            "同意",
+            "local-operator",
+        )
         .await
         .unwrap();
     assert_eq!(outcome.run.status, RunStatus::Succeeded);
@@ -991,7 +1003,13 @@ async fn approving_matching_hash_executes_and_continues() {
             .unwrap();
     assert!(consumed.is_some());
     let again = runtime
-        .decide_approval(approval_id, "approve", &payload_hash, "再来一次")
+        .decide_approval(
+            approval_id,
+            "approve",
+            &payload_hash,
+            "再来一次",
+            "local-operator",
+        )
         .await
         .unwrap_err();
     assert!(matches!(again, AppError::Conflict { .. }), "{again}");
@@ -1029,7 +1047,13 @@ async fn rejecting_or_expiring_an_approval_does_not_execute() {
         .unwrap();
     let (approval_id, payload_hash, _) = approval_row(&db, waiting.run.id).await;
     let rejected = runtime
-        .decide_approval(approval_id, "reject", &payload_hash, "不同意")
+        .decide_approval(
+            approval_id,
+            "reject",
+            &payload_hash,
+            "不同意",
+            "local-operator",
+        )
         .await
         .unwrap();
     assert_eq!(rejected.run.status, RunStatus::Failed);
@@ -1068,7 +1092,13 @@ async fn rejecting_or_expiring_an_approval_does_not_execute() {
     .await
     .unwrap();
     let expired = runtime
-        .decide_approval(approval_id, "approve", &payload_hash, "太晚")
+        .decide_approval(
+            approval_id,
+            "approve",
+            &payload_hash,
+            "太晚",
+            "local-operator",
+        )
         .await
         .unwrap();
     assert_eq!(expired.run.status, RunStatus::Failed);
@@ -1151,7 +1181,13 @@ async fn approved_task_step_continues_until_the_task_succeeds() {
         .remove(0);
     let (approval_id, payload_hash, _) = approval_row(&db, run.id).await;
     runtime
-        .decide_approval(approval_id, "approve", &payload_hash, "继续任务")
+        .decide_approval(
+            approval_id,
+            "approve",
+            &payload_hash,
+            "继续任务",
+            "local-operator",
+        )
         .await
         .unwrap();
     let task = personal_agent_database::repo::get_task(&db, waiting.task.id)

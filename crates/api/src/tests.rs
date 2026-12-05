@@ -13,7 +13,7 @@ use personal_agent_runtime::{AgentRuntime, RuntimeConfig};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::{router, AppState};
+use crate::{router, AppState, AuthGate};
 
 async fn state() -> (AppState, std::path::PathBuf) {
     let path = std::env::temp_dir().join(format!(
@@ -53,7 +53,14 @@ async fn state() -> (AppState, std::path::PathBuf) {
         Arc::new(personal_agent_common::SystemClock),
         RuntimeConfig::default(),
     );
-    (AppState { db, runtime }, path)
+    (
+        AppState {
+            db,
+            runtime,
+            auth: None,
+        },
+        path,
+    )
 }
 
 async fn shutdown(state: AppState, path: std::path::PathBuf) {
@@ -347,5 +354,120 @@ async fn cancel_pending_run() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(again["error"]["code"], "CONFLICT");
     let _ = AgentStatus::Active;
+    shutdown(state, path).await;
+}
+
+#[tokio::test]
+async fn login_requires_csrf_and_does_not_echo_the_password() {
+    let (mut state, path) = state().await;
+    state.auth = Some(AuthGate::new(
+        "correct-horse".into(),
+        "ada".into(),
+        3_600_000,
+    ));
+    let (status, denied, _) = send(
+        &state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/agents")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"a","system_prompt":"b"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
+    assert_eq!(denied["error"]["code"], "UNAUTHENTICATED");
+
+    let (status, wrong, _) = send(
+        &state,
+        json_request(
+            "POST",
+            "/api/v1/session",
+            json!({ "password": "not-the-secret" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{wrong}");
+    assert!(!wrong.to_string().contains("not-the-secret"));
+    assert!(!wrong.to_string().contains("correct-horse"));
+
+    let response = router(state.clone())
+        .oneshot(json_request(
+            "POST",
+            "/api/v1/session",
+            json!({ "password": "correct-horse" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert!(cookie.contains("pa_session="));
+    assert!(cookie.contains("HttpOnly"));
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let logged: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(logged["operator"], "ada");
+    let csrf = logged["csrf_token"].as_str().unwrap().to_string();
+    assert!(!logged.to_string().contains("correct-horse"));
+    let session = cookie.split(';').next().unwrap();
+
+    let (status, missing_csrf, _) = send(
+        &state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/agents")
+            .header("content-type", "application/json")
+            .header("cookie", session)
+            .body(Body::from(
+                r#"{"name":"研究","system_prompt":"只回答用户。"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{missing_csrf}");
+
+    let (status, created, _) = send(
+        &state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/agents")
+            .header("content-type", "application/json")
+            .header("cookie", session)
+            .header("x-csrf-token", &csrf)
+            .body(Body::from(
+                r#"{"name":"研究","system_prompt":"只回答用户。"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    for _ in 0..8 {
+        let (status, _, _) = send(
+            &state,
+            json_request(
+                "POST",
+                "/api/v1/session",
+                json!({ "password": "another-wrong-password" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, limited, _) = send(
+        &state,
+        json_request(
+            "POST",
+            "/api/v1/session",
+            json!({ "password": "another-wrong-password" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{limited}");
+    assert!(!limited.to_string().contains("another-wrong-password"));
     shutdown(state, path).await;
 }

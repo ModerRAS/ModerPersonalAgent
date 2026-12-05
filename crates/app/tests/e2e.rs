@@ -44,6 +44,14 @@ impl Server {
         let db_path = dir.join("agent.db");
         let config_path = dir.join("config.toml");
         let port = free_port();
+        let auth = if extra_env
+            .iter()
+            .any(|(key, _)| *key == "PA_OPERATOR_PASSWORD")
+        {
+            "\n[auth]\npassword_env = \"PA_OPERATOR_PASSWORD\"\noperator_name = \"ada\"\n"
+        } else {
+            ""
+        };
         fs::write(
             &config_path,
             format!(
@@ -65,8 +73,10 @@ provider = "mock"
 
 [agent]
 seed_router = true
+{auth}
 "#,
-                db = db_path.display()
+                db = db_path.display(),
+                auth = auth
             ),
         )
         .unwrap();
@@ -604,14 +614,21 @@ async fn user_journey_survives_restart_and_marks_inflight_model_calls_unknown() 
 
 impl Server {
     fn resume(dir: &Path) -> Self {
+        Self::resume_with(dir, &[])
+    }
+
+    fn resume_with(dir: &Path, extra_env: &[(&str, &str)]) -> Self {
         let config_path = dir.join("config.toml");
-        let mut child = Command::new(bin_path())
+        let mut command = Command::new(bin_path());
+        command
             .env("PA_CONFIG", &config_path)
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("重新启动 personal-agent 失败");
+            .stderr(Stdio::piped());
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("重新启动 personal-agent 失败");
         let stdout = spawn_reader(child.stdout.take().unwrap());
         let stderr = spawn_reader(child.stderr.take().unwrap());
         let port = std::fs::read_to_string(&config_path)
@@ -2108,4 +2125,177 @@ async fn started_worker_job_becomes_unknown_when_the_stream_drops() {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     let _ = fs::remove_file(&addr_path);
+}
+
+#[tokio::test]
+async fn console_login_gates_the_api_and_records_the_operator() {
+    let password = "console-pass";
+    let server = Server::spawn_configured(
+        0,
+        true,
+        &[
+            ("PA_OPERATOR_PASSWORD", password),
+            ("PA_TEST_TOOL_APPROVAL", "echo"),
+        ],
+    );
+    server.wait_until_ready().await;
+    let client = http_client();
+    let origin = server.base.trim_end_matches("/api/v1");
+    let page = client
+        .get(format!("{origin}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("登录"), "{page}");
+    assert!(page.contains("Personal Agent"));
+    let (status, denied, _) = send(
+        &client,
+        "POST",
+        &format!("{}/agents", server.base),
+        Some(json!({"name": "未登录", "system_prompt": "只回答用户。"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
+    let wrong = client
+        .post(format!("{}/session", server.base))
+        .json(&json!({"password": "wrong-console-secret"}))
+        .send()
+        .await
+        .unwrap();
+    let wrong_body = wrong.text().await.unwrap();
+    assert!(wrong_body.contains("密码不正确"), "{wrong_body}");
+    assert!(!wrong_body.contains("wrong-console-secret"));
+    assert!(!wrong_body.contains(password));
+    assert!(!server.logs().contains(password));
+    let logged = client
+        .post(format!("{}/session", server.base))
+        .json(&json!({"password": password}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logged.status(), StatusCode::OK, "{}", server.logs());
+    let session_cookie = logged
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with("pa_session="))
+        .expect("应设置会话 Cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let body: Value = logged.json().await.unwrap();
+    let csrf = body["csrf_token"].as_str().unwrap().to_string();
+    assert!(!body.to_string().contains(password));
+    let missing = client
+        .post(format!("{}/agents", server.base))
+        .header("cookie", &session_cookie)
+        .json(&json!({"name": "研究", "system_prompt": "只回答用户。"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+    let created = client
+        .post(format!("{}/agents", server.base))
+        .header("cookie", &session_cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({"name": "研究", "system_prompt": "只回答用户。"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED, "{}", server.logs());
+    let agent: Value = created.json().await.unwrap();
+    let thread = client
+        .post(format!("{}/threads", server.base))
+        .header("cookie", &session_cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({"agent_id": agent["id"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(thread.status(), StatusCode::CREATED);
+    let thread: Value = thread.json().await.unwrap();
+    let waiting = client
+        .post(format!(
+            "{}/threads/{}/messages",
+            server.base,
+            thread["id"].as_str().unwrap()
+        ))
+        .header("cookie", &session_cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({"content": "/tool echo hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(waiting.status(), StatusCode::OK, "{}", server.logs());
+    let approvals = client
+        .get(format!("{}/approvals?status=pending", server.base))
+        .header("cookie", &session_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let approval = &approvals.as_array().unwrap()[0];
+    let decided = client
+        .post(format!(
+            "{}/approvals/{}/decide",
+            server.base,
+            approval["id"].as_str().unwrap()
+        ))
+        .header("cookie", &session_cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "decision": "approve",
+            "payload_hash": approval["payload_hash"],
+            "reason": "界面批准"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decided.status(), StatusCode::OK, "{}", server.logs());
+    let stored = client
+        .get(format!(
+            "{}/approvals/{}",
+            server.base,
+            approval["id"].as_str().unwrap()
+        ))
+        .header("cookie", &session_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(stored["decided_by"], "ada");
+    server.stop();
+    let restarted = Server::resume_with(&server.dir, &[("PA_OPERATOR_PASSWORD", password)]);
+    restarted.wait_until_ready().await;
+    let still = client
+        .get(format!("{}/agents", restarted.base))
+        .header("cookie", &session_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still.status(), StatusCode::OK, "{}", restarted.logs());
+    let logged_out = client
+        .delete(format!("{}/session", restarted.base))
+        .header("cookie", &session_cookie)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logged_out.status(), StatusCode::OK);
+    let after = client
+        .get(format!("{}/agents", restarted.base))
+        .header("cookie", &session_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
 }

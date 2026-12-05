@@ -13,6 +13,9 @@ pub enum AppError {
     Conflict { message: String },
 
     #[error("{message}")]
+    Unauthenticated { message: String },
+
+    #[error("{message}")]
     Permission { message: String },
 
     #[error("{message}")]
@@ -40,6 +43,7 @@ impl AppError {
             AppError::Validation { .. } => "VALIDATION_ERROR",
             AppError::NotFound { .. } => "NOT_FOUND",
             AppError::Conflict { .. } => "CONFLICT",
+            AppError::Unauthenticated { .. } => "UNAUTHENTICATED",
             AppError::Permission { .. } => "PERMISSION_ERROR",
             AppError::Budget { .. } => "BUDGET_EXCEEDED",
             AppError::Overloaded { .. } => "OVERLOADED",

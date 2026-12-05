@@ -33,6 +33,7 @@ pub struct Config {
     pub artifacts: ArtifactConfig,
     pub logging: LoggingConfig,
     pub model: ModelConfig,
+    pub auth: AuthConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -136,6 +137,15 @@ pub struct ArtifactConfig {
 pub struct LoggingConfig {
     pub level: String,
     pub json: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AuthConfig {
+    /// 保存操作者密码的环境变量名。空字符串表示本机开放模式，不启用登录。
+    pub password_env: String,
+    pub operator_name: String,
+    pub session_ttl_seconds: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -267,6 +277,16 @@ impl Default for LoggingConfig {
     }
 }
 
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            password_env: String::new(),
+            operator_name: "operator".into(),
+            session_ttl_seconds: 43_200,
+        }
+    }
+}
+
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
@@ -383,6 +403,34 @@ impl Config {
         if self.artifacts.root.trim().is_empty() {
             return Err(ConfigError::Invalid("artifacts.root 不能为空".into()));
         }
+        if self.auth.session_ttl_seconds == 0 {
+            return Err(ConfigError::Invalid("登录会话时长必须大于 0".into()));
+        }
+        if self.auth.operator_name.trim().is_empty() || self.auth.operator_name.len() > 64 {
+            return Err(ConfigError::Invalid(
+                "操作者名称不能为空，并且不能超过 64 个字符".into(),
+            ));
+        }
+        let password_env = self.auth.password_env.trim();
+        if !password_env.is_empty()
+            && !password_env
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return Err(ConfigError::Invalid(
+                "auth.password_env 只能包含字母、数字和下划线".into(),
+            ));
+        }
+        let http_bind = self
+            .server
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| ConfigError::Invalid("server.bind 必须是 host:port".into()))?;
+        if !http_bind.ip().is_loopback() && password_env.is_empty() {
+            return Err(ConfigError::Invalid(
+                "非本机地址必须配置 auth.password_env".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -438,5 +486,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("secret_ref"));
+    }
+
+    #[test]
+    fn public_bind_requires_a_password_env_name() {
+        let error = Config::parse(
+            r#"
+            [server]
+            bind = "0.0.0.0:8080"
+            "#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("password_env"));
     }
 }
