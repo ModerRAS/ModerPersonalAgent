@@ -772,3 +772,163 @@ async fn cloud_read_only_tool_runs_and_unknown_tool_does_not() {
     assert_eq!(failed_calls[0]["tool_name"], "missing");
     assert!(failed_calls[0]["result_json"].is_null());
 }
+
+#[tokio::test]
+async fn task_endpoint_runs_a_dag_and_rejects_a_cycle() {
+    let server = Server::spawn(0);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let (status, agent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({
+            "name": "任务",
+            "system_prompt": "只回答用户。"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}\n{}", server.logs());
+    let agent_id = agent["id"].as_str().unwrap();
+    let (status, created, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/tasks"),
+        Some(json!({
+            "title": "两步任务",
+            "assigned_agent_id": agent_id,
+            "failure_policy": "fail_fast",
+            "idempotency_key": "e2e-task",
+            "steps": [
+                {"name": "工具", "content": "/tool echo 任务", "depends_on": []},
+                {"name": "收尾", "content": "收尾", "depends_on": [0]}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}\n{}", server.logs());
+    assert_eq!(created["replayed"], false);
+    assert_eq!(created["task"]["status"], "succeeded");
+    assert_eq!(created["steps"][0]["status"], "succeeded");
+    assert_eq!(created["steps"][1]["status"], "succeeded");
+    let task_id = created["task"]["id"].as_str().unwrap();
+    let (status, steps, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/tasks/{task_id}/steps"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{steps}");
+    assert_eq!(steps.as_array().unwrap().len(), 2);
+
+    let (status, replayed, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/tasks"),
+        Some(json!({
+            "title": "重复",
+            "assigned_agent_id": agent_id,
+            "idempotency_key": "e2e-task",
+            "steps": [{"name": "不会执行", "content": "重复"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replayed}\n{}", server.logs());
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["task"]["id"], task_id);
+    assert_eq!(replayed["steps"].as_array().unwrap().len(), 2);
+
+    let (status, cycle, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/tasks"),
+        Some(json!({
+            "title": "有环",
+            "assigned_agent_id": agent_id,
+            "steps": [
+                {"name": "甲", "content": "先", "depends_on": [1]},
+                {"name": "乙", "content": "后", "depends_on": [0]}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{cycle}\n{}",
+        server.logs()
+    );
+    assert_eq!(cycle["error"]["code"], "VALIDATION_ERROR");
+}
+
+#[tokio::test]
+async fn cancel_a_running_task_before_the_model_returns() {
+    let server = Server::spawn(3_000);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let (status, agent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({
+            "name": "慢任务",
+            "system_prompt": "只回答用户。"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}\n{}", server.logs());
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    let poster = client.clone();
+    let post_url = format!("{base}/tasks");
+    let pending = tokio::spawn(async move {
+        poster
+            .post(post_url)
+            .json(&json!({
+                "title": "执行中取消",
+                "assigned_agent_id": agent_id,
+                "steps": [{"name": "唯一", "content": "请取消"}]
+            }))
+            .send()
+            .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut task_id = None;
+    while Instant::now() < deadline {
+        let (status, tasks, _) = send(&client, "GET", &format!("{base}/tasks"), None).await;
+        assert_eq!(status, StatusCode::OK, "{tasks}\n{}", server.logs());
+        if let Some(task) = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["title"] == "执行中取消" && task["status"] == "running")
+        {
+            task_id = task["id"].as_str().map(str::to_string);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let task_id = task_id.unwrap_or_else(|| panic!("没有观察到 running 任务\n{}", server.logs()));
+    let (status, cancelled, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/tasks/{task_id}/cancel"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}\n{}", server.logs());
+    assert_eq!(cancelled["task"]["status"], "cancelled");
+
+    let response = pending.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let outcome: Value = response.json().await.unwrap();
+    assert_eq!(outcome["task"]["status"], "cancelled");
+    assert_eq!(outcome["steps"][0]["status"], "cancelled");
+    let (status, stored, _) = send(&client, "GET", &format!("{base}/tasks/{task_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(stored["task"]["status"], "cancelled");
+    assert_eq!(stored["steps"][0]["status"], "cancelled");
+}

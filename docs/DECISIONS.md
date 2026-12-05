@@ -89,3 +89,7 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 ## ADR-022 上下文预算
 
 第一版 Context Builder 按字符数除以 4 估算 Token。历史从最旧的一条开始丢弃，但始终保留最后一条用户消息。装不下最后一条时，Run 失败，不静默截断。记忆引用目前是空数组，因为记忆检索还没有接入。
+
+## ADR-023 任务执行
+
+每个步骤是任务私有 Thread 上的一次 Agent Run，这样历史、工具和取消都复用现有执行器。调度一次只取一个依赖已满足的步骤，不并行。`unknown` 表示副作用可能已经发生，任务停住，不重试，也不启动新步骤。`retry_then_fail` 只重试已确认失败的步骤。`manual_recovery` 的 resume 不恢复仍在 waiting 的审批。启动时先恢复 Run，再恢复任务；步骤已经是 unknown 时不继续调用模型。

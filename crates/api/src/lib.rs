@@ -20,7 +20,9 @@ use personal_agent_database::repo::{
     ThreadRecord, ToolCallRecord, Transition,
 };
 use personal_agent_database::Database;
-use personal_agent_runtime::{AgentRuntime, HandleMessage, RunOutcome};
+use personal_agent_runtime::{
+    AgentRuntime, HandleMessage, RunOutcome, TaskSpec, TaskStepSpec, TaskView,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -66,6 +68,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/:id/cancel", post(cancel_run))
         .route("/api/v1/runs/:id/events", get(replay_run_events))
         .route("/api/v1/runs/:id/tool-calls", get(list_tool_call_route))
+        .route(
+            "/api/v1/tasks",
+            get(list_task_route).post(create_task_route),
+        )
+        .route("/api/v1/tasks/:id", get(get_task_route))
+        .route("/api/v1/tasks/:id/steps", get(list_task_step_route))
+        .route("/api/v1/tasks/:id/cancel", post(cancel_task_route))
+        .route("/api/v1/tasks/:id/resume", post(resume_task_route))
         .fallback(unknown_route)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
@@ -423,6 +433,8 @@ async fn post_message(
                 thread_id,
                 content: body.content,
                 on_delta: None,
+                task_id: None,
+                task_step_id: None,
             })
             .await?;
         Ok(Json(outcome).into_response())
@@ -452,6 +464,8 @@ fn stream_message(
                     thread_id,
                     content,
                     on_delta: Some(delta_tx),
+                    task_id: None,
+                    task_step_id: None,
                 })
                 .await
         };
@@ -522,6 +536,114 @@ async fn list_tool_call_route(
     let run_id = parse_id(&id)?;
     get_run(&state.db, run_id).await?;
     Ok(Json(list_tool_calls(&state.db, run_id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTaskBody {
+    title: String,
+    #[serde(default)]
+    description: String,
+    assigned_agent_id: String,
+    #[serde(default = "default_failure_policy")]
+    failure_policy: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    steps: Vec<CreateTaskStepBody>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTaskStepBody {
+    name: String,
+    content: String,
+    #[serde(default)]
+    max_retries: i64,
+    #[serde(default)]
+    depends_on: Vec<usize>,
+}
+
+fn default_failure_policy() -> String {
+    "fail_fast".into()
+}
+
+async fn list_task_route(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Vec<personal_agent_database::repo::TaskRecord>>, ApiError> {
+    let (limit, offset) = page(&query);
+    Ok(Json(
+        personal_agent_database::repo::list_tasks(&state.db, limit, offset).await?,
+    ))
+}
+
+async fn create_task_route(
+    State(state): State<AppState>,
+    Json(body): Json<CreateTaskBody>,
+) -> Result<(StatusCode, Json<TaskView>), ApiError> {
+    let view = state
+        .runtime
+        .run_task(TaskSpec {
+            title: body.title,
+            description: body.description,
+            assigned_agent_id: parse_id(&body.assigned_agent_id)?,
+            failure_policy: body.failure_policy,
+            idempotency_key: body.idempotency_key,
+            steps: body
+                .steps
+                .into_iter()
+                .map(|step| TaskStepSpec {
+                    name: step.name,
+                    content: step.content,
+                    max_retries: step.max_retries,
+                    depends_on: step.depends_on,
+                })
+                .collect(),
+        })
+        .await?;
+    let status = if view.replayed {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(view)))
+}
+
+async fn get_task_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskView>, ApiError> {
+    let task_id = parse_id(&id)?;
+    let task = personal_agent_database::repo::get_task(&state.db, task_id).await?;
+    let steps = personal_agent_database::repo::list_steps(&state.db, task_id).await?;
+    Ok(Json(TaskView {
+        task,
+        steps,
+        replayed: false,
+    }))
+}
+
+async fn list_task_step_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<personal_agent_database::repo::StepRecord>>, ApiError> {
+    let task_id = parse_id(&id)?;
+    personal_agent_database::repo::get_task(&state.db, task_id).await?;
+    Ok(Json(
+        personal_agent_database::repo::list_steps(&state.db, task_id).await?,
+    ))
+}
+
+async fn cancel_task_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskView>, ApiError> {
+    Ok(Json(state.runtime.cancel_task(parse_id(&id)?).await?))
+}
+
+async fn resume_task_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskView>, ApiError> {
+    Ok(Json(state.runtime.resume_task(parse_id(&id)?).await?))
 }
 
 async fn cancel_run(

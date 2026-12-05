@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use personal_agent_common::{now_ms, AgentStatus, Clock, RunStatus, Uuid, WaitReason};
+use personal_agent_common::{now_ms, AgentStatus, AppError, Clock, RunStatus, Uuid, WaitReason};
 use personal_agent_database::repo::{
-    ensure_builtin_tools, ensure_defaults, get_model_profile_by_name, insert_agent, insert_message,
-    insert_thread, insert_tool, list_messages, list_runs, list_tool_calls, set_agent_status,
-    transition_run, NewAgent, NewMessage, NewThread, NewTool, SeedDefaults, Transition,
-    DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
+    create_task, ensure_builtin_tools, ensure_defaults, get_agent, get_model_profile_by_name,
+    insert_agent, insert_message, insert_model_request, insert_run, insert_snapshot, insert_thread,
+    insert_tool, list_messages, list_running_tasks, list_runs, list_runs_for_task, list_tool_calls,
+    recover_incomplete_runs, set_agent_status, transition_run, transition_step, transition_task,
+    NewAgent, NewMessage, NewModelRequest, NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread,
+    NewTool, SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
 };
 use personal_agent_database::{Database, DatabaseSettings};
 use personal_agent_model::{
@@ -14,7 +16,7 @@ use personal_agent_model::{
 };
 use tokio::sync::Notify;
 
-use crate::{AgentRuntime, HandleMessage, RuntimeConfig};
+use crate::{AgentRuntime, HandleMessage, RuntimeConfig, TaskSpec, TaskStepSpec};
 
 struct ScriptClock {
     values: std::sync::Mutex<Vec<i64>>,
@@ -164,6 +166,8 @@ async fn echo_persists_history_snapshot_and_survives_reopen() {
             thread_id,
             content: "你好".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -224,6 +228,8 @@ async fn response_lost_becomes_unknown_and_is_not_retried() {
             thread_id,
             content: "执行外部操作".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -274,6 +280,8 @@ async fn tool_calls_fail_closed_without_a_gateway() {
             thread_id,
             content: "搜索一下".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -316,6 +324,8 @@ async fn token_budget_stops_before_the_provider_is_called() {
             thread_id,
             content: "这条消息会超出 Token 预算".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -363,6 +373,8 @@ async fn global_cost_limit_rejects_before_writing_a_message() {
             thread_id,
             content: "不要调用模型".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap_err();
@@ -395,6 +407,8 @@ async fn disabled_agent_does_not_start_a_run() {
             thread_id,
             content: "你好".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap_err();
@@ -444,6 +458,8 @@ async fn per_agent_limit_rejects_a_second_overlapping_run() {
                 thread_id,
                 content: "第一个".into(),
                 on_delta: None,
+                task_id: None,
+                task_step_id: None,
             })
             .await
     });
@@ -453,6 +469,8 @@ async fn per_agent_limit_rejects_a_second_overlapping_run() {
             thread_id,
             content: "第二个".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap_err();
@@ -497,6 +515,8 @@ async fn cancel_during_the_model_call_is_kept() {
                 thread_id,
                 content: "请取消".into(),
                 on_delta: None,
+                task_id: None,
+                task_step_id: None,
             })
             .await
     });
@@ -548,6 +568,8 @@ async fn duration_budget_uses_the_clock_and_skips_the_provider() {
             thread_id,
             content: "超时".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -596,6 +618,8 @@ async fn context_omits_old_messages_but_keeps_the_latest() {
             thread_id,
             content: "最新问题".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -645,6 +669,8 @@ async fn provider_error_with_a_response_is_a_confirmed_failure() {
             thread_id,
             content: "坏请求".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -740,6 +766,8 @@ async fn echo_tool_result_is_sent_back_to_the_model() {
             thread_id,
             content: "/tool echo 你好".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -786,6 +814,8 @@ async fn invalid_tool_arguments_do_not_execute() {
             thread_id,
             content: "参数错误".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -822,6 +852,8 @@ async fn deny_policy_does_not_call_the_handler() {
             thread_id,
             content: "不要执行".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -856,6 +888,8 @@ async fn approval_policy_waits_without_executing() {
             thread_id,
             content: "请审批".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -897,6 +931,8 @@ async fn tool_timeout_is_unknown_and_is_not_retried() {
             thread_id,
             content: "慢工具".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -935,6 +971,8 @@ async fn idempotent_tool_replays_a_previous_success() {
             thread_id,
             content: "第一次".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -943,6 +981,8 @@ async fn idempotent_tool_replays_a_previous_success() {
             thread_id,
             content: "第二次".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -977,6 +1017,8 @@ async fn tool_call_limit_stops_before_execution() {
             thread_id,
             content: "/tool echo 不会执行".into(),
             on_delta: None,
+            task_id: None,
+            task_step_id: None,
         })
         .await
         .unwrap();
@@ -1025,6 +1067,8 @@ async fn cancel_during_a_read_only_tool_stops_the_handler() {
                 thread_id,
                 content: "取消工具".into(),
                 on_delta: None,
+                task_id: None,
+                task_step_id: None,
             })
             .await
     });
@@ -1051,5 +1095,383 @@ async fn cancel_during_a_read_only_tool_stops_the_handler() {
     assert_eq!(outcome.run.status, RunStatus::Cancelled);
     let calls = list_tool_calls(&db, outcome.run.id).await.unwrap();
     assert_eq!(calls[0].status, "cancelled");
+    shutdown(db, path).await;
+}
+
+fn task_step(name: &str, content: &str, max_retries: i64, depends_on: Vec<usize>) -> TaskStepSpec {
+    TaskStepSpec {
+        name: name.into(),
+        content: content.into(),
+        max_retries,
+        depends_on,
+    }
+}
+
+fn task_runtime(db: Database, provider: Arc<MockProvider>) -> AgentRuntime {
+    runtime(
+        db,
+        provider,
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    )
+}
+
+#[tokio::test]
+async fn dependent_steps_run_in_order_and_keep_history() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, 1).await.unwrap();
+    let agent_id = seed(&db, 32_000).await;
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = task_runtime(db.clone(), provider.clone());
+    let view = runtime
+        .run_task(TaskSpec {
+            title: "两步".into(),
+            description: String::new(),
+            assigned_agent_id: agent_id,
+            failure_policy: "fail_fast".into(),
+            idempotency_key: Some("dag".into()),
+            steps: vec![
+                task_step("工具", "/tool echo 任务", 0, vec![]),
+                task_step("收尾", "收尾", 0, vec![0]),
+            ],
+        })
+        .await
+        .unwrap();
+    assert!(!view.replayed);
+    assert_eq!(view.task.status, RunStatus::Succeeded);
+    assert_eq!(view.steps[0].status, "succeeded");
+    assert_eq!(view.steps[1].status, "succeeded");
+    assert!(view.steps[0]
+        .result_json
+        .as_deref()
+        .unwrap()
+        .contains("任务"));
+    assert!(view.steps[1]
+        .result_json
+        .as_deref()
+        .unwrap()
+        .contains("echo: 收尾"));
+    let runs = list_runs_for_task(&db, view.task.id).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.trigger_type == "system"));
+    assert_eq!(provider.calls().len(), 3);
+
+    let again = runtime
+        .run_task(TaskSpec {
+            title: "两步".into(),
+            description: String::new(),
+            assigned_agent_id: agent_id,
+            failure_policy: "fail_fast".into(),
+            idempotency_key: Some("dag".into()),
+            steps: vec![task_step("不会执行", "重复", 0, vec![])],
+        })
+        .await
+        .unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.task.id, view.task.id);
+    assert_eq!(again.steps.len(), 2);
+    assert_eq!(provider.calls().len(), 3);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn fail_fast_cancels_later_steps() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = task_runtime(db.clone(), provider.clone());
+    let view = runtime
+        .run_task(TaskSpec {
+            title: "失败即停".into(),
+            description: String::new(),
+            assigned_agent_id: agent_id,
+            failure_policy: "fail_fast".into(),
+            idempotency_key: None,
+            steps: vec![
+                task_step("坏工具", "/tool missing", 0, vec![]),
+                task_step("后续", "不应该执行", 0, vec![0]),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.task.status, RunStatus::Failed);
+    assert_eq!(view.steps[0].status, "failed");
+    assert_eq!(view.steps[1].status, "cancelled");
+    assert_eq!(provider.calls().len(), 1);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn continue_on_error_runs_an_independent_step_and_skips_blocked_ones() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = task_runtime(db.clone(), provider.clone());
+    let view = runtime
+        .run_task(TaskSpec {
+            title: "继续".into(),
+            description: String::new(),
+            assigned_agent_id: agent_id,
+            failure_policy: "continue_on_error".into(),
+            idempotency_key: None,
+            steps: vec![
+                task_step("坏工具", "/tool missing", 0, vec![]),
+                task_step("独立", "继续", 0, vec![]),
+                task_step("被挡住", "不会执行", 0, vec![0]),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.task.status, RunStatus::Failed);
+    assert_eq!(view.steps[0].status, "failed");
+    assert_eq!(view.steps[1].status, "succeeded");
+    assert!(view.steps[1]
+        .result_json
+        .as_deref()
+        .unwrap()
+        .contains("echo: 继续"));
+    assert_eq!(view.steps[2].status, "skipped");
+    assert_eq!(provider.calls().len(), 2);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn retry_then_fail_retries_once_and_then_stops() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = task_runtime(db.clone(), provider.clone());
+    let view = runtime
+        .run_task(TaskSpec {
+            title: "重试".into(),
+            description: String::new(),
+            assigned_agent_id: agent_id,
+            failure_policy: "retry_then_fail".into(),
+            idempotency_key: None,
+            steps: vec![task_step("坏工具", "/tool missing", 1, vec![])],
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.task.status, RunStatus::Failed);
+    assert_eq!(view.steps[0].status, "failed");
+    assert_eq!(view.steps[0].retry_count, 1);
+    assert_eq!(provider.calls().len(), 2);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn manual_recovery_waits_and_resume_runs_the_independent_step() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = task_runtime(db.clone(), provider.clone());
+    let waiting = runtime
+        .run_task(TaskSpec {
+            title: "人工恢复".into(),
+            description: String::new(),
+            assigned_agent_id: agent_id,
+            failure_policy: "manual_recovery".into(),
+            idempotency_key: None,
+            steps: vec![
+                task_step("坏工具", "/tool missing", 0, vec![]),
+                task_step("独立", "后续", 0, vec![]),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(waiting.task.status, RunStatus::Waiting);
+    assert_eq!(waiting.steps[0].status, "failed");
+    assert_eq!(waiting.steps[1].status, "ready");
+    assert_eq!(provider.calls().len(), 1);
+
+    let resumed = runtime.resume_task(waiting.task.id).await.unwrap();
+    assert_eq!(resumed.steps[1].status, "succeeded");
+    assert!(resumed.steps[1]
+        .result_json
+        .as_deref()
+        .unwrap()
+        .contains("echo: 后续"));
+    assert_eq!(resumed.task.status, RunStatus::Failed);
+    assert_eq!(provider.calls().len(), 2);
+    let rejected = runtime.resume_task(waiting.task.id).await.unwrap_err();
+    assert!(matches!(rejected, AppError::Conflict { .. }), "{rejected}");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn cancel_during_a_task_step_keeps_the_task_cancelled() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let entered_for_provider = Arc::clone(&entered);
+    let release_for_provider = Arc::clone(&release);
+    let provider = Arc::new(MockProvider::from_fn(move |_| {
+        let entered = Arc::clone(&entered_for_provider);
+        let release = Arc::clone(&release_for_provider);
+        Box::pin(async move {
+            let notified = release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            entered.notify_one();
+            notified.await;
+            text_response("晚到的任务回答")
+        })
+    }));
+    let runtime = task_runtime(db.clone(), provider);
+    let worker = runtime.clone();
+    let running = tokio::spawn(async move {
+        worker
+            .run_task(TaskSpec {
+                title: "可取消".into(),
+                description: String::new(),
+                assigned_agent_id: agent_id,
+                failure_policy: "fail_fast".into(),
+                idempotency_key: None,
+                steps: vec![task_step("唯一", "请取消", 0, vec![])],
+            })
+            .await
+    });
+    entered.notified().await;
+    let task_id = list_running_tasks(&db).await.unwrap()[0].id;
+    runtime.cancel_task(task_id).await.unwrap();
+    release.notify_one();
+    let view = running.await.unwrap().unwrap();
+    assert_eq!(view.task.status, RunStatus::Cancelled);
+    assert_eq!(view.steps[0].status, "cancelled");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn recovering_an_unknown_step_does_not_continue_the_task() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let agent = get_agent(&db, agent_id).await.unwrap();
+    let thread_id = thread(&db, agent_id).await;
+    let created = create_task(
+        &db,
+        NewTask {
+            title: "中断".into(),
+            description: String::new(),
+            failure_policy: "fail_fast".into(),
+            assigned_agent_id: agent_id,
+            idempotency_key: None,
+            thread_id,
+            now_ms: 1_700_000_000_000,
+            steps: vec![NewTaskStep {
+                name: "正在执行".into(),
+                content: "不要继续".into(),
+                max_retries: 1,
+                depends_on: vec![],
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    transition_task(
+        &db,
+        created.task.id,
+        RunStatus::Pending,
+        RunStatus::Running,
+        1_700_000_000_001,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    transition_step(
+        &db,
+        created.steps[0].id,
+        "ready",
+        "running",
+        1_700_000_000_001,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let run = insert_run(
+        &db,
+        NewRun {
+            agent_id,
+            agent_version_id: agent.active_version_id,
+            thread_id,
+            task_id: Some(created.task.id),
+            task_step_id: Some(created.steps[0].id),
+            parent_run_id: None,
+            fork_type: "normal".into(),
+            trigger_type: "system".into(),
+            input_json: Some(r#"{"content":"不要继续"}"#.into()),
+            created_at: 1_700_000_000_002,
+        },
+    )
+    .await
+    .unwrap();
+    transition_run(
+        &db,
+        run.id,
+        Transition {
+            to: RunStatus::Running,
+            reason: "任务步骤已开始".into(),
+            now_ms: 1_700_000_000_003,
+            wait_reason: None,
+            error_json: None,
+            result_json: None,
+        },
+    )
+    .await
+    .unwrap();
+    let snapshot = insert_snapshot(
+        &db,
+        NewSnapshot {
+            agent_run_id: run.id,
+            revision: 1,
+            builder_version: "test".into(),
+            prompt_hash: "a".into(),
+            context_manifest_json: "{}".into(),
+            model_parameters_json: "{}".into(),
+            token_count: 1,
+            content_hash: "b".into(),
+            created_at: 1_700_000_000_004,
+        },
+    )
+    .await
+    .unwrap();
+    insert_model_request(
+        &db,
+        NewModelRequest {
+            agent_run_id: run.id,
+            context_snapshot_id: snapshot.id,
+            logical_call_id: Uuid::now_v7(),
+            provider: "mock".into(),
+            model: "mock-echo".into(),
+            request_manifest_json: "{}".into(),
+            created_at: 1_700_000_000_004,
+        },
+    )
+    .await
+    .unwrap();
+    recover_incomplete_runs(&db, 1_700_000_000_005)
+        .await
+        .unwrap();
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = task_runtime(db.clone(), provider.clone());
+    let recovered = runtime.recover_tasks().await.unwrap();
+    assert_eq!(recovered, vec![created.task.id]);
+    let view = runtime
+        .cancel_task(created.task.id)
+        .await
+        .expect_err("未知任务不能取消");
+    assert!(matches!(view, AppError::Conflict { .. }), "{view}");
+    let task = personal_agent_database::repo::get_task(&db, created.task.id)
+        .await
+        .unwrap();
+    let steps = personal_agent_database::repo::list_steps(&db, created.task.id)
+        .await
+        .unwrap();
+    assert_eq!(task.status, RunStatus::Unknown);
+    assert_eq!(steps[0].status, "unknown");
+    assert!(provider.calls().is_empty());
     shutdown(db, path).await;
 }

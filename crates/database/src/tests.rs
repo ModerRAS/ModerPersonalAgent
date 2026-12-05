@@ -1,13 +1,14 @@
 use personal_agent_common::{new_id, AgentStatus, RunStatus, Uuid};
 
 use crate::repo::{
-    archive_thread, ensure_builtin_tools, ensure_defaults, fts_match_query, get_agent, get_run,
-    get_thread, insert_agent, insert_agent_version, insert_message, insert_model_request,
+    archive_thread, create_task, ensure_builtin_tools, ensure_defaults, fts_match_query, get_agent,
+    get_run, get_thread, insert_agent, insert_agent_version, insert_message, insert_model_request,
     insert_run, insert_snapshot, insert_thread, insert_tool_call, list_agent_versions,
     list_messages, list_tool_calls, list_transitions, recover_incomplete_runs, search_messages,
     set_agent_status, settle_model_request, transition_run, AgentProfilePatch, ModelSettlement,
-    NewAgent, NewAgentVersion, NewMessage, NewModelRequest, NewRun, NewSnapshot, NewThread,
-    NewToolCall, SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
+    NewAgent, NewAgentVersion, NewMessage, NewModelRequest, NewRun, NewSnapshot, NewTask,
+    NewTaskStep, NewThread, NewToolCall, SeedDefaults, Transition, DEFAULT_PROFILE_NAME,
+    DEFAULT_ROUTER_PROMPT,
 };
 use crate::{Database, DatabaseSettings, DbError};
 
@@ -794,5 +795,113 @@ async fn restart_marks_a_running_tool_call_unknown() {
             .await
             .unwrap();
     assert_eq!(model_status, "succeeded");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn task_cycle_is_rejected_and_idempotency_key_returns_the_same_task() {
+    let (db, path) = setup().await;
+    let agent = insert_agent(&db, sample_agent("执行者", 1)).await.unwrap();
+    let thread_id = Uuid::now_v7();
+    let cycle = create_task(
+        &db,
+        NewTask {
+            title: "有环".into(),
+            description: String::new(),
+            failure_policy: "fail_fast".into(),
+            assigned_agent_id: agent.id,
+            idempotency_key: Some("cycle".into()),
+            thread_id,
+            now_ms: 10,
+            steps: vec![
+                NewTaskStep {
+                    name: "甲".into(),
+                    content: "先".into(),
+                    max_retries: 0,
+                    depends_on: vec![1],
+                },
+                NewTaskStep {
+                    name: "乙".into(),
+                    content: "后".into(),
+                    max_retries: 0,
+                    depends_on: vec![0],
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(cycle.to_string().contains("环"), "{cycle}");
+    let tasks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks")
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+    assert_eq!(tasks, 0);
+
+    let first = create_task(
+        &db,
+        NewTask {
+            title: "一次".into(),
+            description: String::new(),
+            failure_policy: "continue_on_error".into(),
+            assigned_agent_id: agent.id,
+            idempotency_key: Some(" same ".into()),
+            thread_id,
+            now_ms: 11,
+            steps: vec![
+                NewTaskStep {
+                    name: "准备".into(),
+                    content: "开始".into(),
+                    max_retries: 0,
+                    depends_on: vec![],
+                },
+                NewTaskStep {
+                    name: "依赖".into(),
+                    content: "接着".into(),
+                    max_retries: 2,
+                    depends_on: vec![0],
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(first.created);
+    assert_eq!(first.steps[0].status, "ready");
+    assert_eq!(first.steps[1].status, "pending");
+    let second = create_task(
+        &db,
+        NewTask {
+            title: "另一次".into(),
+            description: "不应新建".into(),
+            failure_policy: "fail_fast".into(),
+            assigned_agent_id: agent.id,
+            idempotency_key: Some("same".into()),
+            thread_id,
+            now_ms: 12,
+            steps: vec![NewTaskStep {
+                name: "新步骤".into(),
+                content: "不会写入".into(),
+                max_retries: 0,
+                depends_on: vec![],
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!second.created);
+    assert_eq!(second.task.id, first.task.id);
+    assert_eq!(second.steps.len(), 2);
+    assert_eq!(second.task.title, "一次");
+    let tasks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks")
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+    let steps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_steps")
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+    assert_eq!(tasks, 1);
+    assert_eq!(steps, 2);
     shutdown(db, path).await;
 }

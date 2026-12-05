@@ -105,3 +105,19 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 5. When 幂等工具已经有相同参数的成功结果时，Personal Agent shall 复用该结果，并且 shall 不再次执行处理函数。
 6. When 工具执行位置不是 cloud 时，Personal Agent shall 不在云端代为执行。
 7. While 本次 Run 的工具调用次数达到上限，Personal Agent shall 在执行这批工具之前停止。
+
+### 需求 9 - 任务执行
+
+**用户故事：** 作为用户，我希望把多步工作交给一个 Agent，并在某一步不确定时停下来，而不是自动继续。
+
+#### 验收标准
+
+1. When 用户提交一个无环任务时，Personal Agent shall 按依赖顺序执行步骤，并把每个步骤记录为一次 Agent Run。
+2. When 任务的依赖形成环、标题为空或没有步骤时，Personal Agent shall 拒绝创建。
+3. When 提交的幂等键已经存在时，Personal Agent shall 返回原来的任务，并且 shall 不重新执行。
+4. When 失败策略为 fail_fast 且步骤失败时，Personal Agent shall 取消尚未开始的步骤并把任务标为 failed。
+5. When 失败策略为 continue_on_error 时，Personal Agent shall 继续执行不依赖失败步骤的步骤，并跳过被挡住的步骤。
+6. While 失败策略为 retry_then_fail 且重试次数未用尽，when 步骤失败时，Personal Agent shall 再次执行该步骤。
+7. When 失败策略为 manual_recovery 且步骤失败时，Personal Agent shall 把任务停在 waiting，并在 resume 后继续无关步骤。
+8. When 步骤结果为 unknown 时，Personal Agent shall 把任务标为 unknown，并且 shall 不自动重试或启动新步骤。
+9. When 用户在步骤执行期间取消任务时，Personal Agent shall 保留任务和该步骤的 cancelled 状态。

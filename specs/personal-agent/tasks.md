@@ -28,9 +28,9 @@
 - 云端只读工具、Schema 校验、AUTO/APPROVAL/DENY、幂等复用、超时和取消、重启后的 unknown
 - _需求: 3, 8
 
-- [ ] 6.1 接入 Task Engine
-- 把 Task、Step 和依赖接到可执行状态机。工具副作用的幂等和 UNKNOWN 已经在 Tool Gateway 落地
-- _需求: 3, 7
+- [x] 6.1 接入 Task Engine
+- 把 Task、Step 和依赖接到可执行状态机。unknown 停止任务，四种失败策略和执行中取消有测试
+- _需求: 3, 9
 
 - [ ] 7. 接入多 Agent 消息、记忆、Reflection 和事件
 - 不默认共享私有记忆，Reflection 不修改主 Run

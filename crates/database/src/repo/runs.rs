@@ -177,6 +177,36 @@ pub async fn get_run(db: &Database, id: Uuid) -> Result<RunRecord, AppError> {
         })
 }
 
+pub async fn latest_run_for_step(
+    db: &Database,
+    step_id: Uuid,
+) -> Result<Option<RunRecord>, AppError> {
+    let row = sqlx::query(&format!(
+        "{RUN_SELECT} WHERE task_step_id = ?1 ORDER BY created_at DESC LIMIT 1"
+    ))
+    .bind(step_id.to_string())
+    .fetch_optional(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    row.map(|row| map_run(&row))
+        .transpose()
+        .map_err(AppError::from)
+}
+
+pub async fn list_runs_for_task(db: &Database, task_id: Uuid) -> Result<Vec<RunRecord>, AppError> {
+    let rows = sqlx::query(&format!(
+        "{RUN_SELECT} WHERE task_id = ?1 ORDER BY created_at ASC"
+    ))
+    .bind(task_id.to_string())
+    .fetch_all(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    rows.iter()
+        .map(map_run)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(AppError::from)
+}
+
 pub async fn list_runs(
     db: &Database,
     thread_id: Option<Uuid>,

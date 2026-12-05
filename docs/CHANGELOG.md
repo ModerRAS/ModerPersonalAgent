@@ -13,5 +13,6 @@
 - 补齐实施文档、示例配置和 systemd 单元。
 - 增加进程级端到端测试：真实二进制的启动、对话、流式输出、执行中取消、重启后历史保留和 unknown 恢复。
 - 接入 Tool Gateway：内置只读 echo 和 clock，Schema 校验，auto / approval / deny，幂等复用，超时和取消，重启时把 running 工具调用标为 unknown。
+- 接入 Task Engine：按依赖顺序执行步骤，支持四种失败策略、幂等键、执行中取消，以及 unknown 步骤停止任务且不自动继续。
 
-还没有任务执行、Worker、事件、记忆写入、Reflection、认证和 Web 界面。审批记录已创建，批准后还不能继续执行。
+还没有 Worker、事件、记忆写入、Reflection、认证和 Web 界面。审批记录已创建，批准后还不能继续执行。

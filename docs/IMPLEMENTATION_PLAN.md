@@ -37,10 +37,10 @@ P1-05 的客户端已用本地 HTTP 夹具测试。P1-09 仍待有密钥的环�
 | --- | --- | --- | --- |
 | P2-01 | Tool Definition、Schema 校验、云端只读工具 | P1-06 | DONE |
 | P2-02 | Tool Call 持久化和权限策略 AUTO / APPROVAL / DENY | P2-01 | DONE |
-| P2-03 | Task、Step、DAG 依赖、失败策略 | P1-03 | READY |
+| P2-03 | Task、Step、DAG 依赖、失败策略 | P1-03 | DONE |
 | P2-04 | 幂等键、超时、取消、UNKNOWN 覆盖工具副作用 | P2-02, P2-03 | PARTIAL |
 
-P2-04 的工具部分已经覆盖：幂等成功会复用结果，超时和 running 中断标为 unknown 且不自动重试。任务步骤的副作用仍未执行。未注册、拒绝、参数不合法或执行位置不是 cloud 的调用不会执行处理函数。
+P2-03 把每个步骤实现成任务私有 Thread 上的一次 Agent Run，按依赖顺序一次执行一个 ready 步骤。P2-04 的工具部分已经覆盖：幂等成功会复用结果，超时和 running 中断标为 unknown 且不自动重试。任务遇到 unknown 步骤会停止，不重试，也不启动新步骤。未注册、拒绝、参数不合法或执行位置不是 cloud 的调用不会执行处理函数。批准后的恢复仍未实现。
 
 ## Phase 3：多 Agent
 

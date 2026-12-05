@@ -10,6 +10,7 @@
 - 审计表拒绝更新和删除。完成的消息和 Agent Version 拒绝改写。
 - 外部模型超时不自动重试。
 - 工具调用经过 Tool Gateway。Schema 不通过、策略为拒绝、工具未注册或执行位置不是 cloud 时不会调用处理函数。内置 echo 和 clock 是只读工具。
+- 任务步骤的 unknown 结果会停止任务，不会自动重试或启动后续步骤。
 - 请求体限制为 1 MB。
 - systemd 示例启用 `NoNewPrivileges`、`PrivateTmp`、`ProtectSystem=strict` 和 `ProtectHome`。
 

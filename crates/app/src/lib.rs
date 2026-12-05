@@ -65,6 +65,13 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
         Arc::new(SystemClock) as Arc<dyn Clock>,
         runtime_config(config),
     );
+    let recovered_tasks = runtime
+        .recover_tasks()
+        .await
+        .context("恢复未完成的任务失败")?;
+    if !recovered_tasks.is_empty() {
+        tracing::warn!(count = recovered_tasks.len(), "启动时处理了未完成的任务");
+    }
     let bind = config
         .server
         .bind

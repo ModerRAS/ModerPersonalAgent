@@ -3,6 +3,7 @@
 
 mod context;
 mod gate;
+mod tasks;
 mod tools;
 
 #[cfg(test)]
@@ -32,6 +33,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 pub use context::{build_context, HistoryItem, BUILDER_VERSION};
+pub use tasks::{TaskSpec, TaskStepSpec, TaskView};
 
 use gate::Gate;
 use tools::{ToolGateway, ToolHalt, ToolRequest};
@@ -77,6 +79,8 @@ pub struct HandleMessage {
     pub thread_id: Uuid,
     pub content: String,
     pub on_delta: Option<mpsc::Sender<String>>,
+    pub task_id: Option<Uuid>,
+    pub task_step_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,6 +127,14 @@ impl AgentRuntime {
             gate,
             tools,
         }
+    }
+
+    pub(crate) fn db(&self) -> &Database {
+        &self.db
+    }
+
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
     }
 
     #[cfg(test)]
@@ -189,11 +201,16 @@ impl AgentRuntime {
                 agent_id: agent.id,
                 agent_version_id: agent.active_version_id,
                 thread_id: thread.id,
-                task_id: None,
-                task_step_id: None,
+                task_id: input.task_id,
+                task_step_id: input.task_step_id,
                 parent_run_id: None,
                 fork_type: "normal".into(),
-                trigger_type: "user".into(),
+                trigger_type: if input.task_id.is_some() {
+                    "system"
+                } else {
+                    "user"
+                }
+                .into(),
                 input_json: Some(json!({ "content": content }).to_string()),
                 created_at: now,
             },

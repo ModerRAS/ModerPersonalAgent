@@ -98,4 +98,19 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 `tool-calls` 返回这次 Run 的工具调用，包括状态、参数、结果和错误。不存在的 Run 返回 404。
 
-Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。
+## Task
+
+- `GET /tasks`
+- `POST /tasks`
+- `GET /tasks/{id}`
+- `GET /tasks/{id}/steps`
+- `POST /tasks/{id}/cancel`
+- `POST /tasks/{id}/resume`
+
+创建请求包含 `title`、`assigned_agent_id`、`failure_policy`、可选的 `idempotency_key`，以及 `steps`。每个步骤有 `name`、`content`、`max_retries` 和 `depends_on`。`depends_on` 是步骤下标，不是 ID。`failure_policy` 默认 `fail_fast`，还可以是 `continue_on_error`、`retry_then_fail` 或 `manual_recovery`。
+
+新建任务返回 201。相同的非空幂等键再次提交时返回 200，`replayed` 为 true，并且不会再执行。依赖成环、空标题或空步骤返回 400。停用的 Agent 返回 409。
+
+执行时每个步骤是一次 Agent Run。一次只推进一个依赖已满足的步骤。`unknown` 会停止整个任务，不自动重试，也不启动后续步骤。`fail_fast` 取消尚未开始的步骤。`continue_on_error` 继续执行不依赖失败步骤的其他步骤，并跳过被挡住的步骤。`retry_then_fail` 在 `retry_count < max_retries` 时重新执行该步骤，耗尽后按失败停止。`manual_recovery` 在步骤失败后把任务停在 waiting；`resume` 只继续这种等待，不会恢复仍在等待审批的步骤。`unknown` 任务不能取消。
+
+Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。
