@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common",
+    "crates/config",
+    "crates/database",
+    "crates/model-gateway",
+    "crates/agent-runtime",
+    "crates/api",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.7.9", features = ["json", "macros"] }
+futures = "0.3"
+hex = "0.4"
+personal-agent-api = { path = "crates/api" }
+personal-agent-common = { path = "crates/common" }
+personal-agent-config = { path = "crates/config" }
+personal-agent-database = { path = "crates/database" }
+personal-agent-model = { path = "crates/model-gateway" }
+personal-agent-runtime = { path = "crates/agent-runtime" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+thiserror = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = "0.1"
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["limit", "trace", "request-id"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["serde", "v7"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

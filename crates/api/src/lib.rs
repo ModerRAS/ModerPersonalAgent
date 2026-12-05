@@ -1,0 +1,612 @@
+//! 用户侧 HTTP API。认证留到后续阶段，因此服务只应绑定本机或由反向代理保护。
+
+use std::convert::Infallible;
+
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderValue, Request, StatusCode};
+use axum::middleware::Next;
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::stream::{self, Stream};
+use personal_agent_common::{now_ms, parse_id, AgentStatus, AppError, RunStatus, Uuid};
+use personal_agent_database::repo::{
+    archive_thread, get_agent, get_model_profile, get_model_profile_by_name, get_run, get_thread,
+    insert_agent, insert_agent_version, insert_thread, list_agent_versions, list_agents,
+    list_messages, list_model_profiles, list_runs, list_threads, set_agent_status, transition_run,
+    update_agent_profile, AgentProfilePatch, AgentRecord, AgentVersionRecord, MessageRecord,
+    ModelProfileRecord, NewAgent, NewAgentVersion, NewThread, RunRecord, ThreadRecord, Transition,
+};
+use personal_agent_database::Database;
+use personal_agent_runtime::{AgentRuntime, HandleMessage, RunOutcome};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Database,
+    pub runtime: AgentRuntime,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/ready", get(ready))
+        .route("/api/v1/agents", get(list_agent_route).post(create_agent))
+        .route(
+            "/api/v1/agents/:id",
+            get(get_agent_route).patch(patch_agent),
+        )
+        .route("/api/v1/agents/:id/enable", post(enable_agent))
+        .route("/api/v1/agents/:id/disable", post(disable_agent))
+        .route("/api/v1/agents/:id/archive", post(archive_agent))
+        .route(
+            "/api/v1/agents/:id/versions",
+            get(list_versions).post(create_version),
+        )
+        .route("/api/v1/model-profiles", get(list_profiles))
+        .route("/api/v1/model-profiles/:id", get(get_profile))
+        .route(
+            "/api/v1/threads",
+            get(list_thread_route).post(create_thread),
+        )
+        .route("/api/v1/threads/:id", get(get_thread_route))
+        .route("/api/v1/threads/:id/archive", post(archive_thread_route))
+        .route(
+            "/api/v1/threads/:id/messages",
+            get(list_message_route).post(post_message),
+        )
+        .route("/api/v1/runs", get(list_run_route))
+        .route("/api/v1/runs/:id", get(get_run_route))
+        .route("/api/v1/runs/:id/cancel", post(cancel_run))
+        .route("/api/v1/runs/:id/events", get(replay_run_events))
+        .fallback(unknown_route)
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(axum::middleware::from_fn(attach_request_id))
+        .with_state(state)
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn ready(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    state.db.ping().await.map_err(AppError::from)?;
+    Ok(Json(json!({ "status": "ready" })))
+}
+
+async fn unknown_route() -> ApiError {
+    AppError::NotFound {
+        resource: "路径",
+        id: String::new(),
+    }
+    .into()
+}
+
+#[derive(Debug, Deserialize)]
+struct PageQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    status: Option<String>,
+    agent_id: Option<String>,
+    thread_id: Option<String>,
+}
+
+fn page(query: &PageQuery) -> (i64, i64) {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0).max(0);
+    (limit, offset)
+}
+
+async fn list_agent_route(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Vec<AgentRecord>>, ApiError> {
+    let status = match query.status.as_deref() {
+        None => None,
+        Some(value) => Some(
+            AgentStatus::parse(value).ok_or_else(|| AppError::Validation {
+                message: "status 只能是 active、disabled 或 archived".into(),
+            })?,
+        ),
+    };
+    let (limit, offset) = page(&query);
+    Ok(Json(list_agents(&state.db, status, limit, offset).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateAgentBody {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_agent_type")]
+    agent_type: String,
+    system_prompt: String,
+    model_profile_id: Option<String>,
+    #[serde(default)]
+    is_temporary: bool,
+    #[serde(default = "empty_object")]
+    tool_permissions_json: String,
+    #[serde(default = "empty_array")]
+    skill_bindings_json: String,
+    #[serde(default = "empty_object")]
+    runtime_config_json: String,
+    #[serde(default = "empty_object")]
+    budget_config_json: String,
+}
+
+fn default_agent_type() -> String {
+    "specialist".into()
+}
+
+fn empty_object() -> String {
+    "{}".into()
+}
+
+fn empty_array() -> String {
+    "[]".into()
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    Json(body): Json<CreateAgentBody>,
+) -> Result<(StatusCode, Json<AgentRecord>), ApiError> {
+    let profile_id = resolve_profile(&state, body.model_profile_id).await?;
+    let agent = insert_agent(
+        &state.db,
+        NewAgent {
+            name: body.name,
+            description: body.description,
+            agent_type: body.agent_type,
+            system_prompt: body.system_prompt,
+            model_profile_id: Some(profile_id),
+            is_system: false,
+            is_temporary: body.is_temporary,
+            created_by: "user".into(),
+            tool_permissions_json: body.tool_permissions_json,
+            skill_bindings_json: body.skill_bindings_json,
+            runtime_config_json: body.runtime_config_json,
+            budget_config_json: body.budget_config_json,
+            now_ms: now_ms(),
+        },
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(agent)))
+}
+
+async fn resolve_profile(state: &AppState, raw: Option<String>) -> Result<Uuid, AppError> {
+    match raw {
+        Some(value) => {
+            let id = parse_id(&value)?;
+            let _ = get_model_profile(&state.db, id).await?;
+            Ok(id)
+        }
+        None => get_model_profile_by_name(&state.db, "default")
+            .await?
+            .map(|profile| profile.id)
+            .ok_or_else(|| AppError::Validation {
+                message: "还没有名为 default 的模型配置".into(),
+            }),
+    }
+}
+
+async fn get_agent_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<AgentRecord>, ApiError> {
+    Ok(Json(get_agent(&state.db, parse_id(&id)?).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchAgentBody {
+    name: Option<String>,
+    description: Option<String>,
+}
+
+async fn patch_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PatchAgentBody>,
+) -> Result<Json<AgentRecord>, ApiError> {
+    let agent = update_agent_profile(
+        &state.db,
+        parse_id(&id)?,
+        AgentProfilePatch {
+            name: body.name,
+            description: body.description,
+            now_ms: now_ms(),
+        },
+    )
+    .await?;
+    Ok(Json(agent))
+}
+
+async fn enable_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<AgentRecord>, ApiError> {
+    change_status(&state, &id, AgentStatus::Active).await
+}
+
+async fn disable_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<AgentRecord>, ApiError> {
+    change_status(&state, &id, AgentStatus::Disabled).await
+}
+
+async fn archive_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<AgentRecord>, ApiError> {
+    change_status(&state, &id, AgentStatus::Archived).await
+}
+
+async fn change_status(
+    state: &AppState,
+    id: &str,
+    status: AgentStatus,
+) -> Result<Json<AgentRecord>, ApiError> {
+    Ok(Json(
+        set_agent_status(&state.db, parse_id(id)?, status, now_ms()).await?,
+    ))
+}
+
+async fn list_versions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<AgentVersionRecord>>, ApiError> {
+    Ok(Json(list_agent_versions(&state.db, parse_id(&id)?).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateVersionBody {
+    system_prompt: String,
+    model_profile_id: Option<String>,
+    #[serde(default = "empty_object")]
+    tool_permissions_json: String,
+    #[serde(default = "empty_array")]
+    skill_bindings_json: String,
+    #[serde(default = "empty_object")]
+    runtime_config_json: String,
+    #[serde(default = "empty_object")]
+    budget_config_json: String,
+}
+
+async fn create_version(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateVersionBody>,
+) -> Result<(StatusCode, Json<AgentRecord>), ApiError> {
+    let profile_id = resolve_profile(&state, body.model_profile_id).await?;
+    let agent = insert_agent_version(
+        &state.db,
+        parse_id(&id)?,
+        NewAgentVersion {
+            system_prompt: body.system_prompt,
+            model_profile_id: Some(profile_id),
+            tool_permissions_json: body.tool_permissions_json,
+            skill_bindings_json: body.skill_bindings_json,
+            runtime_config_json: body.runtime_config_json,
+            budget_config_json: body.budget_config_json,
+            created_by: "user".into(),
+            now_ms: now_ms(),
+        },
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(agent)))
+}
+
+async fn list_profiles(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ModelProfileRecord>>, ApiError> {
+    Ok(Json(list_model_profiles(&state.db).await?))
+}
+
+async fn get_profile(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ModelProfileRecord>, ApiError> {
+    Ok(Json(get_model_profile(&state.db, parse_id(&id)?).await?))
+}
+
+async fn list_thread_route(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Vec<ThreadRecord>>, ApiError> {
+    let agent_id = match query.agent_id.as_deref() {
+        Some(value) => Some(parse_id(value)?),
+        None => None,
+    };
+    let (limit, offset) = page(&query);
+    Ok(Json(
+        list_threads(&state.db, agent_id, limit, offset).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateThreadBody {
+    agent_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default = "private_visibility")]
+    visibility: String,
+}
+
+fn private_visibility() -> String {
+    "private".into()
+}
+
+async fn create_thread(
+    State(state): State<AppState>,
+    Json(body): Json<CreateThreadBody>,
+) -> Result<(StatusCode, Json<ThreadRecord>), ApiError> {
+    let agent_id = parse_id(&body.agent_id)?;
+    let agent = get_agent(&state.db, agent_id).await?;
+    if agent.status != AgentStatus::Active {
+        return Err(AppError::Conflict {
+            message: "只能为启用中的 Agent 创建对话".into(),
+        }
+        .into());
+    }
+    let thread = insert_thread(
+        &state.db,
+        NewThread {
+            owner_agent_id: agent_id,
+            user_id: None,
+            title: body.title,
+            visibility: body.visibility,
+            metadata_json: "{}".into(),
+            now_ms: now_ms(),
+        },
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(thread)))
+}
+
+async fn get_thread_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ThreadRecord>, ApiError> {
+    Ok(Json(get_thread(&state.db, parse_id(&id)?).await?))
+}
+
+async fn archive_thread_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ThreadRecord>, ApiError> {
+    Ok(Json(
+        archive_thread(&state.db, parse_id(&id)?, now_ms()).await?,
+    ))
+}
+
+async fn list_message_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Vec<MessageRecord>>, ApiError> {
+    let thread_id = parse_id(&id)?;
+    let _ = get_thread(&state.db, thread_id).await?;
+    let (limit, offset) = page(&query);
+    Ok(Json(
+        list_messages(&state.db, thread_id, limit, offset).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct PostMessageBody {
+    content: String,
+    #[serde(default)]
+    stream: bool,
+}
+
+async fn post_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PostMessageBody>,
+) -> Result<Response, ApiError> {
+    let thread_id = parse_id(&id)?;
+    let _ = get_thread(&state.db, thread_id).await?;
+    if body.stream {
+        Ok(stream_message(state, thread_id, body.content).into_response())
+    } else {
+        let outcome = state
+            .runtime
+            .handle_user_message(HandleMessage {
+                thread_id,
+                content: body.content,
+                on_delta: None,
+            })
+            .await?;
+        Ok(Json(outcome).into_response())
+    }
+}
+
+fn stream_message(
+    state: AppState,
+    thread_id: Uuid,
+    content: String,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (events_tx, events_rx) = mpsc::channel(64);
+    let (delta_tx, mut delta_rx) = mpsc::channel(64);
+    let forward_tx = events_tx.clone();
+    tokio::spawn(async move {
+        let forward = async {
+            while let Some(text) = delta_rx.recv().await {
+                if forward_tx.send(LiveEvent::Delta(text)).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let run = async {
+            state
+                .runtime
+                .handle_user_message(HandleMessage {
+                    thread_id,
+                    content,
+                    on_delta: Some(delta_tx),
+                })
+                .await
+        };
+        let ((), result) = tokio::join!(forward, run);
+        let event = match result {
+            Ok(outcome) => LiveEvent::Done(Box::new(outcome)),
+            Err(err) => LiveEvent::Failed {
+                code: err.code().to_string(),
+                message: err.to_string(),
+            },
+        };
+        let _ = events_tx.send(event).await;
+    });
+    let stream = ReceiverStream::new(events_rx).map(|event| Ok(event.into_sse()));
+    Sse::new(stream)
+}
+
+enum LiveEvent {
+    Delta(String),
+    Done(Box<RunOutcome>),
+    Failed { code: String, message: String },
+}
+
+impl LiveEvent {
+    fn into_sse(self) -> Event {
+        match self {
+            LiveEvent::Delta(text) => Event::default()
+                .event("delta")
+                .data(json!({ "text": text }).to_string()),
+            LiveEvent::Done(outcome) => Event::default().event("done").data(
+                json!({
+                    "run_id": outcome.run.id,
+                    "status": outcome.run.status,
+                    "message_id": outcome.assistant_message.as_ref().map(|message| message.id),
+                })
+                .to_string(),
+            ),
+            LiveEvent::Failed { code, message } => Event::default()
+                .event("error")
+                .data(json!({ "code": code, "message": message }).to_string()),
+        }
+    }
+}
+
+async fn list_run_route(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Vec<RunRecord>>, ApiError> {
+    let thread_id = match query.thread_id.as_deref() {
+        Some(value) => Some(parse_id(value)?),
+        None => None,
+    };
+    let (limit, offset) = page(&query);
+    Ok(Json(list_runs(&state.db, thread_id, limit, offset).await?))
+}
+
+async fn get_run_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<RunRecord>, ApiError> {
+    Ok(Json(get_run(&state.db, parse_id(&id)?).await?))
+}
+
+async fn cancel_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<RunRecord>, ApiError> {
+    let id = parse_id(&id)?;
+    let run = transition_run(
+        &state.db,
+        id,
+        Transition {
+            to: RunStatus::Cancelled,
+            reason: "用户取消".into(),
+            now_ms: now_ms(),
+            wait_reason: None,
+            error_json: None,
+            result_json: None,
+        },
+    )
+    .await?;
+    Ok(Json(run))
+}
+
+async fn replay_run_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let run = get_run(&state.db, parse_id(&id)?).await?;
+    let messages = list_messages(&state.db, run.thread_id, 500, 0).await?;
+    let assistant = messages
+        .into_iter()
+        .find(|message| message.agent_run_id == Some(run.id) && message.role == "assistant");
+    let mut events = Vec::new();
+    if let Some(message) = assistant {
+        events.push(
+            Event::default()
+                .event("delta")
+                .data(json!({ "text": message.content }).to_string()),
+        );
+    }
+    events.push(
+        Event::default().event("done").data(
+            json!({
+                "run_id": run.id,
+                "status": run.status,
+                "replay": true,
+            })
+            .to_string(),
+        ),
+    );
+    Ok(Sse::new(stream::iter(events.into_iter().map(Ok))))
+}
+
+async fn attach_request_id(request: Request<axum::body::Body>, next: Next) -> Response {
+    let incoming = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .map(str::to_string);
+    let request_id = incoming.unwrap_or_else(|| personal_agent_common::new_id().to_string());
+    let mut response = next.run(request).await;
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    response
+}
+
+struct ApiError(AppError);
+
+impl From<AppError> for ApiError {
+    fn from(err: AppError) -> Self {
+        Self(err)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match self.0.code() {
+            "VALIDATION_ERROR" => StatusCode::BAD_REQUEST,
+            "NOT_FOUND" => StatusCode::NOT_FOUND,
+            "CONFLICT" => StatusCode::CONFLICT,
+            "PERMISSION_ERROR" => StatusCode::FORBIDDEN,
+            "BUDGET_EXCEEDED" | "OVERLOADED" => StatusCode::TOO_MANY_REQUESTS,
+            "UNKNOWN_SIDE_EFFECT" | "PROVIDER_ERROR" => StatusCode::BAD_GATEWAY,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let body = Json(json!({
+            "error": {
+                "code": self.0.code(),
+                "message": self.0.to_string(),
+            }
+        }));
+        (status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests;

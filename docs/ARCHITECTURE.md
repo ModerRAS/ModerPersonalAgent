@@ -1,0 +1,52 @@
+# 架构
+
+Personal Agent 是自托管的 Cloud Brain 加以后接入的 Local Worker。Cloud Brain 不运行本地大模型，也不操作桌面或浏览器。模型使用外部 API。数据留在用户自己的服务器上，但发送给模型供应商的内容仍由该供应商处理。
+
+## 进程
+
+现在只有一个 Cloud Brain 进程 `personal-agent`。Agent 是逻辑实体，Agent Run 是 Tokio 任务，不是操作系统进程。
+
+```text
+HTTP / SSE
+    |
+    v
+personal-agent-api
+    |
+    v
+personal-agent-runtime ----> personal-agent-model ----> Mock 或 OpenAI 兼容 API
+    |
+    v
+personal-agent-database ----> SQLite WAL
+```
+
+| Crate | 职责 |
+| --- | --- |
+| personal-agent-common | ID、时钟、错误码、Agent 和 Run 状态机 |
+| personal-agent-config | TOML 配置 |
+| personal-agent-database | 迁移、单写入器、Repository |
+| personal-agent-model | Provider trait、Mock、OpenAI 兼容客户端 |
+| personal-agent-runtime | 一轮执行：上下文、预算、模型、落库 |
+| personal-agent-api | `/api/v1` HTTP 和 SSE |
+| personal-agent | 组装、恢复、监听和退出 |
+
+## 一次用户消息
+
+1. 校验消息长度，确认 Thread 属于一个 `active` Agent。
+2. 取得并发许可。超限直接拒绝，不写消息。
+3. 检查全局日预算和月预算。超限时不写消息。
+4. 写入用户消息，创建 `pending` Run，再转到 `running`。
+5. 检查本次 Run 的时间和 Token 预算。不够则把 Run 标为 `failed`，不调用模型。
+6. 用最近的历史和系统提示构建上下文，写入 Context Snapshot 和 `started` Model Request。
+7. 流式调用模型。
+8. 文本结果写入助手消息，Run 变为 `succeeded`。
+9. 工具调用在 Tool Gateway 完成前使 Run 变为 `failed`。
+10. 响应丢失使 Run 变为 `unknown`。
+11. 如果调用期间用户已经把 Run 取消，完成写入保留 `cancelled`，同时保存已经返回的助手文本。
+
+数据库是事实来源。内存里的 Tokio 任务消失后，启动恢复按 ADR-010 处理。
+
+## 还没有运行的模块
+
+任务引擎、工具网关、消息总线、Reflection、记忆写入、事件、调度、Worker、审批和审计查询都只有表结构或配置项。不要从目录名称推断它们已经可执行。
+
+目标形态仍然是规格中的模块化单体：Router、常驻专业 Agent、临时 Agent、平行 Reflection、Webhook 加 Reconciliation、出站 Worker。拆分服务或增加基础设施之前，必须先有测试证明单进程方案不够。

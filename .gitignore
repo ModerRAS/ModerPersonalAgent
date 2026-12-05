@@ -13,6 +13,13 @@ target
 # Contains mutation testing data
 **/mutants.out*/
 
+# 运行时数据、本地数据库和密钥
+/data/
+*.db
+*.db-wal
+*.db-shm
+.env
+
 # rustc will dump stack traces when hitting an internal compiler error to PWD
 rustc-ice-*.txt
 

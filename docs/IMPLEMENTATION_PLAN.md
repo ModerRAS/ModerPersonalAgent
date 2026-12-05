@@ -1,0 +1,122 @@
+# 实施计划
+
+Phase 是里程碑。下表里的任务才是可验收单元。状态：`TODO`、`READY`、`IN_PROGRESS`、`BLOCKED`、`PARTIAL`、`REVIEW`、`DONE`。
+
+## Phase 0：工程骨架
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P0-01 | Rust Workspace、GPL-3.0-only、stable 工具链 | 无 | DONE |
+| P0-02 | TOML 配置和校验，密钥只保存引用名 | P0-01 | DONE |
+| P0-03 | SQLite WAL、外键、sqlx 迁移 0001–0008 | P0-01 | DONE |
+| P0-04 | 单写入器，读连接池，短事务 | P0-03 | DONE |
+| P0-05 | 健康检查、请求 ID、1 MB 请求体限制 | P0-02 | DONE |
+| P0-06 | systemd 与示例配置 | P0-02 | DONE |
+
+验收：`cargo test --workspace` 通过；空配置使用文档中的默认值；配置错误会拒绝启动。
+
+## Phase 1：最小 Agent 闭环
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P1-01 | Agent、不可变版本、启停和归档 | P0-03 | DONE |
+| P1-02 | Thread 与 Message，完成后不可改写 | P0-03 | DONE |
+| P1-03 | Agent Run 状态机和迁移历史 | P1-01 | DONE |
+| P1-04 | Context Snapshot 与 Model Request | P1-03 | DONE |
+| P1-05 | Mock Provider 与 OpenAI 兼容客户端 | P0-01 | DONE |
+| P1-06 | 一轮 Runtime：上下文、预算、流式结果、取消 | P1-04, P1-05 | DONE |
+| P1-07 | 最小 HTTP API | P1-06 | DONE |
+| P1-08 | 启动时恢复未完成 Run | P1-06 | DONE |
+| P1-09 | 用真实供应商密钥做一次线上冒烟 | P1-05 | TODO |
+
+P1-05 的客户端已用本地 HTTP 夹具测试。P1-09 仍待有密钥的环境。
+
+## Phase 2：工具与任务
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P2-01 | Tool Definition、Schema 校验、云端只读工具 | P1-06 | READY |
+| P2-02 | Tool Call 持久化和权限策略 AUTO / APPROVAL / DENY | P2-01 | TODO |
+| P2-03 | Task、Step、DAG 依赖、失败策略 | P1-03 | READY |
+| P2-04 | 幂等键、超时、取消、UNKNOWN 覆盖工具副作用 | P2-02, P2-03 | TODO |
+
+当前模型如果返回工具调用，Run 会失败，模型请求记为 succeeded。这是故意的，避免假装工具已经执行。
+
+## Phase 3：多 Agent
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P3-01 | Router、专业 Agent、临时 Agent 的调度规则 | P1-01 | TODO |
+| P3-02 | Agent Message Bus 与 Delegation | P3-01, P0-04 | TODO |
+| P3-03 | 并发池与产物共享边界 | P3-02 | TODO |
+
+数据表已经存在。没有消息投递器。
+
+## Phase 4：记忆与上下文
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P4-01 | 用户记忆、Agent 私有记忆、授权共享 | P0-03 | TODO |
+| P4-02 | Memory Version 与 FTS5 检索接入 Context Builder | P4-01 | TODO |
+| P4-03 | 上下文检查器 | P1-04, P4-02 | TODO |
+
+FTS5 trigram 索引和中文检索已在数据库测试里验证。HTTP 不暴露无认证搜索。
+
+## Phase 5：Reflection
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P5-01 | Reflection Fork、base_revision、STALE | P1-06 | TODO |
+| P5-02 | 只读约束和 Context Injection | P5-01 | TODO |
+| P5-03 | Reflection 预算 | P5-01 | TODO |
+
+## Phase 6：事件与 Webhook
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P6-01 | Event Ingress、去重、先落库再返回 | P0-04 | TODO |
+| P6-02 | GitHub HMAC 与通用 Webhook | P6-01 | TODO |
+| P6-03 | Trigger 与 Delivery 记录 | P6-01 | TODO |
+| P6-04 | Outbox Dispatcher | P0-04 | TODO |
+
+## Phase 7：调度与核对
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P7-01 | 持久化 Scheduler，含时区和漏执行策略 | P6-03 | TODO |
+| P7-02 | Reconciliation | P6-04, P1-08 | TODO |
+
+## Phase 8：Local Worker
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P8-01 | Protobuf 与双向 gRPC | P2-02 | TODO |
+| P8-02 | 配对、心跳、能力声明 | P8-01 | TODO |
+| P8-03 | Job 派发、重连、UNKNOWN | P8-02 | TODO |
+
+协议说明见 `docs/WORKER_PROTOCOL.md`。本轮没有生成代码。
+
+## Phase 9：安全与界面
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P9-01 | 单用户登录、Session、CSRF | P1-07 | TODO |
+| P9-02 | Secret Store，主密钥不进数据库 | P0-02 | TODO |
+| P9-03 | Approval 绑定 payload hash，一次性消费 | P2-02 | TODO |
+| P9-04 | Audit 查询接口 | P0-03 | TODO |
+| P9-05 | React 管理界面 | P9-01, P1-07 | TODO |
+
+在 P9-01 完成前，服务必须继续绑定本机或由外部反向代理限制来源。
+
+## Phase 10：可靠性与发布
+
+| ID | 标题 | 依赖 | 状态 |
+| --- | --- | --- | --- |
+| P10-01 | 数据库和 Artifact 一起备份、恢复演练 | P0-03 | TODO |
+| P10-02 | 故障注入清单 | P2-04, P6-04, P8-03 | TODO |
+| P10-03 | 16 个 Run、8 个模型请求的压力测试 | P1-06 | TODO |
+| P10-04 | 安装和升级脚本 | P0-06, P10-01 | TODO |
+
+## 依赖关系
+
+P0 完成后才能做 P1。P2 依赖 P1 的 Run 和模型记录。P3 依赖 P1 的 Agent 身份。P4 可以在 P1 稳定后和 P3 并行，但要沿用现有 Agent、Thread、Message、Run 结构。P5 依赖 Runtime。P6 依赖写入器和 Outbox 表。P8 依赖工具调用记录。P9 的界面依赖 API。P10 最后做。

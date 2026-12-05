@@ -1,0 +1,61 @@
+# 技术方案
+
+## 架构
+
+单进程模块化单体。第一轮的调用链：
+
+```mermaid
+flowchart LR
+    Client[HTTP 客户端] --> API[Axum API]
+    API --> Runtime[Agent Runtime]
+    Runtime --> Model[Model Gateway]
+    Model --> Provider[Mock 或 OpenAI 兼容 API]
+    Runtime --> DB[(SQLite WAL)]
+    API --> DB
+```
+
+以后的 Tool Gateway、Event Engine、Scheduler 和 Worker Manager 仍在这个进程内，通过 Rust 接口和数据库协作。Worker 是另一个进程，主动建立 gRPC 双向流。
+
+## 技术栈
+
+| 领域 | 选择 |
+| --- | --- |
+| 语言 | Rust，edition 2021，rust-version 1.85 |
+| 异步 | Tokio |
+| HTTP | Axum 0.7 |
+| 数据库 | SQLite WAL，SQLx 0.8 |
+| 搜索 | FTS5 trigram |
+| 配置 | TOML |
+| 日志 | tracing |
+| 模型 | 外部 OpenAI 兼容 API，测试用 Mock |
+| 许可 | GPL-3.0-only |
+
+Tonic、Protobuf、React 和 Playwright 按路线保留，本轮不引入实现。
+
+## 数据
+
+八个迁移位于 `crates/database/migrations`。写路径是一个 actor：调用方把闭包送进有界通道，单连接执行并返回结果。读路径是连接池。事务不能包含网络请求。
+
+标识使用 UUIDv7。时间使用 UTC 毫秒。费用使用整数微单位，0 表示该限制未启用。
+
+## 执行
+
+`AgentRuntime::handle_user_message` 完成需求 2 到需求 5 的一轮循环。上下文版本号是 `context-builder-v0`。Token 估算是字符数除以 4。并发使用信号量和每个 Agent 的计数。软限制只记日志。
+
+启动时 `recover_incomplete_runs` 处理崩溃留下的 Run。已经 `started` 的模型请求改为 `unknown`。没有发出的 `running` Run 改为 `failed`。
+
+## 接口
+
+HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。错误码来自 `AppError::code()`，不靠解析错误字符串。
+
+## 安全
+
+密钥只以环境变量名进入配置和数据库。本轮没有认证，绑定地址默认是环回地址。工具、Webhook 和文件系统的安全控制留到对应阶段，见 `docs/SECURITY.md`。
+
+## 测试
+
+单元测试覆盖状态机和配置。集成测试使用临时 SQLite 文件。模型测试使用 Mock 和本机 TCP 夹具。重新打开数据库的测试使用 `synchronous = FULL`。不要求真实 API Key。
+
+## 未实现但已占位
+
+任务、工具、协作、记忆、事件、Worker、审批、审计、Outbox 和 Artifact 只有表。Artifact 内容寻址写入、Secret Store 和 Web Console 没有代码。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。

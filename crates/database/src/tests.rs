@@ -1,0 +1,655 @@
+use personal_agent_common::{new_id, AgentStatus, RunStatus, Uuid};
+
+use crate::repo::{
+    archive_thread, ensure_defaults, fts_match_query, get_agent, get_thread, insert_agent,
+    insert_agent_version, insert_message, insert_model_request, insert_run, insert_snapshot,
+    insert_thread, list_agent_versions, list_messages, list_transitions, recover_incomplete_runs,
+    search_messages, set_agent_status, transition_run, AgentProfilePatch, NewAgent,
+    NewAgentVersion, NewMessage, NewModelRequest, NewRun, NewSnapshot, NewThread, SeedDefaults,
+    Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
+};
+use crate::{Database, DatabaseSettings, DbError};
+
+async fn setup() -> (Database, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!(
+        "pa-test-{}-{}.db",
+        std::process::id(),
+        Uuid::now_v7()
+    ));
+    let db = Database::connect(&DatabaseSettings {
+        path: path.clone(),
+        synchronous: "FULL".into(),
+        busy_timeout_ms: 5_000,
+        wal_autocheckpoint_pages: 1_000,
+        writer_queue_capacity: 64,
+        read_pool_size: 2,
+    })
+    .await
+    .unwrap();
+    (db, path)
+}
+
+async fn shutdown(db: Database, path: std::path::PathBuf) {
+    db.close().await;
+    let text = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{text}-wal"));
+    let _ = std::fs::remove_file(format!("{text}-shm"));
+}
+
+async fn exec(db: &Database, sql: String) -> Result<(), DbError> {
+    db.write(move |mut conn| async move {
+        let result = sqlx::query(&sql)
+            .execute(&mut conn)
+            .await
+            .map(|_| ())
+            .map_err(DbError::from);
+        (conn, result)
+    })
+    .await
+}
+
+fn sample_agent(name: &str, now: i64) -> NewAgent {
+    NewAgent {
+        name: name.into(),
+        description: String::new(),
+        agent_type: "specialist".into(),
+        system_prompt: "只根据用户消息回答。".into(),
+        model_profile_id: None,
+        is_system: false,
+        is_temporary: false,
+        created_by: "test".into(),
+        tool_permissions_json: "{}".into(),
+        skill_bindings_json: "[]".into(),
+        runtime_config_json: "{}".into(),
+        budget_config_json: "{}".into(),
+        now_ms: now,
+    }
+}
+
+#[tokio::test]
+async fn migrations_enable_wal_foreign_keys_and_eight_versions() {
+    let (db, path) = setup().await;
+    let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+    let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+    let versions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+    assert_eq!(journal.to_ascii_lowercase(), "wal");
+    assert_eq!(foreign_keys, 1);
+    assert_eq!(versions, 8);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn active_version_must_belong_to_the_same_agent() {
+    let (db, path) = setup().await;
+    let left = insert_agent(&db, sample_agent("左", 1)).await.unwrap();
+    let right = insert_agent(&db, sample_agent("右", 2)).await.unwrap();
+    let error = exec(
+        &db,
+        format!(
+            "UPDATE agent_active_versions SET version_id = '{}' WHERE agent_id = '{}'",
+            right.active_version_id, left.id
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, DbError::Conflict(_)), "{error}");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn null_idempotency_keys_do_not_collide_but_duplicates_do() {
+    let (db, path) = setup().await;
+    let insert = |key: Option<&str>| {
+        let key_sql = key
+            .map(|value| format!("'{value}'"))
+            .unwrap_or_else(|| "NULL".into());
+        format!(
+            "INSERT INTO tasks (
+                id, title, description, status, priority, failure_policy, idempotency_key,
+                created_at, updated_at
+            ) VALUES ('{}', 't', '', 'pending', 0, 'fail_fast', {key_sql}, 1, 1)",
+            new_id()
+        )
+    };
+    exec(&db, insert(None)).await.unwrap();
+    exec(&db, insert(None)).await.unwrap();
+    exec(&db, insert(Some("same-key"))).await.unwrap();
+    let error = exec(&db, insert(Some("same-key"))).await.unwrap_err();
+    assert!(matches!(error, DbError::Conflict(_)), "{error}");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn versions_messages_and_audit_logs_reject_history_rewrites() {
+    let (db, path) = setup().await;
+    let agent = insert_agent(&db, sample_agent("历史", 10)).await.unwrap();
+    let version_error = exec(
+        &db,
+        format!(
+            "UPDATE agent_versions SET system_prompt = 'changed' WHERE id = '{}'",
+            agent.active_version_id
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(version_error, DbError::Conflict(_)));
+
+    let thread = insert_thread(
+        &db,
+        NewThread {
+            owner_agent_id: agent.id,
+            user_id: None,
+            title: String::new(),
+            visibility: "private".into(),
+            metadata_json: "{}".into(),
+            now_ms: 11,
+        },
+    )
+    .await
+    .unwrap();
+    let message = insert_message(
+        &db,
+        NewMessage {
+            thread_id: thread.id,
+            agent_id: agent.id,
+            agent_run_id: None,
+            role: "user".into(),
+            message_type: "user".into(),
+            content: "原始消息".into(),
+            content_json: None,
+            source_type: "user".into(),
+            source_id: None,
+            status: "complete".into(),
+            created_at: 12,
+            completed_at: Some(12),
+            title_if_empty: Some("原始消息".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let message_error = exec(
+        &db,
+        format!(
+            "UPDATE messages SET content = '篡改' WHERE id = '{}'",
+            message.id
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(message_error, DbError::Conflict(_)));
+
+    exec(
+        &db,
+        format!(
+            "INSERT INTO audit_logs (
+                id, actor_type, actor_id, action, resource_type, resource_id, details_json, created_at
+            ) VALUES ('{}', 'user', 'u', 'create', 'agent', '{}', '{{}}', 13)",
+            new_id(),
+            agent.id
+        ),
+    )
+    .await
+    .unwrap();
+    let audit_error = exec(&db, "UPDATE audit_logs SET action = 'mutate'".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(audit_error, DbError::Conflict(_)));
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn message_must_belong_to_the_thread_owner() {
+    let (db, path) = setup().await;
+    let owner = insert_agent(&db, sample_agent("所有者", 1)).await.unwrap();
+    let other = insert_agent(&db, sample_agent("其他人", 2)).await.unwrap();
+    let thread = insert_thread(
+        &db,
+        NewThread {
+            owner_agent_id: owner.id,
+            user_id: None,
+            title: "对话".into(),
+            visibility: "private".into(),
+            metadata_json: "{}".into(),
+            now_ms: 3,
+        },
+    )
+    .await
+    .unwrap();
+    let error = insert_message(
+        &db,
+        NewMessage {
+            thread_id: thread.id,
+            agent_id: other.id,
+            agent_run_id: None,
+            role: "user".into(),
+            message_type: "user".into(),
+            content: "越权".into(),
+            content_json: None,
+            source_type: "user".into(),
+            source_id: None,
+            status: "complete".into(),
+            created_at: 4,
+            completed_at: Some(4),
+            title_if_empty: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "CONFLICT");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn agent_version_is_appended_and_archive_is_terminal() {
+    let (db, path) = setup().await;
+    let agent = insert_agent(&db, sample_agent("版本", 20)).await.unwrap();
+    let updated = insert_agent_version(
+        &db,
+        agent.id,
+        NewAgentVersion {
+            system_prompt: "第二版提示词".into(),
+            model_profile_id: None,
+            tool_permissions_json: "{}".into(),
+            skill_bindings_json: "[]".into(),
+            runtime_config_json: "{}".into(),
+            budget_config_json: "{\"max_run_tokens\":10}".into(),
+            created_by: "test".into(),
+            now_ms: 21,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.version, 2);
+    assert_eq!(updated.system_prompt, "第二版提示词");
+    let versions = list_agent_versions(&db, agent.id).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].system_prompt, "只根据用户消息回答。");
+
+    set_agent_status(&db, agent.id, AgentStatus::Disabled, 22)
+        .await
+        .unwrap();
+    set_agent_status(&db, agent.id, AgentStatus::Active, 23)
+        .await
+        .unwrap();
+    set_agent_status(&db, agent.id, AgentStatus::Archived, 24)
+        .await
+        .unwrap();
+    let error = set_agent_status(&db, agent.id, AgentStatus::Active, 25)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "CONFLICT");
+    let stored = get_agent(&db, agent.id).await.unwrap();
+    assert_eq!(stored.status, AgentStatus::Archived);
+    assert_eq!(stored.archived_at, Some(24));
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn run_state_machine_records_history_and_blocks_illegal_retry() {
+    let (db, path) = setup().await;
+    let agent = insert_agent(&db, sample_agent("执行", 30)).await.unwrap();
+    let thread = insert_thread(
+        &db,
+        NewThread {
+            owner_agent_id: agent.id,
+            user_id: None,
+            title: String::new(),
+            visibility: "private".into(),
+            metadata_json: "{}".into(),
+            now_ms: 31,
+        },
+    )
+    .await
+    .unwrap();
+    let run = insert_run(
+        &db,
+        NewRun {
+            agent_id: agent.id,
+            agent_version_id: agent.active_version_id,
+            thread_id: thread.id,
+            task_id: None,
+            task_step_id: None,
+            parent_run_id: None,
+            fork_type: "normal".into(),
+            trigger_type: "user".into(),
+            input_json: Some("{}".into()),
+            created_at: 32,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(run.status, RunStatus::Pending);
+    transition_run(
+        &db,
+        run.id,
+        Transition {
+            to: RunStatus::Running,
+            reason: "开始".into(),
+            now_ms: 33,
+            wait_reason: None,
+            error_json: None,
+            result_json: None,
+        },
+    )
+    .await
+    .unwrap();
+    transition_run(
+        &db,
+        run.id,
+        Transition {
+            to: RunStatus::Failed,
+            reason: "明确失败".into(),
+            now_ms: 34,
+            wait_reason: None,
+            error_json: Some("{\"code\":\"TOOL_ERROR\"}".into()),
+            result_json: None,
+        },
+    )
+    .await
+    .unwrap();
+    let retry = transition_run(
+        &db,
+        run.id,
+        Transition {
+            to: RunStatus::Running,
+            reason: "错误地重试失败".into(),
+            now_ms: 35,
+            wait_reason: None,
+            error_json: None,
+            result_json: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(retry.code(), "CONFLICT");
+    let history = list_transitions(&db, run.id).await.unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].to_status, "pending");
+    assert_eq!(history[2].to_status, "failed");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn restart_marks_sent_model_calls_unknown_and_unsent_runs_failed() {
+    let (db, path) = setup().await;
+    let agent = insert_agent(&db, sample_agent("恢复", 40)).await.unwrap();
+    let thread = insert_thread(
+        &db,
+        NewThread {
+            owner_agent_id: agent.id,
+            user_id: None,
+            title: String::new(),
+            visibility: "private".into(),
+            metadata_json: "{}".into(),
+            now_ms: 41,
+        },
+    )
+    .await
+    .unwrap();
+    let unsent = insert_run(
+        &db,
+        NewRun {
+            agent_id: agent.id,
+            agent_version_id: agent.active_version_id,
+            thread_id: thread.id,
+            task_id: None,
+            task_step_id: None,
+            parent_run_id: None,
+            fork_type: "normal".into(),
+            trigger_type: "user".into(),
+            input_json: None,
+            created_at: 42,
+        },
+    )
+    .await
+    .unwrap();
+    transition_run(
+        &db,
+        unsent.id,
+        Transition {
+            to: RunStatus::Running,
+            reason: "开始但还没发出请求".into(),
+            now_ms: 43,
+            wait_reason: None,
+            error_json: None,
+            result_json: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let sent = insert_run(
+        &db,
+        NewRun {
+            agent_id: agent.id,
+            agent_version_id: agent.active_version_id,
+            thread_id: thread.id,
+            task_id: None,
+            task_step_id: None,
+            parent_run_id: None,
+            fork_type: "normal".into(),
+            trigger_type: "user".into(),
+            input_json: None,
+            created_at: 44,
+        },
+    )
+    .await
+    .unwrap();
+    transition_run(
+        &db,
+        sent.id,
+        Transition {
+            to: RunStatus::Running,
+            reason: "开始".into(),
+            now_ms: 45,
+            wait_reason: None,
+            error_json: None,
+            result_json: None,
+        },
+    )
+    .await
+    .unwrap();
+    let snapshot = insert_snapshot(
+        &db,
+        NewSnapshot {
+            agent_run_id: sent.id,
+            revision: 1,
+            builder_version: "context-builder-v0".into(),
+            prompt_hash: "abc".into(),
+            context_manifest_json: "{}".into(),
+            model_parameters_json: "{}".into(),
+            token_count: 3,
+            content_hash: "def".into(),
+            created_at: 46,
+        },
+    )
+    .await
+    .unwrap();
+    insert_model_request(
+        &db,
+        NewModelRequest {
+            agent_run_id: sent.id,
+            context_snapshot_id: snapshot.id,
+            logical_call_id: new_id(),
+            provider: "mock".into(),
+            model: "mock-echo".into(),
+            request_manifest_json: "{}".into(),
+            created_at: 47,
+        },
+    )
+    .await
+    .unwrap();
+
+    let pending = insert_run(
+        &db,
+        NewRun {
+            agent_id: agent.id,
+            agent_version_id: agent.active_version_id,
+            thread_id: thread.id,
+            task_id: None,
+            task_step_id: None,
+            parent_run_id: None,
+            fork_type: "normal".into(),
+            trigger_type: "user".into(),
+            input_json: None,
+            created_at: 48,
+        },
+    )
+    .await
+    .unwrap();
+
+    let report = recover_incomplete_runs(&db, 49).await.unwrap();
+    assert_eq!(report.interrupted, vec![unsent.id]);
+    assert_eq!(report.unknown, vec![sent.id]);
+    assert_eq!(report.orphaned_pending, vec![pending.id]);
+
+    let unsent = crate::repo::get_run(&db, unsent.id).await.unwrap();
+    let sent = crate::repo::get_run(&db, sent.id).await.unwrap();
+    assert_eq!(unsent.status, RunStatus::Failed);
+    assert_eq!(sent.status, RunStatus::Unknown);
+    let model_status: String =
+        sqlx::query_scalar("SELECT status FROM model_requests WHERE agent_run_id = ?1")
+            .bind(sent.id.to_string())
+            .fetch_one(db.read_pool())
+            .await
+            .unwrap();
+    assert_eq!(model_status, "unknown");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn full_text_search_finds_chinese_and_survives_reopen() {
+    let (db, path) = setup().await;
+    let agent = insert_agent(&db, sample_agent("检索", 50)).await.unwrap();
+    let thread = insert_thread(
+        &db,
+        NewThread {
+            owner_agent_id: agent.id,
+            user_id: None,
+            title: String::new(),
+            visibility: "private".into(),
+            metadata_json: "{}".into(),
+            now_ms: 51,
+        },
+    )
+    .await
+    .unwrap();
+    insert_message(
+        &db,
+        NewMessage {
+            thread_id: thread.id,
+            agent_id: agent.id,
+            agent_run_id: None,
+            role: "user".into(),
+            message_type: "user".into(),
+            content: "用户长期偏好是 Rust 异步运行时".into(),
+            content_json: None,
+            source_type: "user".into(),
+            source_id: None,
+            status: "complete".into(),
+            created_at: 52,
+            completed_at: Some(52),
+            title_if_empty: Some("用户长期偏好".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(fts_match_query("异步运行").is_ok());
+    let found = search_messages(&db, "异步运行", 10).await.unwrap();
+    assert_eq!(found.len(), 1);
+    let stored_thread = get_thread(&db, thread.id).await.unwrap();
+    assert_eq!(stored_thread.title, "用户长期偏好");
+    let messages = list_messages(&db, thread.id, 10, 0).await.unwrap();
+    assert_eq!(messages[0].sequence, 1);
+
+    db.checkpoint().await.unwrap();
+    db.close().await;
+    let reopened = Database::connect(&DatabaseSettings {
+        path: path.clone(),
+        synchronous: "FULL".into(),
+        busy_timeout_ms: 5_000,
+        wal_autocheckpoint_pages: 1_000,
+        writer_queue_capacity: 64,
+        read_pool_size: 2,
+    })
+    .await
+    .unwrap();
+    let again = search_messages(&reopened, "异步运行", 10).await.unwrap();
+    assert_eq!(again.len(), 1);
+    shutdown(reopened, path).await;
+}
+
+#[tokio::test]
+async fn seeding_router_is_idempotent() {
+    let (db, path) = setup().await;
+    let seed = SeedDefaults {
+        now_ms: 60,
+        provider: "mock".into(),
+        endpoint: String::new(),
+        model: "mock-echo".into(),
+        secret_ref: String::new(),
+        timeout_ms: 1_000,
+        max_context_tokens: 8_000,
+        router_prompt: DEFAULT_ROUTER_PROMPT.into(),
+        seed_router: true,
+    };
+    let first = ensure_defaults(&db, seed.clone()).await.unwrap();
+    let second = ensure_defaults(&db, seed).await.unwrap();
+    assert!(first.created_profile && first.created_router);
+    assert!(!second.created_profile && !second.created_router);
+    assert_eq!(first.profile_id, second.profile_id);
+    assert_eq!(first.router_agent_id, second.router_agent_id);
+    let profiles = crate::repo::list_model_profiles(&db).await.unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].name, DEFAULT_PROFILE_NAME);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn profile_patch_rejects_blank_names() {
+    let (db, path) = setup().await;
+    let agent = insert_agent(&db, sample_agent("改名", 70)).await.unwrap();
+    let error = crate::repo::update_agent_profile(
+        &db,
+        agent.id,
+        AgentProfilePatch {
+            name: Some("   ".into()),
+            description: None,
+            now_ms: 71,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "VALIDATION_ERROR");
+    archive_thread(
+        &db,
+        insert_thread(
+            &db,
+            NewThread {
+                owner_agent_id: agent.id,
+                user_id: None,
+                title: "待归档".into(),
+                visibility: "private".into(),
+                metadata_json: "{}".into(),
+                now_ms: 72,
+            },
+        )
+        .await
+        .unwrap()
+        .id,
+        73,
+    )
+    .await
+    .unwrap();
+    shutdown(db, path).await;
+}

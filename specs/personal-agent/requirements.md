@@ -1,0 +1,93 @@
+# 需求文档
+
+## 介绍
+
+Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负责交互、Agent、模型调用、历史和以后的事件调度。Local Worker 以后负责访问云端碰不到的本机资源。第一轮只要求工程骨架和一条可验证的对话闭环。后续阶段不得把本文件里的 V1 约束删掉。
+
+## 需求
+
+### 需求 1 - 工程骨架
+
+**用户故事：** 作为部署者，我希望在一台 VPS 上用一个进程启动系统，这样不需要维护额外的数据库或消息中间件。
+
+#### 验收标准
+
+1. When 配置文件缺少可选项时，Personal Agent shall 使用文档中的默认值启动。
+2. When 配置违反并发、数据库或模型约束时，Personal Agent shall 拒绝启动并给出明确错误。
+3. When 进程启动时，Personal Agent shall 打开 SQLite WAL 数据库并执行尚未应用的迁移。
+4. While 多个模块需要写入，Personal Agent shall 通过一个写入器串行提交短事务。
+5. Personal Agent shall 不依赖 Redis、PostgreSQL、NATS、Kafka、Temporal 或 Kubernetes。
+
+### 需求 2 - Agent 与对话
+
+**用户故事：** 作为用户，我希望创建多个 Agent，并直接和其中一个对话，同时保留原始历史。
+
+#### 验收标准
+
+1. When 用户创建一个 Agent 时，Personal Agent shall 保存不可变的第一版配置，并把当前版本指向它。
+2. When 用户追加配置时，Personal Agent shall 创建新版本，而不是覆盖旧版本。
+3. When Agent 被归档后，Personal Agent shall 拒绝再启用它。
+4. While Agent 处于停用状态，when 用户发送新消息时，Personal Agent shall 拒绝开始新的 Run。
+5. When 用户向启用中的 Agent 发送消息时，Personal Agent shall 持久化用户原文、Agent Run、模型请求和助手原文。
+6. When 进程重新打开同一数据库时，Personal Agent shall 仍能读到此前的消息。
+
+### 需求 3 - 模型调用
+
+**用户故事：** 作为用户，我希望模型调用被记录，并且在结果不确定时系统不要假装失败后自动再做一次。
+
+#### 验收标准
+
+1. When Runtime 需要模型时，Personal Agent shall 只通过 Model Gateway 调用。
+2. When 使用测试配置时，Personal Agent shall 用 Mock Provider 完成对话，不要求真实 API Key。
+3. When 模型请求发出后响应丢失时，Personal Agent shall 把 Run 标为 unknown，并且 shall 不自动重试。
+4. When 供应商返回了明确的错误响应时，Personal Agent shall 把 Run 标为 failed。
+5. When 模型请求工具而 Tool Gateway 尚未接入时，Personal Agent shall 记录模型请求成功，并把 Run 标为 failed。
+6. Personal Agent shall 不把 API Key 写入提示词、调试输出或普通错误文本。
+
+### 需求 4 - 预算、取消和恢复
+
+**用户故事：** 作为用户，我希望一次执行受到预算和并发限制，并在进程崩溃后能分辨哪些外部调用不确定。
+
+#### 验收标准
+
+1. When 全局费用已经超过启用的预算时，Personal Agent shall 在写入新消息之前拒绝这次请求。
+2. When 预计 Token 或执行时间超过本次 Run 的启用预算时，Personal Agent shall 把 Run 标为 failed，并且 shall 不调用模型。
+3. While 一个 Agent 的执行数达到上限，when 又一个请求到达时，Personal Agent shall 拒绝它。
+4. While 模型调用仍在进行，when 用户取消 Run 时，Personal Agent shall 保持 cancelled，并保存已经返回的助手文本。
+5. When 进程重启时，Personal Agent shall 把已经发出但未完成的模型请求标为 unknown。
+6. When 进程重启时，Personal Agent shall 把尚未发出模型请求的 running Run 标为 failed。
+
+### 需求 5 - 上下文追溯
+
+**用户故事：** 作为用户，我希望知道某次模型调用看见了哪些消息。
+
+#### 验收标准
+
+1. When Runtime 发起模型请求时，Personal Agent shall 写入 Context Snapshot，其中包含消息 ID、提示词哈希和内容哈希。
+2. When 历史超过上下文预算时，Personal Agent shall 省略较旧的消息，并保留最新的用户消息。
+3. When 最新消息本身无法放入预算时，Personal Agent shall 失败，而不是静默截断。
+4. Personal Agent shall 不因为摘要而删除原始消息。
+
+### 需求 6 - 管理接口
+
+**用户故事：** 作为用户，我希望用 HTTP 管理 Agent、查看对话并停止执行。
+
+#### 验收标准
+
+1. When 客户端调用健康检查时，Personal Agent shall 返回进程存活状态。
+2. When 客户端请求就绪检查时，Personal Agent shall 确认数据库可以读取。
+3. When 客户端发送 `stream: true` 时，Personal Agent shall 用 SSE 返回增量文本和最终状态。
+4. When 客户端取消一个仍可取消的 Run 时，Personal Agent shall 按状态机迁移。
+5. When 请求失败时，Personal Agent shall 返回带机器可读错误码的 JSON。
+6. While 认证尚未实现，Personal Agent shall 默认只监听本机地址。
+
+### 需求 7 - 后续能力不得被提前砍掉
+
+**用户故事：** 作为系统所有者，我希望第一轮的简化不会变成永久删减。
+
+#### 验收标准
+
+1. Personal Agent shall 保留三层 Agent、Task 与 Run 分离、记忆授权、Reflection Fork、事件、调度、Worker、审批和 Outbox 的数据边界。
+2. While 这些模块还没有执行引擎，Personal Agent shall 在状态文档中把它们标为未完成。
+3. Personal Agent shall 不让多个 Agent 默认读取彼此的全部对话或私有记忆。
+4. Personal Agent shall 不让 Reflection 直接修改主 Run。

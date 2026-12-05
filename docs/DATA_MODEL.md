@@ -1,0 +1,66 @@
+# 数据模型
+
+事实来源是 `crates/database/migrations/`。下面是当前八个迁移的约束摘要。改表时先加迁移，再改这段说明。
+
+通用约定：主键 TEXT，存 UUIDv7。时间是 UTC Unix 毫秒 INTEGER。JSON 列使用 `json_valid()`。可空幂等键使用部分唯一索引，避免多个 NULL 互相冲突。
+
+## 0001 核心
+
+- `model_profiles`：供应商、endpoint、模型名、`secret_ref`、参数、超时、上下文长度。状态 `active` 或 `disabled`。
+- `agents`：`router`、`specialist`、`temporary`。状态 `active`、`disabled`、`archived`。归档必须带 `archived_at`。
+- `agent_versions`：`(agent_id, version)` 唯一，`(agent_id, id)` 唯一。更新触发器拒绝改写历史版本。
+- `agent_active_versions`：复合外键保证当前版本属于该 Agent。
+- `threads`：一个 Thread 只属于一个 Agent。`(id, owner_agent_id)` 唯一，供消息外键使用。
+
+## 0002 执行
+
+- `tasks`：幂等键非空时唯一。状态包含 `unknown`。
+- `task_steps`：`(task_id, step_index)` 唯一。
+- `task_step_dependencies`：依赖必须属于同一个 Task，并且不能依赖自己。应用层还要检查环。
+- `agent_runs`：版本、Thread 和 Agent 通过复合外键对齐。`fork_type` 为 `normal`、`reflection`、`review`、`delegation`。`trigger_type` 为 `user`、`agent`、`schedule`、`event`、`reflection`、`system`。
+- `messages`：`(thread_id, sequence)` 唯一。`(thread_id, agent_id)` 必须等于 Thread 的所有者。`agent_run_id` 非空时必须和 Run 的 Agent、Thread 一致。`complete` 后内容不可改。
+- `context_snapshots`：`(agent_run_id, revision)` 唯一。
+- `model_requests`：`(logical_call_id, attempt_number)` 唯一。状态 `pending`、`started`、`succeeded`、`failed`、`unknown`。
+- `tool_definitions`、`tool_versions`、`tool_calls`：工具定义版本化。调用必须能回到发起它的 Model Request。
+
+## 0003 协作
+
+- `run_state_transitions`：追加状态历史。
+- `agent_messages`：非空幂等键唯一。
+- `reflections`：记录 parent run、base revision 和 base snapshot。
+
+## 0004 记忆
+
+- `memories.owner_type` 只有 `user` 和 `agent`。
+- `memory_versions` 不可覆盖。
+- `memory_grants` 单独授权，不因为 Agent 协作自动共享。
+
+## 0005 事件
+
+- `events`：`(source_name, external_event_id)` 在外部 ID 非空时唯一。
+- `triggers`、`trigger_deliveries`：一个事件和一个触发器只有一条投递记录。
+- `subscriptions`：保存 `secret_ref`，不保存明文 secret。
+- `scheduled_jobs`：时区非空。漏执行策略是 `skip`、`fire_once`、`fire_all`。
+- `scheduled_occurrences`：`(scheduled_job_id, scheduled_for)` 唯一。
+
+## 0006 Worker
+
+- `workers` 状态：`pairing`、`online`、`offline`、`disabled`、`revoked`。没有长期明文凭据列。
+- `worker_jobs`：分派前 `worker_id` 可以为空。非空幂等键唯一。
+- `worker_job_attempts`：每次派发单独记录，不覆盖第一次失败。
+
+## 0007 文件与安全
+
+- `artifacts`、`artifact_links`：文件本体不进 SQLite。关联表表达归属。
+- `approvals`：状态不含 `consumed`。消费时间在 `consumed_at`。
+- `audit_logs`：追加触发器拒绝更新和删除。
+- `outbox`：至少一次投递。
+- `usage_ledger`：Token 和费用。费用是整数微单位。
+
+## 0008 搜索
+
+`messages_fts` 和 `memory_versions_fts` 是外部内容 FTS5 trigram 索引，使用表的 INTEGER rowid。删除或消息内容变化时由触发器维护。索引可以重建，不能把它当成事实来源。
+
+## 写入
+
+写操作经过 `Database::write`。读操作使用 `read_pool`。生产建议 `journal_mode = WAL`、`synchronous = NORMAL`、`foreign_keys = ON`、`busy_timeout = 5000`。

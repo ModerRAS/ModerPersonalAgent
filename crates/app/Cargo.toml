@@ -1,0 +1,24 @@
+[package]
+name = "personal-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+personal-agent-api.workspace = true
+personal-agent-common.workspace = true
+personal-agent-config.workspace = true
+personal-agent-database.workspace = true
+personal-agent-model.workspace = true
+personal-agent-runtime.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower.workspace = true

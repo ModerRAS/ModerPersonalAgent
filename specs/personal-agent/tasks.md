@@ -1,0 +1,37 @@
+# 实施计划
+
+- [x] 1. 建立 Workspace、配置、SQLite 写入器和八个迁移
+- 交付可编译的 Cloud Brain 骨架和持久化边界
+- _需求: 1
+
+- [x] 2. 实现 Agent、Thread、Message、Run 和模型请求记录
+- 保证版本不可覆盖，消息归属一致，Run 状态机可测试
+- _需求: 2, 3
+
+- [x] 3. 实现 Mock 模型、OpenAI 兼容客户端和一轮 Runtime
+- 覆盖预算、取消、响应丢失、工具调用失败关闭和上下文省略
+- _需求: 3, 4, 5
+
+- [x] 4. 实现最小 HTTP API、SSE 和启动恢复
+- 客户端可以创建 Agent、发送消息、取消 Run，并在重启后识别不确定的模型调用
+- _需求: 4, 6
+
+- [x] 5. 写架构、数据模型、接口、安全和进度文档
+- 后续开发从 `docs/IMPLEMENTATION_STATUS.md` 继续
+- _需求: 7
+
+- [ ] 6. 接入 Tool Gateway 和 Task Engine
+- 工具参数校验、权限、幂等和 UNKNOWN 要先于真实副作用
+- _需求: 3, 7
+
+- [ ] 7. 接入多 Agent 消息、记忆、Reflection 和事件
+- 不默认共享私有记忆，Reflection 不修改主 Run
+- _需求: 5, 7
+
+- [ ] 8. 接入 Local Worker、认证、审批和 Web Console
+- Worker 主动出站。认证完成前不暴露管理端口
+- _需求: 6, 7
+
+- [ ] 9. 做备份恢复、故障注入和并发压力测试
+- 16 个 Agent Run 和 1 GB 内存目标必须用测试确认
+- _需求: 1, 4

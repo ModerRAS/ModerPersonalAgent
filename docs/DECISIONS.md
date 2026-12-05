@@ -1,0 +1,91 @@
+# 架构决策
+
+这里记录已经落地的决定。后续如果要改，先补一条新记录，不要直接改掉旧行为。
+
+## ADR-001 模块化单体
+
+Cloud Brain 是一个 Rust 进程。模块通过 Rust 接口和数据库通信，不拆微服务，不引入 Redis、PostgreSQL、NATS、Kafka、Temporal 或 Kubernetes。
+
+## ADR-002 状态机采用第一份规格
+
+Agent 只有 `active`、`disabled`、`archived`。没有 `draft`。Run 使用 `pending`、`running`、`waiting`、`succeeded`、`failed`、`cancelled`、`unknown`。`unknown` 不是终态，也不能直接改成 `cancelled`。等待原因放在 `wait_reason`，不拆成 `waiting_model` 之类的状态。
+
+## ADR-003 标识和时间
+
+主键是 UUIDv7，数据库里存 TEXT。业务时间是 UTC Unix 毫秒。JSON 字段用 TEXT，并用 `json_valid()` 约束。
+
+## ADR-004 迁移顺序
+
+`model_profiles` 放在 `0001_core.sql`，因为 Agent Version 要引用它。`messages` 放在 `0002_execution.sql`，因为它要引用 Agent Run。版本表使用 sqlx 的 `_sqlx_migrations`，不再自建 `schema_migrations`。
+
+## ADR-005 不建立循环外键
+
+`agent_runs` 用可延迟外键指向 `task_steps`。`task_steps.agent_run_id` 不反向声明外键，由应用保证。复合外键要求被引用列按同样顺序具有 UNIQUE。
+
+## ADR-006 记忆归属
+
+`memories.owner_type` 只有 `user` 和 `agent`。共享通过 `memory_grants`，不因为协作关系自动共享私有记忆。
+
+## ADR-007 单写入器
+
+所有写操作进入一个有界队列和一条 SQLite 连接。读使用连接池。`batch_size` 被解析，但不把无关业务事务合并到同一个 SQLite 事务。事务里不能等待模型、Worker 或 HTTP。
+
+## ADR-008 费用零值
+
+费用和 Token 上限小于或等于 0 表示不启用。判断是 `projected > limit`。没有内置供应商价目表。Mock 费用是 0。
+
+## ADR-009 模型副作用
+
+连接失败是可重试的 `Unavailable`。请求发出后超时或响应丢失是 `ResponseLost`，Run 进入 `unknown`，不自动再调用一次。供应商返回了 HTTP 错误体，则视为已确认失败。
+
+## ADR-010 启动恢复
+
+`running` 且存在 `started` 模型请求：模型请求和 Run 都标为 `unknown`。`running` 但还没有发出模型请求：Run 标为 `failed`，原因是执行被中断，不重新排队。`pending` 保持 `pending`，并出现在恢复报告里。
+
+## ADR-011 工具调用在网关完成前失败关闭
+
+Runtime 看到工具调用时，模型请求记为 `succeeded`，Run 记为 `failed`。不把工具参数执行掉，也不把工具调用伪装成普通文本。
+
+## ADR-012 并发
+
+Agent Run 硬限制和单 Agent 上限会拒绝超出的请求。软限制只记录警告。单 Agent 配置项名字沿用 `per_agent_soft_limit`，执行时按硬上限处理。模型请求并发和 Worker Job 并发尚未执行。
+
+## ADR-013 实时通道
+
+用户流式输出使用 SSE。Worker 以后使用 gRPC 双向流。本轮不引入 WebSocket。`GET /runs/{id}/events` 只回放已落库的文本。
+
+## ADR-014 认证后置
+
+V1 是单用户，但认证留到 Phase 9。在此之前 API 默认绑定 `127.0.0.1`。不要把未认证的服务暴露到公网。
+
+## ADR-015 密钥
+
+配置和数据库只保存 `secret_ref`。OpenAI 兼容客户端从该环境变量读取密钥。`Debug` 输出固定写成 `<redacted>`。错误信息不包含响应正文，避免把密钥打进日志。
+
+## ADR-016 全文检索
+
+Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内容表使用底层 INTEGER rowid。FTS 是派生索引。搜索结果即使以后暴露，也必须再做权限过滤。
+
+## ADR-017 审批消费
+
+审批状态保持规格中的 `pending`、`approved`、`rejected`、`expired`、`cancelled`。消费使用 `consumed_at`，不新增 `consumed` 状态。
+
+## ADR-018 Worker 队列
+
+尚未分派的 Worker Job 允许 `worker_id` 为空。Worker 表不保存长期明文凭据。
+
+## ADR-019 测试同步级别
+
+生产默认 `synchronous = NORMAL`。会关闭再打开数据库的测试使用 `FULL`，并在重新打开前做 checkpoint。
+
+## ADR-020 许可
+
+仓库根目录的 LICENSE 是 GPL-3，因此 crate 使用 `GPL-3.0-only`。
+
+## ADR-021 查询方式
+
+数据库访问使用 sqlx 运行时查询，而不是编译期 `query!` 宏。这样不要求构建机预先准备离线数据库。迁移文件仍然是 schema 的事实来源。
+
+## ADR-022 上下文预算
+
+第一版 Context Builder 按字符数除以 4 估算 Token。历史从最旧的一条开始丢弃，但始终保留最后一条用户消息。装不下最后一条时，Run 失败，不静默截断。记忆引用目前是空数组，因为记忆检索还没有接入。
