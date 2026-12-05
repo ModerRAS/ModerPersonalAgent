@@ -1070,6 +1070,8 @@ dependencies = [
  "personal-agent-database",
  "personal-agent-model",
  "personal-agent-runtime",
+ "reqwest",
+ "serde_json",
  "tokio",
  "tower",
  "tracing",
