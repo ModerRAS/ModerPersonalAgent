@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use sqlx::Row;
 
-use personal_agent_common::{now_ms, AgentStatus, AppError, Clock, RunStatus, Uuid, WaitReason};
+use personal_agent_common::{
+    hmac_sha256_hex, now_ms, sha256_hex, AgentStatus, AppError, Clock, RunStatus, Uuid, WaitReason,
+};
 use personal_agent_database::repo::{
     append_memory_for_viewer, create_task, ensure_builtin_tools, ensure_defaults, get_agent,
     get_model_profile_by_name, grant_memory, insert_agent, insert_message, insert_model_request,
@@ -21,7 +23,10 @@ use personal_agent_model::{
 };
 use tokio::sync::Notify;
 
-use crate::{AgentRuntime, DelegationSpec, HandleMessage, RuntimeConfig, TaskSpec, TaskStepSpec};
+use crate::{
+    AgentRuntime, DelegationSpec, EventSpec, HandleMessage, RuntimeConfig, ScheduleSpec,
+    SubscriptionSpec, TaskSpec, TaskStepSpec, TriggerSpec, WebhookRequest,
+};
 
 struct ScriptClock {
     values: std::sync::Mutex<Vec<i64>>,
@@ -2461,5 +2466,324 @@ async fn reflection_budget_and_risk_policy_do_not_touch_a_plain_reply() {
     );
     let overloaded = crowded.reflect(tool_run.run.id, "final").await.unwrap_err();
     assert!(matches!(overloaded, AppError::Overloaded { .. }));
+    shutdown(db, path).await;
+}
+
+fn event_runtime(db: Database) -> (AgentRuntime, Arc<MockProvider>) {
+    let provider = Arc::new(MockProvider::echo());
+    let engine = runtime(
+        db,
+        provider.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    (engine, provider)
+}
+
+async fn event_trigger(engine: &AgentRuntime, agent_id: Uuid, name: &str, policy: &str) {
+    engine
+        .create_trigger(TriggerSpec {
+            name: name.into(),
+            trigger_type: "event".into(),
+            target_agent_id: agent_id,
+            rule_json: serde_json::json!({
+                "source_type": "webhook",
+                "source_name": "demo",
+                "event_type": "ping",
+            })
+            .to_string(),
+            task_template_json: serde_json::json!({
+                "content": "事件 {{event_type}} 来自 {{source_name}}",
+            })
+            .to_string(),
+            approval_policy: policy.into(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn event_is_stored_before_dispatch_and_replay_does_not_run_again() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let (engine, provider) = event_runtime(db.clone());
+    event_trigger(&engine, agent_id, "ping", "none").await;
+    let spec = EventSpec {
+        source_type: "webhook".into(),
+        source_name: "demo".into(),
+        event_type: "ping".into(),
+        external_event_id: Some("ext-1".into()),
+        payload_json: r#"{"n":1}"#.into(),
+    };
+    let first = engine.ingest_event(spec.clone()).await.unwrap();
+    assert!(!first.replayed);
+    assert_eq!(first.event.status, "processed");
+    assert_eq!(first.runs.len(), 1);
+    assert_eq!(first.runs[0].trigger_type, "event");
+    let messages = list_messages(&db, first.runs[0].thread_id, 20, 0)
+        .await
+        .unwrap();
+    assert!(messages.iter().any(|message| {
+        message.message_type == "event" && message.content.contains("事件 ping 来自 demo")
+    }));
+    assert_eq!(provider.calls().len(), 1);
+    let outbox =
+        personal_agent_database::repo::list_outbox_for_aggregate(&db, first.deliveries[0].id)
+            .await
+            .unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].status, "delivered");
+
+    let again = engine.ingest_event(spec).await.unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.event.id, first.event.id);
+    assert_eq!(again.runs.len(), 1);
+    engine.dispatch_event(first.event.id).await.unwrap();
+    assert_eq!(provider.calls().len(), 1);
+
+    let duplicate_payload = EventSpec {
+        source_type: "webhook".into(),
+        source_name: "demo".into(),
+        event_type: "ping".into(),
+        external_event_id: None,
+        payload_json: r#"{"same":true}"#.into(),
+    };
+    let hashed = engine
+        .ingest_event(duplicate_payload.clone())
+        .await
+        .unwrap();
+    let hashed_again = engine.ingest_event(duplicate_payload).await.unwrap();
+    assert!(hashed_again.replayed);
+    assert_eq!(hashed_again.event.id, hashed.event.id);
+    assert_eq!(provider.calls().len(), 2);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn unmatched_and_approval_required_events_do_not_call_the_model() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let (engine, provider) = event_runtime(db.clone());
+    let unmatched = engine
+        .ingest_event(EventSpec {
+            source_type: "webhook".into(),
+            source_name: "demo".into(),
+            event_type: "ping".into(),
+            external_event_id: Some("none".into()),
+            payload_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(unmatched.event.status, "ignored");
+    assert!(unmatched.deliveries.is_empty());
+    assert!(provider.calls().is_empty());
+
+    event_trigger(&engine, agent_id, "needs-approval", "required").await;
+    let skipped = engine
+        .ingest_event(EventSpec {
+            source_type: "webhook".into(),
+            source_name: "demo".into(),
+            event_type: "ping".into(),
+            external_event_id: Some("approval".into()),
+            payload_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(skipped.event.status, "processed");
+    assert_eq!(skipped.deliveries.len(), 1);
+    assert_eq!(skipped.deliveries[0].status, "skipped");
+    assert!(skipped.runs.is_empty());
+    assert!(provider.calls().is_empty());
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn webhook_rejects_a_bad_signature_without_storing_the_event() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let (engine, provider) = event_runtime(db.clone());
+    event_trigger(&engine, agent_id, "hook", "none").await;
+    let secret_ref = format!("PA_TEST_WEBHOOK_{}", Uuid::now_v7().simple());
+    unsafe { std::env::set_var(&secret_ref, "top-secret") };
+    engine
+        .create_subscription(SubscriptionSpec {
+            provider: "webhook".into(),
+            external_resource: "demo".into(),
+            secret_ref: secret_ref.clone(),
+            trigger_id: None,
+        })
+        .await
+        .unwrap();
+    let body = br#"{"hello":"world"}"#.to_vec();
+    let rejected = engine
+        .accept_webhook(WebhookRequest {
+            source_name: "demo".into(),
+            body: body.clone(),
+            signature: Some("sha256=abcd".into()),
+            event_type: Some("ping".into()),
+            external_event_id: Some("bad".into()),
+            provider: "webhook".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(rejected, AppError::Permission { .. }));
+    assert!(!rejected.to_string().contains("top-secret"));
+    assert!(rejected.to_string().contains(&secret_ref));
+    let stored = personal_agent_database::repo::list_events_by_status(
+        &db,
+        &["received", "processing", "processed", "failed", "ignored"],
+    )
+    .await
+    .unwrap();
+    assert!(stored
+        .iter()
+        .all(|event| event.external_event_id.as_deref() != Some("bad")));
+
+    let signature = format!("sha256={}", hmac_sha256_hex(b"top-secret", &body));
+    let accepted = engine
+        .accept_webhook(WebhookRequest {
+            source_name: "demo".into(),
+            body,
+            signature: Some(signature),
+            event_type: Some("ping".into()),
+            external_event_id: Some("good".into()),
+            provider: "webhook".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!accepted.replayed);
+    assert_eq!(accepted.event.external_event_id.as_deref(), Some("good"));
+    assert_eq!(accepted.runs.len(), 1);
+    assert_eq!(provider.calls().len(), 1);
+    unsafe { std::env::remove_var(&secret_ref) };
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn recover_dispatches_an_event_that_was_only_stored() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let (engine, provider) = event_runtime(db.clone());
+    event_trigger(&engine, agent_id, "recover", "none").await;
+    let payload = r#"{"recover":true}"#;
+    personal_agent_database::repo::insert_event(
+        &db,
+        personal_agent_database::repo::NewEvent {
+            source_type: "webhook".into(),
+            source_name: "demo".into(),
+            event_type: "ping".into(),
+            external_event_id: Some("recover-1".into()),
+            payload_json: payload.into(),
+            payload_hash: sha256_hex(payload.as_bytes()),
+            received_at: now_ms(),
+            dedup_since_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(provider.calls().is_empty());
+    let recovered = engine.recover_events().await.unwrap();
+    assert_eq!(recovered, 1);
+    assert_eq!(provider.calls().len(), 1);
+    let second = engine.recover_events().await.unwrap();
+    assert_eq!(second, 0);
+    assert_eq!(provider.calls().len(), 1);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn scheduler_respects_skip_fire_once_and_fire_all() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let (engine, provider) = event_runtime(db.clone());
+    let past = now_ms() - 60_000;
+    let skipped = engine
+        .create_schedule(ScheduleSpec {
+            name: "late-skip".into(),
+            target_agent_id: agent_id,
+            schedule_type: "once".into(),
+            schedule_expression: past.to_string(),
+            timezone: "UTC".into(),
+            misfire_policy: "skip".into(),
+            content: "不该执行".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(engine.tick_schedules().await.unwrap(), 0);
+    let skipped_rows = personal_agent_database::repo::list_occurrences(&db, skipped.job.id)
+        .await
+        .unwrap();
+    assert_eq!(skipped_rows.len(), 1);
+    assert_eq!(skipped_rows[0].1, "skipped");
+    assert!(provider.calls().is_empty());
+
+    let once = engine
+        .create_schedule(ScheduleSpec {
+            name: "late-once".into(),
+            target_agent_id: agent_id,
+            schedule_type: "once".into(),
+            schedule_expression: past.to_string(),
+            timezone: "UTC".into(),
+            misfire_policy: "fire_once".into(),
+            content: "调度到了".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(engine.tick_schedules().await.unwrap(), 1);
+    let once_rows = personal_agent_database::repo::list_occurrences(&db, once.job.id)
+        .await
+        .unwrap();
+    assert_eq!(once_rows[0].1, "fired");
+
+    let interval = engine
+        .create_schedule(ScheduleSpec {
+            name: "interval-all".into(),
+            target_agent_id: agent_id,
+            schedule_type: "interval".into(),
+            schedule_expression: "1000".into(),
+            timezone: "UTC".into(),
+            misfire_policy: "fire_all".into(),
+            content: "间隔全部".into(),
+        })
+        .await
+        .unwrap();
+    let now = now_ms();
+    personal_agent_database::repo::update_scheduled_job(
+        &db,
+        interval.job.id,
+        "active",
+        Some(now - 2_500),
+        None,
+        now,
+    )
+    .await
+    .unwrap();
+    let fired = engine.tick_schedules().await.unwrap();
+    assert!(fired >= 3, "fire_all 应补齐错过的间隔，实际 {fired}");
+    let only_latest = engine
+        .create_schedule(ScheduleSpec {
+            name: "interval-once".into(),
+            target_agent_id: agent_id,
+            schedule_type: "interval".into(),
+            schedule_expression: "1000".into(),
+            timezone: "UTC".into(),
+            misfire_policy: "fire_once".into(),
+            content: "只补最近一次".into(),
+        })
+        .await
+        .unwrap();
+    let now = now_ms();
+    personal_agent_database::repo::update_scheduled_job(
+        &db,
+        only_latest.job.id,
+        "active",
+        Some(now - 2_500),
+        None,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(engine.tick_schedules().await.unwrap(), 1);
+    assert!(provider.calls().len() >= 4);
     shutdown(db, path).await;
 }

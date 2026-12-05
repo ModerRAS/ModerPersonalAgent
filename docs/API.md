@@ -162,4 +162,24 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 默认策略 `risk_based`：成功的用户 Run 如果执行过工具，响应返回前会再发起一条 final 反思。这条自动反思失败不会改变主 Run。`manual` 不自动发起。`always` 对每次成功的用户 Run 都发起。
 
+## Event
+
+- `POST /triggers` 创建触发器。`trigger_type` 是 `event`、`schedule` 或 `webhook`。`rule` 至少包含一个 `source_type`、`source_name`、`event_type` 或 `payload.<字段>`。`approval_policy` 是 `none` 或 `required`。返回 201。
+- `GET /triggers`
+- `POST /events` 先落库再投递。新建返回 201，重复的外部 ID 或时间窗内相同载荷返回 200，`replayed` 为 true。
+- `GET /events/{id}`
+- `GET /events/{id}/deliveries`
+- `POST /subscriptions` 的 `provider` 是 `github` 或 `webhook`。`secret_ref` 必须是环境变量名。返回 201。
+- `POST /webhooks/{source_name}` 读取原始正文。GitHub 使用 `X-Hub-Signature-256`、`X-GitHub-Event` 和 `X-GitHub-Delivery`。通用 Webhook 使用 `X-Personal-Agent-Signature`、`X-Event-Type` 和 `X-External-Event-Id`。签名格式是 `sha256=` 加 HMAC-SHA256 十六进制。签名不对返回 403，并且不创建事件。
+
+事件 Run 写在新的私有 Thread 上，`trigger_type` 是 `event`。模板默认是 `事件 {{event_type}} 来自 {{source_name}}：{{payload}}`，也可以在 `task_template.content` 里写 `{{source_type}}` 和 `{{event_id}}`。需要审批的触发器把投递标为 skipped，不调用模型。没有匹配触发器时事件状态是 `ignored`。
+
+## Schedule
+
+- `POST /schedules` 创建触发器和 `scheduled_jobs`。`schedule_type` 是 `once`、`interval` 或 `cron`。`once` 和 `interval` 的表达式是整数毫秒，间隔至少 1000。`cron` 只支持 `分 时 * * *`。`timezone` 默认 `UTC`。`misfire_policy` 默认 `fire_once`，还可以是 `skip` 或 `fire_all`。返回 201。
+- `GET /schedules`
+- `POST /scheduler/tick` 立即检查到期任务，返回 `{ "fired": 数量 }`。进程启动时也会检查一次，之后每秒检查。
+
+到点的任务写入一条调度事件，外部 ID 是 `{job_id}:{scheduled_for}`，因此重复检查不会再跑一次。
+
 Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，`/tool delegate 名字 指令` 调用委派，`/tool remember 标题 内容` 写入当前 Agent 的记忆。其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。

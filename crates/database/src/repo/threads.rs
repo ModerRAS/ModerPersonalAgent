@@ -64,6 +64,22 @@ pub async fn insert_thread(db: &Database, new_thread: NewThread) -> Result<Threa
     Ok(record)
 }
 
+pub async fn find_thread_by_delivery(
+    db: &Database,
+    delivery_id: Uuid,
+) -> Result<Option<ThreadRecord>, AppError> {
+    let row = sqlx::query(&thread_select(
+        "WHERE json_extract(metadata_json, '$.delivery_id') = ?1 LIMIT 1",
+    ))
+    .bind(delivery_id.to_string())
+    .fetch_optional(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    row.map(|row| map_thread(&row))
+        .transpose()
+        .map_err(AppError::from)
+}
+
 pub async fn get_thread(db: &Database, id: Uuid) -> Result<ThreadRecord, AppError> {
     let row = sqlx::query(&thread_select("WHERE id = ?1"))
         .bind(id.to_string())

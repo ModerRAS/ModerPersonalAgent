@@ -19,6 +19,7 @@ pub struct Server {
     pub router: axum::Router,
     pub bind: SocketAddr,
     pub db: Database,
+    pub runtime: personal_agent_runtime::AgentRuntime,
 }
 
 pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
@@ -83,6 +84,17 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
     if reconciled > 0 {
         tracing::warn!(count = reconciled, "启动时处理了未完成的反思");
     }
+    let recovered_events = runtime
+        .recover_events()
+        .await
+        .context("恢复未处理的事件失败")?;
+    if recovered_events > 0 {
+        tracing::warn!(count = recovered_events, "启动时处理了未完成的事件");
+    }
+    runtime
+        .tick_schedules()
+        .await
+        .context("启动时检查调度失败")?;
     let bind = config
         .server
         .bind
@@ -90,12 +102,13 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
         .with_context(|| format!("server.bind 无法解析：{}", config.server.bind))?;
     let state = AppState {
         db: db.clone(),
-        runtime,
+        runtime: runtime.clone(),
     };
     Ok(Server {
         router: router(state),
         bind,
         db,
+        runtime,
     })
 }
 
@@ -122,6 +135,8 @@ fn runtime_config(config: &Config) -> RuntimeConfig {
         max_parallel_reflections: config.reflection.max_parallel_runs,
         max_reflection_runs: config.reflection.max_reflection_runs,
         reflection_policy: config.reflection.default_policy.clone(),
+        max_event_payload_bytes: config.event.max_payload_bytes,
+        event_dedup_window_ms: (config.event.dedup_window_seconds as i64).saturating_mul(1_000),
     }
 }
 

@@ -164,3 +164,19 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 6. When 决定为 reject，Personal Agent shall 不注入发现。
 7. When 反思次数或平行条数达到上限，Personal Agent shall 拒绝新的反思。
 8. Personal Agent shall 拒绝对一次反思再发起反思。
+
+### 需求 13 - 事件与调度
+
+**用户故事：** 作为操作者，我希望外部事件和到点任务先被记下来，再决定是否让 Agent 执行，重复到达时不重复执行。
+
+#### 验收标准
+
+1. When 收到一条事件，Personal Agent shall 先把事件写入数据库，再匹配触发器。
+2. While 已有相同来源名和外部 ID 的事件，when 再次提交，Personal Agent shall 返回原事件，并且 shall 不再启动一次新的 Run。
+3. While 事件没有外部 ID，when 在去重时间窗内出现相同来源名和载荷哈希，Personal Agent shall 返回已有事件。
+4. When Webhook 签名缺失、环境变量缺失或签名不一致，Personal Agent shall 拒绝请求，并且 shall 不插入事件。密钥 shall 只以环境变量名保存。
+5. When 触发器要求审批，Personal Agent shall 把投递记为 skipped，并且 shall 不调用模型。
+6. When 没有触发器匹配，Personal Agent shall 把事件记为 ignored。
+7. When 事件 Run 的结果是 unknown，Personal Agent shall 不自动重试该投递。
+8. When 调度到达或错过执行时间，Personal Agent shall 按 skip、fire_once 或 fire_all 处理，并把要执行的槽写成调度事件。
+9. Personal Agent shall 用 `{任务 ID}:{计划时间}` 作为调度事件的外部 ID，避免重复检查启动第二次 Run。

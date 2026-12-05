@@ -105,3 +105,7 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 ## ADR-026 反思不改主 Run
 
 反思创建新的私有 Thread 和 `fork_type=reflection` 的 Run，并记下当时的快照修订。它不迁移主 Run 的状态，不改主 Run 的结果，也不改主 Thread 里已经存在的消息。模型如果在反思中请求工具，这次 Run 失败，处理函数不会被调用。主 Run 的执行修订或更新的快照超过基础修订时，反思记为 stale，不能接受。只有 `accept` 才追加一条 `context_injection`。这条消息不属于主 Run。反思不能再发起反思。次数和同时进行的条数分别受 `max_reflection_runs` 和 `max_parallel_runs` 限制。
+
+## ADR-027 事件先落库，调度走同一入口
+
+事件在返回成功之前先提交。带外部 ID 时按来源名和外部 ID 返回已有记录，不另开 Run。没有外部 ID 时，在配置的时间窗内按来源名和载荷哈希去重。Webhook 只保存 `secret_ref`。签名是正文的 HMAC-SHA256，比对失败或环境变量缺失时返回 403，并且不插入事件。日志和错误信息不包含密钥。触发器 `approval_policy=required` 只记录 skipped。事件 Run 的 `trigger_type` 是 `event`，因此不会按用户消息的风险策略自动反思。Outbox 保证同一投递最多启动一次 Run；结果 unknown 时不重试。调度不直接调用模型，而是写入 `source_type=scheduler` 的事件。漏执行的 `skip` 不触发，`fire_once` 只补最近一个槽，`fire_all` 按槽补齐并限制单次数量。每天一次的 cron 使用显式时区偏移。这一阶段不实现任意 cron，也不把 Outbox 发到外部 HTTP。

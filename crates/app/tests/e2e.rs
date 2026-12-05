@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use personal_agent_common::{new_id, RunStatus, Uuid};
+use personal_agent_common::{hmac_sha256_hex, new_id, RunStatus, Uuid};
 use personal_agent_database::repo::{
     insert_model_request, insert_run, insert_snapshot, transition_run, NewModelRequest, NewRun,
     NewSnapshot, Transition,
@@ -31,6 +31,14 @@ impl Server {
     }
 
     fn spawn_with(delay_ms: u64, echo_requires_approval: bool) -> Self {
+        Self::spawn_configured(delay_ms, echo_requires_approval, &[])
+    }
+
+    fn spawn_configured(
+        delay_ms: u64,
+        echo_requires_approval: bool,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("pa-e2e-{}-{}", std::process::id(), new_id()));
         fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("agent.db");
@@ -73,6 +81,9 @@ seed_router = true
         }
         if echo_requires_approval {
             command.env("PA_TEST_TOOL_APPROVAL", "echo");
+        }
+        for (key, value) in extra_env {
+            command.env(key, value);
         }
         let mut child = command.spawn().expect("启动 personal-agent 失败");
         let stdout = spawn_reader(child.stdout.take().unwrap());
@@ -1593,4 +1604,240 @@ async fn risk_based_reflection_follows_a_tool_call_without_changing_it() {
     .await;
     assert_eq!(status, StatusCode::OK, "{calls}");
     assert_eq!(calls.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn event_webhook_and_schedule_run_without_a_model_key() {
+    let server = Server::spawn_configured(0, false, &[("PA_WEBHOOK_SECRET", "e2e-secret")]);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let (status, agents, _) = send(&client, "GET", &format!("{base}/agents"), None).await;
+    assert_eq!(status, StatusCode::OK, "{agents}\n{}", server.logs());
+    let agent_id = agents[0]["id"].as_str().unwrap();
+    let (status, trigger, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/triggers"),
+        Some(json!({
+            "name": "demo-ping",
+            "trigger_type": "event",
+            "target_agent_id": agent_id,
+            "rule": {
+                "source_type": "webhook",
+                "source_name": "demo",
+                "event_type": "ping"
+            },
+            "task_template": { "content": "事件 {{event_type}} 来自 {{source_name}}" },
+            "approval_policy": "none"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{trigger}\n{}", server.logs());
+    let (status, created, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/events"),
+        Some(json!({
+            "source_type": "webhook",
+            "source_name": "demo",
+            "event_type": "ping",
+            "external_event_id": "ext-e2e",
+            "payload": { "n": 1 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}\n{}", server.logs());
+    assert_eq!(created["replayed"], false);
+    assert_eq!(created["event"]["status"], "processed");
+    assert!(created["runs"][0]["id"].is_string());
+    let thread_id = created["runs"][0]["thread_id"].as_str().unwrap();
+    let (status, messages, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/threads/{thread_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{messages}");
+    assert!(messages.to_string().contains("事件 ping 来自 demo"));
+    let (status, replayed, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/events"),
+        Some(json!({
+            "source_type": "webhook",
+            "source_name": "demo",
+            "event_type": "ping",
+            "external_event_id": "ext-e2e",
+            "payload": { "n": 1 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replayed}\n{}", server.logs());
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["runs"][0]["id"], created["runs"][0]["id"]);
+
+    let (status, subscription, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/subscriptions"),
+        Some(json!({
+            "provider": "webhook",
+            "external_resource": "hooks",
+            "secret_ref": "PA_WEBHOOK_SECRET"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{subscription}\n{}",
+        server.logs()
+    );
+    let raw = br#"{"hello":"webhook"}"#;
+    let bad = client
+        .post(format!("{base}/webhooks/hooks"))
+        .header("content-type", "application/json")
+        .header("x-personal-agent-signature", "sha256=abcd")
+        .header("x-event-type", "ping")
+        .header("x-external-event-id", "bad-hook")
+        .body(raw.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::FORBIDDEN, "{}", server.logs());
+    let bad_body = bad.text().await.unwrap_or_default();
+    assert!(!bad_body.contains("e2e-secret"));
+    assert!(bad_body.contains("PA_WEBHOOK_SECRET"));
+    let signature = format!("sha256={}", hmac_sha256_hex(b"e2e-secret", raw));
+    let good = client
+        .post(format!("{base}/webhooks/hooks"))
+        .header("content-type", "application/json")
+        .header("x-personal-agent-signature", signature)
+        .header("x-event-type", "ping")
+        .header("x-external-event-id", "good-hook")
+        .body(raw.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good.status(), StatusCode::CREATED, "{}", server.logs());
+    let (status, github_subscription, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/subscriptions"),
+        Some(json!({
+            "provider": "github",
+            "external_resource": "repo",
+            "secret_ref": "PA_WEBHOOK_SECRET"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{github_subscription}\n{}",
+        server.logs()
+    );
+    let github_body = br#"{"ref":"refs/heads/master"}"#;
+    let github_bad = client
+        .post(format!("{base}/webhooks/repo"))
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", "sha256=0000")
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "gh-bad")
+        .body(github_body.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        github_bad.status(),
+        StatusCode::FORBIDDEN,
+        "{}",
+        server.logs()
+    );
+    let github_signature = format!("sha256={}", hmac_sha256_hex(b"e2e-secret", github_body));
+    let github_good = client
+        .post(format!("{base}/webhooks/repo"))
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", github_signature)
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "gh-good")
+        .body(github_body.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        github_good.status(),
+        StatusCode::CREATED,
+        "{}",
+        server.logs()
+    );
+
+    let (status, schedule, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/schedules"),
+        Some(json!({
+            "name": "once-e2e",
+            "target_agent_id": agent_id,
+            "schedule_type": "once",
+            "schedule_expression": "1",
+            "timezone": "UTC",
+            "misfire_policy": "fire_once",
+            "content": "调度到了"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{schedule}\n{}", server.logs());
+    let (status, tick, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/scheduler/tick"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tick}\n{}", server.logs());
+    let (status, threads, _) = send(&client, "GET", &format!("{base}/threads"), None).await;
+    assert_eq!(status, StatusCode::OK, "{threads}");
+    let mut saw_schedule = false;
+    for thread in threads.as_array().unwrap() {
+        let id = thread["id"].as_str().unwrap();
+        let (status, thread_messages, _) = send(
+            &client,
+            "GET",
+            &format!("{base}/threads/{id}/messages"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{thread_messages}");
+        if thread_messages.to_string().contains("调度到了") {
+            saw_schedule = true;
+        }
+    }
+    assert!(saw_schedule, "调度消息没有出现\n{}", server.logs());
+
+    server.stop();
+    let db = open_db(&server.db_path()).await;
+    let events = personal_agent_database::repo::list_events_by_status(
+        &db,
+        &["received", "processing", "processed", "failed", "ignored"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.source_name == "hooks")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.source_name == "repo" && event.source_type == "github")
+            .count(),
+        1
+    );
+    db.close().await;
 }

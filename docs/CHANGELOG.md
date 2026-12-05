@@ -18,5 +18,6 @@
 - 接入多 Agent 委派：私有 Thread、只回传回复、幂等键、拒绝自己、Router 和临时发起方，以及 unknown 不自动重试。
 - 接入记忆：不可变版本、用户和 Agent 归属、显式授权、FTS 检索，以及只把可见记忆注入上下文。
 - 接入反思：平行 Run、基础修订、过期、只读、接受后注入上下文，以及次数和平行上限。
+- 接入事件入口和调度：先落库去重，HMAC Webhook，触发器投递，进程内 Outbox，以及 once、interval 和每天一次的 cron。漏执行按 skip、fire_once 或 fire_all 处理。
 
-还没有 Worker、事件、产物共享、登录和 Web 界面。
+还没有 Worker、产物共享、登录、Web 界面、Reconciliation，以及把 Outbox 发到外部 HTTP。cron 还不支持每天一次以外的表达式。

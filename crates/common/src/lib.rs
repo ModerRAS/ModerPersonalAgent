@@ -11,7 +11,7 @@ mod time;
 pub use clock::{Clock, SystemClock};
 pub use error::AppError;
 pub use graph::has_cycle;
-pub use hash::sha256_hex;
+pub use hash::{hex_signatures_match, hmac_sha256_hex, sha256_hex};
 pub use status::{can_transition_agent, can_transition_run, AgentStatus, RunStatus, WaitReason};
 pub use time::{now_ms, utc_day_start_ms, utc_month_start_ms};
 pub use uuid::Uuid;

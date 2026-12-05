@@ -4,9 +4,11 @@
 
 mod context;
 mod delegation;
+mod events;
 mod gate;
 mod memory;
 mod reflection;
+mod schedule;
 mod tasks;
 mod tools;
 
@@ -39,7 +41,9 @@ use tokio::sync::mpsc;
 
 pub use context::{build_context, HistoryItem, MemorySnippet, BUILDER_VERSION};
 pub use delegation::{DelegationSpec, DelegationView};
+pub use events::{EventIngestView, EventSpec, SubscriptionSpec, TriggerSpec, WebhookRequest};
 pub use reflection::ReflectionView;
+pub use schedule::{ScheduleSpec, ScheduleView};
 pub use tasks::{TaskSpec, TaskStepSpec, TaskView};
 
 use gate::Gate;
@@ -65,6 +69,8 @@ pub struct RuntimeConfig {
     pub max_reflection_runs: u32,
     /// `manual`、`risk_based` 或 `always`。`manual` 只在显式调用时反思。
     pub reflection_policy: String,
+    pub max_event_payload_bytes: usize,
+    pub event_dedup_window_ms: i64,
 }
 
 impl Default for RuntimeConfig {
@@ -87,6 +93,8 @@ impl Default for RuntimeConfig {
             max_parallel_reflections: 2,
             max_reflection_runs: 3,
             reflection_policy: "manual".into(),
+            max_event_payload_bytes: 1_048_576,
+            event_dedup_window_ms: 86_400_000,
         }
     }
 }
@@ -192,6 +200,21 @@ impl AgentRuntime {
         let now = self.clock.now_ms();
         self.enforce_global_budget(now).await?;
 
+        let metadata: Value =
+            serde_json::from_str(&thread.metadata_json).unwrap_or_else(|_| json!({}));
+        let event_delivery = metadata.get("purpose").and_then(Value::as_str) == Some("event");
+        let (message_type, source_type, source_id) = if event_delivery {
+            (
+                "event",
+                "event",
+                metadata
+                    .get("delivery_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+        } else {
+            ("user", "user", None)
+        };
         let user_message = insert_message(
             &self.db,
             NewMessage {
@@ -199,11 +222,11 @@ impl AgentRuntime {
                 agent_id: agent.id,
                 agent_run_id: None,
                 role: "user".into(),
-                message_type: "user".into(),
+                message_type: message_type.into(),
                 content: content.clone(),
                 content_json: None,
-                source_type: "user".into(),
-                source_id: None,
+                source_type: source_type.into(),
+                source_id,
                 status: "complete".into(),
                 created_at: now,
                 completed_at: Some(now),
@@ -216,6 +239,8 @@ impl AgentRuntime {
             (parent, "delegation", "agent")
         } else if input.task_id.is_some() {
             (None, "normal", "system")
+        } else if event_delivery {
+            (None, "normal", "event")
         } else {
             (None, "normal", "user")
         };

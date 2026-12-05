@@ -2,8 +2,9 @@
 
 use std::convert::Infallible;
 
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderValue, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -26,8 +27,9 @@ use personal_agent_database::repo::{
 };
 use personal_agent_database::Database;
 use personal_agent_runtime::{
-    AgentRuntime, DelegationSpec, DelegationView, HandleMessage, ReflectionView, RunOutcome,
-    TaskSpec, TaskStepSpec, TaskView,
+    AgentRuntime, DelegationSpec, DelegationView, EventIngestView, EventSpec, HandleMessage,
+    ReflectionView, RunOutcome, ScheduleSpec, ScheduleView, SubscriptionSpec, TaskSpec,
+    TaskStepSpec, TaskView, TriggerSpec, WebhookRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -111,6 +113,20 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/approvals", get(list_approval_route))
         .route("/api/v1/approvals/:id", get(get_approval_route))
         .route("/api/v1/approvals/:id/decide", post(decide_approval_route))
+        .route(
+            "/api/v1/triggers",
+            get(list_trigger_route).post(create_trigger_route),
+        )
+        .route("/api/v1/events", post(create_event_route))
+        .route("/api/v1/events/:id", get(get_event_route))
+        .route("/api/v1/events/:id/deliveries", get(list_delivery_route))
+        .route("/api/v1/subscriptions", post(create_subscription_route))
+        .route("/api/v1/webhooks/:source_name", post(webhook_route))
+        .route(
+            "/api/v1/schedules",
+            get(list_schedule_route).post(create_schedule_route),
+        )
+        .route("/api/v1/scheduler/tick", post(tick_schedule_route))
         .fallback(unknown_route)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
@@ -1087,6 +1103,243 @@ async fn decide_reflection_route(
             .review_reflection(parse_id(&id)?, &body.decision)
             .await?,
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTriggerBody {
+    name: String,
+    trigger_type: String,
+    target_agent_id: String,
+    rule: Value,
+    #[serde(default)]
+    task_template: Value,
+    #[serde(default)]
+    approval_policy: String,
+}
+
+async fn list_trigger_route(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<personal_agent_database::repo::TriggerRecord>>, ApiError> {
+    Ok(Json(
+        personal_agent_database::repo::list_triggers(&state.db).await?,
+    ))
+}
+
+async fn create_trigger_route(
+    State(state): State<AppState>,
+    Json(body): Json<CreateTriggerBody>,
+) -> Result<
+    (
+        StatusCode,
+        Json<personal_agent_database::repo::TriggerRecord>,
+    ),
+    ApiError,
+> {
+    let template = if body.task_template.is_null() {
+        json!({ "content": "事件 {{event_type}} 来自 {{source_name}}：{{payload}}" })
+    } else {
+        body.task_template
+    };
+    let trigger = state
+        .runtime
+        .create_trigger(TriggerSpec {
+            name: body.name,
+            trigger_type: body.trigger_type,
+            target_agent_id: parse_id(&body.target_agent_id)?,
+            rule_json: body.rule.to_string(),
+            task_template_json: template.to_string(),
+            approval_policy: body.approval_policy,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(trigger)))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateEventBody {
+    source_type: String,
+    source_name: String,
+    event_type: String,
+    external_event_id: Option<String>,
+    payload: Value,
+}
+
+async fn create_event_route(
+    State(state): State<AppState>,
+    Json(body): Json<CreateEventBody>,
+) -> Result<(StatusCode, Json<EventIngestView>), ApiError> {
+    let view = state
+        .runtime
+        .ingest_event(EventSpec {
+            source_type: body.source_type,
+            source_name: body.source_name,
+            event_type: body.event_type,
+            external_event_id: body.external_event_id,
+            payload_json: body.payload.to_string(),
+        })
+        .await?;
+    let status = if view.replayed {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(view)))
+}
+
+async fn get_event_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<EventIngestView>, ApiError> {
+    Ok(Json(state.runtime.read_event(parse_id(&id)?).await?))
+}
+
+async fn list_delivery_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<personal_agent_database::repo::DeliveryRecord>>, ApiError> {
+    let event_id = parse_id(&id)?;
+    personal_agent_database::repo::get_event(&state.db, event_id).await?;
+    Ok(Json(
+        personal_agent_database::repo::list_deliveries(&state.db, event_id).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSubscriptionBody {
+    provider: String,
+    external_resource: String,
+    secret_ref: String,
+    trigger_id: Option<String>,
+}
+
+async fn create_subscription_route(
+    State(state): State<AppState>,
+    Json(body): Json<CreateSubscriptionBody>,
+) -> Result<
+    (
+        StatusCode,
+        Json<personal_agent_database::repo::SubscriptionRecord>,
+    ),
+    ApiError,
+> {
+    let trigger_id = match body.trigger_id.as_deref() {
+        Some(value) if !value.is_empty() => Some(parse_id(value)?),
+        _ => None,
+    };
+    let subscription = state
+        .runtime
+        .create_subscription(SubscriptionSpec {
+            provider: body.provider,
+            external_resource: body.external_resource,
+            secret_ref: body.secret_ref,
+            trigger_id,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(subscription)))
+}
+
+async fn webhook_route(
+    State(state): State<AppState>,
+    Path(source_name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<EventIngestView>), ApiError> {
+    let provider =
+        if headers.contains_key("x-github-event") || headers.contains_key("x-hub-signature-256") {
+            "github"
+        } else {
+            "webhook"
+        };
+    let signature = header_text(
+        &headers,
+        if provider == "github" {
+            "x-hub-signature-256"
+        } else {
+            "x-personal-agent-signature"
+        },
+    );
+    let event_type =
+        header_text(&headers, "x-github-event").or_else(|| header_text(&headers, "x-event-type"));
+    let external_event_id = header_text(&headers, "x-github-delivery")
+        .or_else(|| header_text(&headers, "x-external-event-id"));
+    let view = state
+        .runtime
+        .accept_webhook(WebhookRequest {
+            source_name,
+            body: body.to_vec(),
+            signature,
+            event_type,
+            external_event_id,
+            provider: provider.into(),
+        })
+        .await?;
+    let status = if view.replayed {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(view)))
+}
+
+fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateScheduleBody {
+    name: String,
+    target_agent_id: String,
+    schedule_type: String,
+    schedule_expression: String,
+    #[serde(default = "default_timezone")]
+    timezone: String,
+    #[serde(default = "default_misfire")]
+    misfire_policy: String,
+    content: String,
+}
+
+fn default_timezone() -> String {
+    "UTC".into()
+}
+
+fn default_misfire() -> String {
+    "fire_once".into()
+}
+
+async fn list_schedule_route(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<personal_agent_database::repo::ScheduledJobRecord>>, ApiError> {
+    Ok(Json(
+        personal_agent_database::repo::list_scheduled_jobs(&state.db).await?,
+    ))
+}
+
+async fn create_schedule_route(
+    State(state): State<AppState>,
+    Json(body): Json<CreateScheduleBody>,
+) -> Result<(StatusCode, Json<ScheduleView>), ApiError> {
+    let view = state
+        .runtime
+        .create_schedule(ScheduleSpec {
+            name: body.name,
+            target_agent_id: parse_id(&body.target_agent_id)?,
+            schedule_type: body.schedule_type,
+            schedule_expression: body.schedule_expression,
+            timezone: body.timezone,
+            misfire_policy: body.misfire_policy,
+            content: body.content,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn tick_schedule_route(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let fired = state.runtime.tick_schedules().await?;
+    Ok(Json(json!({ "fired": fired })))
 }
 
 async fn attach_request_id(request: Request<axum::body::Body>, next: Next) -> Response {
