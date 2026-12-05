@@ -1,6 +1,8 @@
 # 实施状态
 
-更新时间：2026-12-05 22:35 CST
+更新时间：2026-12-05 22:55 CST
+
+长期目标：把系统做到 V1 可运行，并用进程级端到端测试守住启动、对话、流式输出、执行中取消、错误码和重启恢复。工具、任务、协作、记忆、反思、事件、Worker、认证和界面仍未实现，目标保持进行中。
 
 ## 当前总体进度
 
@@ -32,7 +34,7 @@ Phase 0 和第一轮对话闭环已经完成，并通过 `cargo test --workspace
 
 命令：`cargo test --workspace -- --test-threads=8`
 
-结果：46 项测试全部通过，0 失败。覆盖 common、config、database、model、runtime、api、app。另外 `cargo clippy --workspace --all-targets -- -D warnings` 通过。
+结果：`cargo test --workspace` 通过，其中包括 `crates/app/tests/e2e.rs` 的 3 个进程级端到端测试。`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 
 没有跑真实供应商、浏览器界面、压力测试或故障注入全集。Web 界面本轮不存在，因此没有做浏览器验证。
 

@@ -1,0 +1,693 @@
+//! 进程级端到端测试。这里启动真实的 personal-agent 二进制，通过 HTTP 走完整用户路径。
+//! 不使用真实模型 API Key。
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use personal_agent_common::{new_id, RunStatus, Uuid};
+use personal_agent_database::repo::{
+    insert_model_request, insert_run, insert_snapshot, transition_run, NewModelRequest, NewRun,
+    NewSnapshot, Transition,
+};
+use personal_agent_database::{Database, DatabaseSettings};
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+
+struct Server {
+    child: Mutex<Option<Child>>,
+    base: String,
+    stdout: Arc<Mutex<String>>,
+    stderr: Arc<Mutex<String>>,
+    dir: PathBuf,
+}
+
+impl Server {
+    fn spawn(delay_ms: u64) -> Self {
+        let dir = std::env::temp_dir().join(format!("pa-e2e-{}-{}", std::process::id(), new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("agent.db");
+        let config_path = dir.join("config.toml");
+        let port = free_port();
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+[server]
+bind = "127.0.0.1:{port}"
+
+[database]
+path = "{db}"
+journal_mode = "WAL"
+synchronous = "FULL"
+
+[logging]
+level = "info"
+json = false
+
+[model]
+provider = "mock"
+
+[agent]
+seed_router = true
+"#,
+                db = db_path.display()
+            ),
+        )
+        .unwrap();
+        let mut command = Command::new(bin_path());
+        command
+            .env("PA_CONFIG", &config_path)
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if delay_ms > 0 {
+            command.env("PA_TEST_MODEL_DELAY_MS", delay_ms.to_string());
+        }
+        let mut child = command.spawn().expect("启动 personal-agent 失败");
+        let stdout = spawn_reader(child.stdout.take().unwrap());
+        let stderr = spawn_reader(child.stderr.take().unwrap());
+        Self {
+            child: Mutex::new(Some(child)),
+            base: format!("http://127.0.0.1:{port}/api/v1"),
+            stdout,
+            stderr,
+            dir,
+        }
+    }
+
+    async fn wait_until_ready(&self) {
+        let client = http_client();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if self.exited() {
+                panic!("进程在就绪前退出\n{}", self.logs());
+            }
+            if let Ok(response) = client.get(format!("{}/health", self.base)).send().await {
+                if response.status().is_success() {
+                    return;
+                }
+            }
+            if Instant::now() > deadline {
+                panic!("等待健康检查超时\n{}", self.logs());
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    fn exited(&self) -> bool {
+        let mut child = self.child.lock().unwrap_or_else(|err| err.into_inner());
+        child
+            .as_mut()
+            .and_then(|process| process.try_wait().ok().flatten())
+            .is_some()
+    }
+
+    fn stop(&self) {
+        let mut slot = self.child.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(child) = slot.as_mut() else {
+            return;
+        };
+        let _ = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        let started = Instant::now();
+        loop {
+            if child.try_wait().ok().flatten().is_some() {
+                slot.take();
+                return;
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                slot.take();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn logs(&self) -> String {
+        format!(
+            "stdout:\n{}\nstderr:\n{}",
+            self.stdout.lock().unwrap_or_else(|err| err.into_inner()),
+            self.stderr.lock().unwrap_or_else(|err| err.into_inner())
+        )
+    }
+
+    fn db_path(&self) -> PathBuf {
+        self.dir.join("agent.db")
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let mut slot = self.child.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(child) = slot.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn spawn_reader<R>(pipe: R) -> Arc<Mutex<String>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    let buffer = Arc::new(Mutex::new(String::new()));
+    let shared = Arc::clone(&buffer);
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            shared
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push_str(&line);
+            line.clear();
+        }
+    });
+    buffer
+}
+
+fn bin_path() -> &'static str {
+    option_env!("CARGO_BIN_EXE_personal_agent")
+        .or(option_env!("CARGO_BIN_EXE_personal-agent"))
+        .unwrap_or_else(|| {
+            panic!(
+                "Cargo 没有提供二进制路径。当前相关环境：{}",
+                std::env::vars()
+                    .filter(|(key, _)| key.contains("BIN") || key.contains("CARGO_BIN"))
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        })
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap()
+}
+
+async fn send(
+    client: &reqwest::Client,
+    method: &str,
+    url: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value, String) {
+    let mut request = client.request(method.parse().unwrap(), url);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.unwrap_or_else(|err| {
+        panic!("请求 {method} {url} 失败：{err}");
+    });
+    let status = response.status();
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let text = response.text().await.unwrap_or_default();
+    let value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    (status, value, request_id)
+}
+
+async fn open_db(path: &Path) -> Database {
+    Database::connect(&DatabaseSettings {
+        path: path.to_path_buf(),
+        synchronous: "FULL".into(),
+        busy_timeout_ms: 5_000,
+        wal_autocheckpoint_pages: 1_000,
+        writer_queue_capacity: 64,
+        read_pool_size: 2,
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn version_and_invalid_config_exit_without_starting_the_server() {
+    let binary = bin_path();
+    let version = Command::new(binary).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    let stdout = String::from_utf8_lossy(&version.stdout);
+    assert!(stdout.contains("personal-agent"));
+
+    let dir = std::env::temp_dir().join(format!("pa-e2e-config-{}", new_id()));
+    fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.toml");
+    fs::write(
+        &config,
+        r#"
+[concurrency]
+agent_runs_soft_limit = 8
+agent_runs_hard_limit = 4
+"#,
+    )
+    .unwrap();
+    let checked = Command::new(binary)
+        .arg("--check-config")
+        .env("PA_CONFIG", &config)
+        .output()
+        .unwrap();
+    assert!(!checked.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert!(
+        combined.contains("hard_limit"),
+        "配置错误应该说明硬限制：{combined}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn user_journey_survives_restart_and_marks_inflight_model_calls_unknown() {
+    let server = Server::spawn(0);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+
+    let (status, health, request_id) = send(&client, "GET", &format!("{base}/health"), None).await;
+    assert_eq!(status, StatusCode::OK, "{}", server.logs());
+    assert_eq!(health["status"], "ok");
+    assert!(!request_id.is_empty(), "{}", server.logs());
+
+    let (status, ready, _) = send(&client, "GET", &format!("{base}/ready"), None).await;
+    assert_eq!(status, StatusCode::OK, "{}", server.logs());
+    assert_eq!(ready["status"], "ready");
+
+    let (status, agents, _) = send(&client, "GET", &format!("{base}/agents"), None).await;
+    assert_eq!(status, StatusCode::OK, "{agents}");
+    assert!(
+        agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|agent| agent["agent_type"] == "router" && agent["is_system"] == true),
+        "启动时应种入 Router：{agents}"
+    );
+
+    let (status, agent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({
+            "name": "研究",
+            "description": "端到端",
+            "agent_type": "specialist",
+            "system_prompt": "只回答用户的问题。"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}");
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    assert_eq!(agent["version"], 1);
+
+    let (status, patched, _) = send(
+        &client,
+        "PATCH",
+        &format!("{base}/agents/{agent_id}"),
+        Some(json!({ "name": "研究助理" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["name"], "研究助理");
+
+    let (status, revised, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents/{agent_id}/versions"),
+        Some(json!({ "system_prompt": "回答要简短。" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{revised}");
+    assert_eq!(revised["version"], 2);
+    let version_id = revised["active_version_id"].as_str().unwrap().to_string();
+
+    let (status, versions, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/agents/{agent_id}/versions"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(versions.as_array().unwrap().len(), 2);
+
+    let (status, profiles, _) = send(&client, "GET", &format!("{base}/model-profiles"), None).await;
+    assert_eq!(status, StatusCode::OK, "{profiles}");
+    assert!(profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|profile| profile["name"] == "default" && profile["secret_ref"] == ""));
+
+    let (status, thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({ "agent_id": agent_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+
+    let (status, outcome, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({ "content": "你好" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{outcome}\n{}", server.logs());
+    assert_eq!(outcome["run"]["status"], "succeeded");
+    assert_eq!(outcome["user_message"]["content"], "你好");
+    assert_eq!(outcome["assistant_message"]["content"], "echo: 你好");
+    let finished_run_id = outcome["run"]["id"].as_str().unwrap().to_string();
+
+    let (status, messages, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/threads/{thread_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(messages.as_array().unwrap().len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["content"], "echo: 你好");
+
+    let streamed = client
+        .post(format!("{base}/threads/{thread_id}/messages"))
+        .json(&json!({ "content": "流式", "stream": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(streamed.status(), StatusCode::OK);
+    let content_type = streamed
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(content_type.contains("text/event-stream"), "{content_type}");
+    let stream_body = streamed.text().await.unwrap();
+    assert!(stream_body.contains("event: delta"), "{stream_body}");
+    assert!(stream_body.contains("echo: 流式"), "{stream_body}");
+    assert!(stream_body.contains("event: done"), "{stream_body}");
+
+    let replay_raw = client
+        .get(format!("{base}/runs/{finished_run_id}/events"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(replay_raw.contains("echo: 你好"), "{replay_raw}");
+    assert!(replay_raw.contains("\"replay\":true"), "{replay_raw}");
+
+    let (status, cancel_finished, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/runs/{finished_run_id}/cancel"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{cancel_finished}");
+    assert_eq!(cancel_finished["error"]["code"], "CONFLICT");
+
+    let (status, missing, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/agents/{}", Uuid::now_v7()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(missing["error"]["code"], "NOT_FOUND");
+
+    let (status, empty, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({ "content": "   " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{empty}");
+    assert_eq!(empty["error"]["code"], "VALIDATION_ERROR");
+
+    let (status, disabled, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents/{agent_id}/disable"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    let (status, rejected, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({ "content": "停用后不能执行" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "CONFLICT");
+
+    let (status, enabled, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents/{agent_id}/enable"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    assert_eq!(enabled["status"], "active");
+
+    if server.exited() {
+        panic!("服务中途退出\n{}", server.logs());
+    }
+    server.stop();
+
+    let db = open_db(&server.db_path()).await;
+    let agent_uuid = Uuid::parse_str(&agent_id).unwrap();
+    let version_uuid = Uuid::parse_str(&version_id).unwrap();
+    let thread_uuid = Uuid::parse_str(&thread_id).unwrap();
+    let run = insert_run(
+        &db,
+        NewRun {
+            agent_id: agent_uuid,
+            agent_version_id: version_uuid,
+            thread_id: thread_uuid,
+            task_id: None,
+            task_step_id: None,
+            parent_run_id: None,
+            fork_type: "normal".into(),
+            trigger_type: "user".into(),
+            input_json: Some("{}".into()),
+            created_at: 50,
+        },
+    )
+    .await
+    .unwrap();
+    transition_run(
+        &db,
+        run.id,
+        Transition {
+            to: RunStatus::Running,
+            reason: "端到端中断".into(),
+            now_ms: 51,
+            wait_reason: None,
+            error_json: None,
+            result_json: None,
+        },
+    )
+    .await
+    .unwrap();
+    let snapshot = insert_snapshot(
+        &db,
+        NewSnapshot {
+            agent_run_id: run.id,
+            revision: 1,
+            builder_version: "e2e".into(),
+            prompt_hash: "a".into(),
+            context_manifest_json: "{}".into(),
+            model_parameters_json: "{}".into(),
+            token_count: 1,
+            content_hash: "b".into(),
+            created_at: 52,
+        },
+    )
+    .await
+    .unwrap();
+    insert_model_request(
+        &db,
+        NewModelRequest {
+            agent_run_id: run.id,
+            context_snapshot_id: snapshot.id,
+            logical_call_id: new_id(),
+            provider: "mock".into(),
+            model: "mock-echo".into(),
+            request_manifest_json: "{}".into(),
+            created_at: 52,
+        },
+    )
+    .await
+    .unwrap();
+    db.checkpoint().await.unwrap();
+    db.close().await;
+
+    let restarted = Server::resume(&server.dir);
+    restarted.wait_until_ready().await;
+    let (status, messages, _) = send(
+        &http_client(),
+        "GET",
+        &format!("{}/threads/{thread_id}/messages", restarted.base),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{messages}\n{}", restarted.logs());
+    assert!(
+        messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["content"] == "echo: 你好"),
+        "重启后应保留原始回复：{messages}"
+    );
+    let (status, recovered, _) = send(
+        &http_client(),
+        "GET",
+        &format!("{}/runs/{}", restarted.base, run.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recovered}\n{}", restarted.logs());
+    assert_eq!(recovered["status"], "unknown");
+}
+
+impl Server {
+    fn resume(dir: &Path) -> Self {
+        let config_path = dir.join("config.toml");
+        let mut child = Command::new(bin_path())
+            .env("PA_CONFIG", &config_path)
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("重新启动 personal-agent 失败");
+        let stdout = spawn_reader(child.stdout.take().unwrap());
+        let stderr = spawn_reader(child.stderr.take().unwrap());
+        let port = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("bind = \"127.0.0.1:"))
+            .and_then(|rest| rest.trim_end_matches('"').parse::<u16>().ok())
+            .expect("配置里应有端口");
+        Self {
+            child: Mutex::new(Some(child)),
+            base: format!("http://127.0.0.1:{port}/api/v1"),
+            stdout,
+            stderr,
+            dir: dir.to_path_buf(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancel_while_the_model_call_is_still_running() {
+    let server = Server::spawn(3_000);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let (status, agent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({
+            "name": "慢速",
+            "system_prompt": "只回答用户。"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}\n{}", server.logs());
+    let agent_id = agent["id"].as_str().unwrap();
+    let (status, thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({ "agent_id": agent_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+
+    let poster = client.clone();
+    let post_url = format!("{base}/threads/{thread_id}/messages");
+    let pending = tokio::spawn(async move {
+        poster
+            .post(post_url)
+            .json(&json!({ "content": "请取消" }))
+            .send()
+            .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut running_id = None;
+    while Instant::now() < deadline {
+        let (status, runs, _) = send(
+            &client,
+            "GET",
+            &format!("{base}/runs?thread_id={thread_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{runs}");
+        if let Some(run) = runs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|run| run["status"] == "running")
+        {
+            running_id = run["id"].as_str().map(str::to_string);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let running_id =
+        running_id.unwrap_or_else(|| panic!("没有观察到 running Run\n{}", server.logs()));
+    let (status, cancelled, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/runs/{running_id}/cancel"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}\n{}", server.logs());
+    assert_eq!(cancelled["status"], "cancelled");
+
+    let response = pending.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let outcome: Value = response.json().await.unwrap();
+    assert_eq!(outcome["run"]["status"], "cancelled");
+    assert_eq!(outcome["assistant_message"]["content"], "echo: 请取消");
+    let _ = server;
+}

@@ -99,7 +99,15 @@ fn runtime_config(config: &Config) -> RuntimeConfig {
 
 fn build_provider(config: &Config) -> anyhow::Result<Arc<dyn ModelProvider>> {
     match config.model.provider.as_str() {
-        "mock" => Ok(Arc::new(MockProvider::echo())),
+        "mock" => {
+            let delay_ms = std::env::var("PA_TEST_MODEL_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            Ok(Arc::new(MockProvider::echo_after(
+                std::time::Duration::from_millis(delay_ms),
+            )))
+        }
         "openai_compatible" => {
             let key = std::env::var(&config.model.secret_ref).with_context(|| {
                 format!(

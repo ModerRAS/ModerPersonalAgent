@@ -11,5 +11,6 @@
 - 提供最小 HTTP API 和 SSE。
 - 进程启动时识别未完成 Run：已发出的模型请求标为 unknown，未发出的标为 failed。
 - 补齐实施文档、示例配置和 systemd 单元。
+- 增加进程级端到端测试：真实二进制的启动、对话、流式输出、执行中取消、重启后历史保留和 unknown 恢复。
 
 还没有 Tool Gateway、任务执行、Worker、事件、记忆写入、Reflection、认证和 Web 界面。

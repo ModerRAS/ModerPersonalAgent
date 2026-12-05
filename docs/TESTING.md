@@ -7,7 +7,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-2026-12-05 22:35 CST 的结果是 46 项测试通过，clippy 无警告。测试不需要模型 API Key。
+2026-12-05 22:35 CST 的库测试是 46 项通过。同日补充的进程级端到端测试在 `crates/app/tests/e2e.rs`，由 `cargo test --workspace` 一起执行。测试不需要模型 API Key。Mock 延迟只在子进程设置 `PA_TEST_MODEL_DELAY_MS` 时生效，用来覆盖执行中取消。
 
 ## 覆盖
 
@@ -20,6 +20,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 | runtime | 回声持久化、快照、重新打开、响应丢失、已确认的供应商错误、工具调用失败关闭、Token 预算、全局费用、执行时间、停用 Agent、单 Agent 并发、执行中取消、旧历史被省略 |
 | api | 健康检查、创建 Agent 和 Thread、JSON 与 SSE 消息、回放、停用后拒绝、空消息、不存在的资源、取消 pending Run |
 | app | 组装后的健康检查；重启时把已经发出的模型请求标为 unknown |
+| app e2e | 启动真实进程：版本与错误配置、完整 HTTP 路径、流式输出、执行中取消、优雅退出后历史仍在、重启后把已发出的模型请求标为 unknown |
 
 会重新打开数据库的测试使用 `synchronous = FULL`，并先做 checkpoint。
 

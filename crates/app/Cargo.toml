@@ -21,4 +21,9 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 http-body-util = "0.1"
+personal-agent-common.workspace = true
+personal-agent-database.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 tower.workspace = true

@@ -19,7 +19,12 @@ pub struct MockProvider {
 
 impl MockProvider {
     pub fn echo() -> Self {
-        Self::from_fn(|request| {
+        Self::echo_after(std::time::Duration::ZERO)
+    }
+
+    /// 先等待再回声。端到端测试用它卡住模型调用，以便在执行过程中取消。
+    pub fn echo_after(delay: std::time::Duration) -> Self {
+        Self::from_fn(move |request| {
             let text = request
                 .messages
                 .iter()
@@ -34,6 +39,9 @@ impl MockProvider {
                 reasoning_tokens: 0,
             };
             Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 Ok(ModelResponse {
                     output: ModelOutput::Text(text),
                     usage,
