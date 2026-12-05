@@ -149,3 +149,18 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 4. When 向一个 Agent 授予 write，Personal Agent shall 允许该 Agent 追加新版本，且不得改写旧版本。
 5. When 记忆状态变为 archived 或 tombstone，Personal Agent shall 不再把它注入上下文，也不得在 Agent 检索中返回它。
 6. While Thread 带有 user id，when 该用户拥有一条 active 记忆，Personal Agent shall 只在这个用户的对话上下文中注入它。
+
+### 需求 12 - 反思
+
+**用户故事：** 作为操作者，我希望系统能复盘一次执行，同时不改写那次执行本身。
+
+#### 验收标准
+
+1. When 对一次已有上下文快照的 Run 发起反思，Personal Agent shall 创建一条独立的反思 Run，并记录当时的基础修订和快照。
+2. Personal Agent shall 不改变主 Run 的状态和结果，也不得改写主 Thread 中已有的消息。
+3. When 反思中的模型请求工具时，Personal Agent shall 不调用处理函数。
+4. While 主 Run 的执行修订或更新的快照已经超过基础修订，Personal Agent shall 把反思标为 stale，并且 shall 拒绝接受它。
+5. When 决定为 accept 且反思仍然成功，Personal Agent shall 只追加一条上下文注入，供后续执行读取。
+6. When 决定为 reject，Personal Agent shall 不注入发现。
+7. When 反思次数或平行条数达到上限，Personal Agent shall 拒绝新的反思。
+8. Personal Agent shall 拒绝对一次反思再发起反思。

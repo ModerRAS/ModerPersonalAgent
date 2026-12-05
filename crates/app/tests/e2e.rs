@@ -1403,3 +1403,194 @@ async fn private_memory_is_absent_from_another_agents_context() {
         .unwrap()
         .contains(memory_id));
 }
+
+#[tokio::test]
+async fn reflection_does_not_rewrite_the_parent_run() {
+    let server = Server::spawn(0);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let (status, agents, _) = send(&client, "GET", &format!("{base}/agents"), None).await;
+    assert_eq!(status, StatusCode::OK, "{agents}\n{}", server.logs());
+    let router_id = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["agent_type"] == "router")
+        .and_then(|agent| agent["id"].as_str())
+        .unwrap()
+        .to_string();
+    let (status, thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({ "agent_id": router_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}\n{}", server.logs());
+    let thread_id = thread["id"].as_str().unwrap();
+    let (status, parent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({ "content": "你好" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{parent}\n{}", server.logs());
+    let parent_run_id = parent["run"]["id"].as_str().unwrap();
+    let assistant = parent["assistant_message"]["content"].as_str().unwrap();
+    assert_eq!(assistant, "echo: 你好");
+
+    let (status, view, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/runs/{parent_run_id}/reflections"),
+        Some(json!({ "reflection_type": "final" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{view}\n{}", server.logs());
+    assert_eq!(view["reflection"]["status"], "succeeded");
+    assert_eq!(view["run"]["fork_type"], "reflection");
+    assert_ne!(view["run"]["id"], parent_run_id);
+    assert_eq!(view["parent_run"]["status"], "succeeded");
+    assert_eq!(
+        view["parent_run"]["result_json"],
+        parent["run"]["result_json"]
+    );
+    let reflection_thread = view["run"]["thread_id"].as_str().unwrap();
+    assert_ne!(reflection_thread, thread_id);
+
+    let (status, parent_messages, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/threads/{thread_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{parent_messages}");
+    let parent_text = parent_messages.to_string();
+    assert!(parent_text.contains("echo: 你好"));
+    assert!(!parent_text.contains("context_injection"));
+
+    let (status, later, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({ "content": "事后秘密甲乙丙" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{later}\n{}", server.logs());
+    let (status, reflection_messages, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/threads/{reflection_thread}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reflection_messages}");
+    assert!(!reflection_messages.to_string().contains("事后秘密甲乙丙"));
+
+    let reflection_id = view["reflection"]["id"].as_str().unwrap();
+    let (status, accepted, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/reflections/{reflection_id}/decide"),
+        Some(json!({ "decision": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accepted}\n{}", server.logs());
+    assert_eq!(accepted["reflection"]["decision"], "accept");
+    assert_eq!(accepted["parent_run"]["status"], "succeeded");
+    assert_eq!(
+        accepted["parent_run"]["result_json"],
+        parent["run"]["result_json"]
+    );
+    let (status, injected, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/threads/{thread_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{injected}");
+    let injected_text = injected.to_string();
+    assert!(injected_text.contains("context_injection"));
+    assert!(injected_text.contains("echo: 你好"));
+    let (status, parent_again, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/runs/{parent_run_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{parent_again}");
+    assert_eq!(parent_again["status"], "succeeded");
+    assert_eq!(parent_again["result_json"], parent["run"]["result_json"]);
+}
+
+#[tokio::test]
+async fn risk_based_reflection_follows_a_tool_call_without_changing_it() {
+    let server = Server::spawn(0);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let (status, agents, _) = send(&client, "GET", &format!("{base}/agents"), None).await;
+    assert_eq!(status, StatusCode::OK, "{agents}\n{}", server.logs());
+    let router_id = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["agent_type"] == "router")
+        .and_then(|agent| agent["id"].as_str())
+        .unwrap();
+    let (status, thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({ "agent_id": router_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().unwrap();
+    let (status, parent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({ "content": "/tool echo 风险标记" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{parent}\n{}", server.logs());
+    assert_eq!(parent["run"]["status"], "succeeded");
+    let parent_run_id = parent["run"]["id"].as_str().unwrap();
+    let (status, reflections, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/runs/{parent_run_id}/reflections"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reflections}\n{}", server.logs());
+    assert_eq!(reflections.as_array().unwrap().len(), 1);
+    assert_eq!(reflections[0]["status"], "succeeded");
+    assert_eq!(reflections[0]["reflection_type"], "final");
+    let (status, messages, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/threads/{thread_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{messages}");
+    let text = messages.to_string();
+    assert!(text.contains("tool-ok"));
+    assert!(!text.contains("context_injection"));
+    let (status, calls, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/runs/{parent_run_id}/tool-calls"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{calls}");
+    assert_eq!(calls.as_array().unwrap().len(), 1);
+}

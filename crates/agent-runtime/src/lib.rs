@@ -1,10 +1,12 @@
 //! Agent Runtime 执行一次 Run：构建上下文、调用模型、经 Tool Gateway 执行工具，并保存原始历史。
-//! 委派会为对方新建私有对话，只把回复交还调用方。上下文只注入当前 Agent 可见的记忆。反思和 Worker 仍未实现。
+//! 委派会为对方新建私有对话，只把回复交还调用方。上下文只注入当前 Agent 可见的记忆。
+//! 反思是平行 Run，不改主 Run。Worker 仍未实现。
 
 mod context;
 mod delegation;
 mod gate;
 mod memory;
+mod reflection;
 mod tasks;
 mod tools;
 
@@ -37,6 +39,7 @@ use tokio::sync::mpsc;
 
 pub use context::{build_context, HistoryItem, MemorySnippet, BUILDER_VERSION};
 pub use delegation::{DelegationSpec, DelegationView};
+pub use reflection::ReflectionView;
 pub use tasks::{TaskSpec, TaskStepSpec, TaskView};
 
 use gate::Gate;
@@ -57,6 +60,11 @@ pub struct RuntimeConfig {
     pub output_reserve_tokens: i64,
     pub max_iterations: u32,
     pub max_tool_calls: u32,
+    pub reflection_enabled: bool,
+    pub max_parallel_reflections: u32,
+    pub max_reflection_runs: u32,
+    /// `manual`、`risk_based` 或 `always`。`manual` 只在显式调用时反思。
+    pub reflection_policy: String,
 }
 
 impl Default for RuntimeConfig {
@@ -75,6 +83,10 @@ impl Default for RuntimeConfig {
             output_reserve_tokens: 1_024,
             max_iterations: 32,
             max_tool_calls: 64,
+            reflection_enabled: true,
+            max_parallel_reflections: 2,
+            max_reflection_runs: 3,
+            reflection_policy: "manual".into(),
         }
     }
 }
@@ -401,6 +413,7 @@ impl AgentRuntime {
                     id: message.id,
                     role: message.role.clone(),
                     content: message.content.clone(),
+                    message_type: message.message_type.clone(),
                 })
                 .collect::<Vec<_>>();
             let thread = get_thread(&self.db, thread_id).await?;
@@ -612,6 +625,18 @@ impl AgentRuntime {
                     },
                 )
                 .await?;
+                if run.fork_type == "reflection" {
+                    return self
+                        .stop_run(
+                            &user_message,
+                            run.id,
+                            checked_at,
+                            RunStatus::Failed,
+                            "READ_ONLY",
+                            "反思不能执行工具，没有调用处理函数",
+                        )
+                        .await;
+                }
                 if let Some(outcome) = self
                     .dispatch_tools(
                         &user_message,

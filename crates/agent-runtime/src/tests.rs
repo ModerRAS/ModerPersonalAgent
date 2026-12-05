@@ -7,12 +7,13 @@ use personal_agent_common::{now_ms, AgentStatus, AppError, Clock, RunStatus, Uui
 use personal_agent_database::repo::{
     append_memory_for_viewer, create_task, ensure_builtin_tools, ensure_defaults, get_agent,
     get_model_profile_by_name, grant_memory, insert_agent, insert_message, insert_model_request,
-    insert_run, insert_snapshot, insert_thread, insert_tool, list_agent_messages, list_messages,
-    list_running_tasks, list_runs, list_runs_for_task, list_threads, list_tool_calls,
-    list_visible_memories, recover_incomplete_runs, save_memory, set_agent_status,
-    set_memory_status, transition_run, transition_step, transition_task, MemoryViewer, NewAgent,
-    NewMemory, NewMessage, NewModelRequest, NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread,
-    NewTool, SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
+    insert_run, insert_snapshot, insert_thread, insert_tool, latest_snapshot, list_agent_messages,
+    list_messages, list_reflections, list_running_tasks, list_runs, list_runs_for_task,
+    list_threads, list_tool_calls, list_visible_memories, recover_incomplete_runs,
+    reserve_reflection, save_memory, set_agent_status, set_memory_status, transition_run,
+    transition_step, transition_task, MemoryViewer, NewAgent, NewMemory, NewMessage,
+    NewModelRequest, NewReflection, NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread, NewTool,
+    SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
 };
 use personal_agent_database::{Database, DatabaseSettings};
 use personal_agent_model::{
@@ -2158,5 +2159,307 @@ async fn remember_tool_writes_agent_memory_without_exposing_it() {
     .await
     .unwrap();
     assert!(hidden.iter().all(|memory| memory.content != "喜欢喝红茶"));
+    shutdown(db, path).await;
+}
+
+fn finding_provider() -> Arc<MockProvider> {
+    Arc::new(MockProvider::from_fn(|request| {
+        let user = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        Box::pin(async move {
+            if user.contains("请只读反思") {
+                return text_response(
+                    r#"{"findings":[{"summary":"发现标记甲乙丙"}],"suggested_actions":[{"action":"保留"}]}"#,
+                );
+            }
+            text_response(&format!("echo: {user}"))
+        })
+    }))
+}
+
+async fn parent_bodies(db: &Database, thread_id: Uuid) -> Vec<(String, String)> {
+    list_messages(db, thread_id, 100, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|message| (message.message_type, message.content))
+        .collect()
+}
+
+#[tokio::test]
+async fn reflection_keeps_the_parent_run_and_injects_only_after_accept() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let provider = finding_provider();
+    let runtime = runtime(
+        db.clone(),
+        provider.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let parent = say(&runtime, thread_id, "你好").await;
+    let before = parent_bodies(&db, thread_id).await;
+    let parent_result = parent.run.result_json.clone();
+    let view = runtime.reflect(parent.run.id, "final").await.unwrap();
+    assert_eq!(view.reflection.status, "succeeded");
+    assert_eq!(view.run.fork_type, "reflection");
+    assert_eq!(view.run.trigger_type, "reflection");
+    assert_eq!(view.run.parent_run_id, Some(parent.run.id));
+    assert_ne!(view.run.thread_id, thread_id);
+    assert_ne!(view.run.id, parent.run.id);
+    assert_eq!(view.parent_run.status, RunStatus::Succeeded);
+    assert_eq!(view.parent_run.result_json, parent_result);
+    assert_eq!(parent_bodies(&db, thread_id).await, before);
+    assert!(view.reflection.findings_json.contains("发现标记甲乙丙"));
+    let reflection_messages = parent_bodies(&db, view.run.thread_id).await;
+    assert!(reflection_messages
+        .iter()
+        .any(|(kind, content)| kind == "assistant" && content.contains("发现标记甲乙丙")));
+
+    let rejected = runtime
+        .review_reflection(view.reflection.id, "reject")
+        .await
+        .unwrap();
+    assert_eq!(rejected.reflection.decision.as_deref(), Some("reject"));
+    assert_eq!(parent_bodies(&db, thread_id).await, before);
+    let again = runtime
+        .review_reflection(view.reflection.id, "accept")
+        .await
+        .unwrap_err();
+    assert!(matches!(again, AppError::Conflict { .. }));
+
+    let second = runtime.reflect(parent.run.id, "final").await.unwrap();
+    let accepted = runtime
+        .review_reflection(second.reflection.id, "accept")
+        .await
+        .unwrap();
+    assert_eq!(accepted.reflection.decision.as_deref(), Some("accept"));
+    assert_eq!(accepted.parent_run.status, parent.run.status);
+    assert_eq!(accepted.parent_run.result_json, parent_result);
+    let after = parent_bodies(&db, thread_id).await;
+    assert_eq!(&after[..before.len()], before.as_slice());
+    assert_eq!(after.last().unwrap().0, "context_injection");
+    assert!(after.last().unwrap().1.contains("发现标记甲乙丙"));
+    say(&runtime, thread_id, "之后").await;
+    assert!(request_text(provider.calls().last().unwrap()).contains("发现标记甲乙丙"));
+    let reflection_after = parent_bodies(&db, view.run.thread_id).await;
+    assert!(reflection_after
+        .iter()
+        .all(|(_, content)| !content.contains("之后")));
+    let nested = runtime.reflect(view.run.id, "final").await.unwrap_err();
+    assert!(matches!(nested, AppError::Validation { .. }));
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn reflection_is_read_only_and_stale_when_the_base_moves() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let provider = Arc::new(MockProvider::from_fn(|request| {
+        let user = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        Box::pin(async move {
+            if user.contains("请只读反思") {
+                return Ok(ModelResponse {
+                    output: ModelOutput::ToolCalls(vec![ToolCallRequest {
+                        id: "call-1".into(),
+                        name: "echo".into(),
+                        arguments_json: serde_json::json!({ "text": "不要执行" }).to_string(),
+                    }]),
+                    usage: TokenUsage::default(),
+                    provider_request_id: Some("mock".into()),
+                });
+            }
+            text_response(&format!("echo: {user}"))
+        })
+    }));
+    let engine = crate::tests::runtime(
+        db.clone(),
+        provider.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
+    let called = std::sync::atomic::AtomicBool::new(false);
+    let called = std::sync::Arc::new(called);
+    let flag = called.clone();
+    engine.register_tool_handler("echo", move |_| {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        async { Ok(serde_json::json!({ "text": "不应执行" })) }
+    });
+    let parent = say(&engine, thread_id, "你好").await;
+    let before = parent_bodies(&db, thread_id).await;
+    let readonly = engine.reflect(parent.run.id, "final").await.unwrap();
+    assert_eq!(readonly.run.status, RunStatus::Failed);
+    assert_eq!(readonly.reflection.status, "failed");
+    assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(list_tool_calls(&db, readonly.run.id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(parent_bodies(&db, thread_id).await, before);
+
+    let fresh = finding_provider();
+    let engine = crate::tests::runtime(
+        db.clone(),
+        fresh.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let parent = say(&engine, thread_id, "第二句").await;
+    let calls = fresh.calls().len();
+    let parent_id = parent.run.id;
+    db.write(move |mut conn| async move {
+        let result = sqlx::query(
+            "UPDATE agent_runs SET execution_revision = execution_revision + 1 WHERE id = ?1",
+        )
+        .bind(parent_id.to_string())
+        .execute(&mut conn)
+        .await
+        .map(|_| ())
+        .map_err(personal_agent_database::DbError::from);
+        (conn, result)
+    })
+    .await
+    .unwrap();
+    let stale = engine.reflect(parent.run.id, "final").await.unwrap();
+    assert_eq!(stale.reflection.status, "stale");
+    assert_eq!(stale.run.status, RunStatus::Cancelled);
+    assert_eq!(fresh.calls().len(), calls);
+    assert_eq!(stale.parent_run.id, parent.run.id);
+    let denied = engine
+        .review_reflection(stale.reflection.id, "accept")
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, AppError::Conflict { .. }));
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn reflection_budget_and_risk_policy_do_not_touch_a_plain_reply() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let provider = finding_provider();
+    let engine = crate::tests::runtime(
+        db.clone(),
+        provider.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        RuntimeConfig {
+            max_reflection_runs: 1,
+            reflection_policy: "risk_based".into(),
+            ..config()
+        },
+    );
+    let plain = say(&engine, thread_id, "你好").await;
+    engine.maybe_auto_reflect(&plain.run).await;
+    assert!(list_reflections(&db, plain.run.id)
+        .await
+        .unwrap()
+        .is_empty());
+    engine.reflect(plain.run.id, "final").await.unwrap();
+    let blocked = engine.reflect(plain.run.id, "final").await.unwrap_err();
+    assert!(matches!(blocked, AppError::Budget { .. }));
+
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
+    let tool_thread = thread(&db, agent_id).await;
+    let tool_runtime = crate::tests::runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        RuntimeConfig {
+            reflection_policy: "risk_based".into(),
+            ..config()
+        },
+    );
+    let tool_run = say(&tool_runtime, tool_thread, "/tool echo 风险").await;
+    assert_eq!(tool_run.run.status, RunStatus::Succeeded);
+    tool_runtime.maybe_auto_reflect(&tool_run.run).await;
+    let reflections = list_reflections(&db, tool_run.run.id).await.unwrap();
+    assert_eq!(reflections.len(), 1);
+    assert_eq!(reflections[0].status, "succeeded");
+    assert_eq!(
+        personal_agent_database::repo::get_run(&db, tool_run.run.id)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Succeeded
+    );
+
+    let snapshot = latest_snapshot(&db, tool_run.run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let holder_thread = thread(&db, agent_id).await;
+    let holder = insert_run(
+        &db,
+        NewRun {
+            agent_id,
+            agent_version_id: get_agent(&db, agent_id).await.unwrap().active_version_id,
+            thread_id: holder_thread,
+            task_id: None,
+            task_step_id: None,
+            parent_run_id: Some(tool_run.run.id),
+            fork_type: "reflection".into(),
+            trigger_type: "reflection".into(),
+            input_json: Some("{}".into()),
+            created_at: 1,
+        },
+    )
+    .await
+    .unwrap();
+    transition_run(
+        &db,
+        holder.id,
+        Transition {
+            to: RunStatus::Running,
+            reason: "测试中的平行反思".into(),
+            now_ms: 1,
+            wait_reason: None,
+            error_json: None,
+            result_json: None,
+        },
+    )
+    .await
+    .unwrap();
+    reserve_reflection(
+        &db,
+        NewReflection {
+            run_id: holder.id,
+            parent_run_id: tool_run.run.id,
+            base_revision: snapshot.revision,
+            base_context_snapshot_id: snapshot.id,
+            reflection_type: "final".into(),
+            status: "running".into(),
+            created_at: 1,
+        },
+        3,
+        2,
+    )
+    .await
+    .unwrap();
+    let crowded = crate::tests::runtime(
+        db.clone(),
+        provider,
+        Arc::new(personal_agent_common::SystemClock),
+        RuntimeConfig {
+            max_parallel_reflections: 1,
+            ..config()
+        },
+    );
+    let overloaded = crowded.reflect(tool_run.run.id, "final").await.unwrap_err();
+    assert!(matches!(overloaded, AppError::Overloaded { .. }));
     shutdown(db, path).await;
 }

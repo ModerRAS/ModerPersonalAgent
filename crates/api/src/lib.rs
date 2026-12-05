@@ -13,20 +13,21 @@ use futures::stream::{self, Stream};
 use personal_agent_common::{now_ms, parse_id, AgentStatus, AppError, RunStatus, Uuid};
 use personal_agent_database::repo::{
     append_memory, append_memory_for_viewer, archive_thread, get_agent, get_approval, get_memory,
-    get_model_profile, get_model_profile_by_name, get_run, get_thread, grant_memory, insert_agent,
-    insert_agent_version, insert_thread, latest_snapshot, list_agent_messages, list_agent_versions,
-    list_agents, list_approvals, list_messages, list_model_profiles, list_runs, list_threads,
-    list_tool_calls, list_visible_memories, revoke_memory_grant, save_memory,
-    search_visible_memories, set_agent_status, set_memory_status, transition_run,
-    update_agent_profile, AgentMessageRecord, AgentProfilePatch, AgentRecord, AgentVersionRecord,
-    ApprovalRecord, MemoryGrantRecord, MemoryView, MemoryViewer, MemoryWrite, MessageRecord,
-    ModelProfileRecord, NewAgent, NewAgentVersion, NewMemory, NewThread, RunRecord, SnapshotRecord,
+    get_model_profile, get_model_profile_by_name, get_reflection, get_run, get_thread,
+    grant_memory, insert_agent, insert_agent_version, insert_thread, latest_snapshot,
+    list_agent_messages, list_agent_versions, list_agents, list_approvals, list_messages,
+    list_model_profiles, list_reflections, list_runs, list_threads, list_tool_calls,
+    list_visible_memories, revoke_memory_grant, save_memory, search_visible_memories,
+    set_agent_status, set_memory_status, transition_run, update_agent_profile, AgentMessageRecord,
+    AgentProfilePatch, AgentRecord, AgentVersionRecord, ApprovalRecord, MemoryGrantRecord,
+    MemoryView, MemoryViewer, MemoryWrite, MessageRecord, ModelProfileRecord, NewAgent,
+    NewAgentVersion, NewMemory, NewThread, ReflectionRecord, RunRecord, SnapshotRecord,
     ThreadRecord, ToolCallRecord, Transition,
 };
 use personal_agent_database::Database;
 use personal_agent_runtime::{
-    AgentRuntime, DelegationSpec, DelegationView, HandleMessage, RunOutcome, TaskSpec,
-    TaskStepSpec, TaskView,
+    AgentRuntime, DelegationSpec, DelegationView, HandleMessage, ReflectionView, RunOutcome,
+    TaskSpec, TaskStepSpec, TaskView,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -90,6 +91,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/:id/events", get(replay_run_events))
         .route("/api/v1/runs/:id/tool-calls", get(list_tool_call_route))
         .route("/api/v1/runs/:id/context", get(get_run_context_route))
+        .route(
+            "/api/v1/runs/:id/reflections",
+            get(list_reflection_route).post(create_reflection_route),
+        )
+        .route("/api/v1/reflections/:id", get(get_reflection_route))
+        .route(
+            "/api/v1/reflections/:id/decide",
+            post(decide_reflection_route),
+        )
         .route(
             "/api/v1/tasks",
             get(list_task_route).post(create_task_route),
@@ -709,6 +719,7 @@ async fn post_message(
                 task_step_id: None,
             })
             .await?;
+        state.runtime.maybe_auto_reflect(&outcome.run).await;
         Ok(Json(outcome).into_response())
     }
 }
@@ -743,7 +754,10 @@ fn stream_message(
         };
         let ((), result) = tokio::join!(forward, run);
         let event = match result {
-            Ok(outcome) => LiveEvent::Done(Box::new(outcome)),
+            Ok(outcome) => {
+                state.runtime.maybe_auto_reflect(&outcome.run).await;
+                LiveEvent::Done(Box::new(outcome))
+            }
             Err(err) => LiveEvent::Failed {
                 code: err.code().to_string(),
                 message: err.to_string(),
@@ -999,15 +1013,78 @@ async fn decide_approval_route(
     Path(id): Path<String>,
     Json(body): Json<DecideApprovalBody>,
 ) -> Result<Json<RunOutcome>, ApiError> {
+    let outcome = state
+        .runtime
+        .decide_approval(
+            parse_id(&id)?,
+            &body.decision,
+            &body.payload_hash,
+            &body.reason,
+        )
+        .await?;
+    state.runtime.maybe_auto_reflect(&outcome.run).await;
+    Ok(Json(outcome))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateReflectionBody {
+    #[serde(default = "final_reflection")]
+    reflection_type: String,
+}
+
+fn final_reflection() -> String {
+    "final".into()
+}
+
+async fn list_reflection_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ReflectionRecord>>, ApiError> {
+    let run_id = parse_id(&id)?;
+    let _ = get_run(&state.db, run_id).await?;
+    Ok(Json(list_reflections(&state.db, run_id).await?))
+}
+
+async fn create_reflection_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateReflectionBody>,
+) -> Result<(StatusCode, Json<ReflectionView>), ApiError> {
+    let view = state
+        .runtime
+        .reflect(parse_id(&id)?, &body.reflection_type)
+        .await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn get_reflection_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ReflectionView>, ApiError> {
+    let reflection = get_reflection(&state.db, parse_id(&id)?).await?;
+    let run = get_run(&state.db, reflection.run_id).await?;
+    let parent_run = get_run(&state.db, reflection.parent_run_id).await?;
+    Ok(Json(ReflectionView {
+        reflection,
+        run,
+        parent_run,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct DecideReflectionBody {
+    decision: String,
+}
+
+async fn decide_reflection_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<DecideReflectionBody>,
+) -> Result<Json<ReflectionView>, ApiError> {
     Ok(Json(
         state
             .runtime
-            .decide_approval(
-                parse_id(&id)?,
-                &body.decision,
-                &body.payload_hash,
-                &body.reason,
-            )
+            .review_reflection(parse_id(&id)?, &body.decision)
             .await?,
     ))
 }

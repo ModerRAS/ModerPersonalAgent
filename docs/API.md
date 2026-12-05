@@ -151,4 +151,15 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 内置工具 `remember` 接受 `title`、`content`，以及可选的 `category` 和 `scope`。`scope` 默认 `agent`，也可以是 `user`。它只写当前 Agent 或当前对话用户自己的记忆。
 
+## Reflection
+
+- `POST /runs/{id}/reflections` 的请求可以包含 `reflection_type`。缺省是 `final`，还可以是 `planning`、`continuous` 或 `memory`。新建返回 201。
+- `GET /runs/{id}/reflections`
+- `GET /reflections/{id}`
+- `POST /reflections/{id}/decide` 的 `decision` 只能是 `accept`、`reject`、`defer` 或 `request_more`。
+
+反思使用新的私有 Thread。响应里的 `parent_run` 仍是原来的状态和结果。`accept` 在主 Thread 追加一条 `context_injection`，不改主 Run。基础修订已经落后时，状态变为 `stale`，接受会返回 409，并且不注入。反思次数用尽返回 429 预算错误，平行条数用尽返回 429 过载。不能对反思再发起反思。
+
+默认策略 `risk_based`：成功的用户 Run 如果执行过工具，响应返回前会再发起一条 final 反思。这条自动反思失败不会改变主 Run。`manual` 不自动发起。`always` 对每次成功的用户 Run 都发起。
+
 Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，`/tool delegate 名字 指令` 调用委派，`/tool remember 标题 内容` 写入当前 Agent 的记忆。其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。

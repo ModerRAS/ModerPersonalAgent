@@ -101,3 +101,7 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 ## ADR-025 记忆可见性
 
 记忆的拥有者是 user 或 agent。Agent 执行时只能注入三类 active 记忆：自己拥有的、当前 Thread 用户拥有的，以及 `memory_grants` 授给该 Agent 或该用户的。没有授权时，看不到其他 Agent 的私有记忆。`read` 不能追加版本，`write` 可以。版本表拒绝更新和删除。内容不变时不新增版本。归档和 tombstone 退出上下文和检索。上下文快照的 `memory_refs` 记录实际注入的记忆 ID。全文检索复用同一条可见性条件。
+
+## ADR-026 反思不改主 Run
+
+反思创建新的私有 Thread 和 `fork_type=reflection` 的 Run，并记下当时的快照修订。它不迁移主 Run 的状态，不改主 Run 的结果，也不改主 Thread 里已经存在的消息。模型如果在反思中请求工具，这次 Run 失败，处理函数不会被调用。主 Run 的执行修订或更新的快照超过基础修订时，反思记为 stale，不能接受。只有 `accept` 才追加一条 `context_injection`。这条消息不属于主 Run。反思不能再发起反思。次数和同时进行的条数分别受 `max_reflection_runs` 和 `max_parallel_runs` 限制。

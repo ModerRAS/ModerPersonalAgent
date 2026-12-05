@@ -66,9 +66,11 @@ P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记�
 
 | ID | 标题 | 依赖 | 状态 |
 | --- | --- | --- | --- |
-| P5-01 | Reflection Fork、base_revision、STALE | P1-06 | TODO |
-| P5-02 | 只读约束和 Context Injection | P5-01 | TODO |
-| P5-03 | Reflection 预算 | P5-01 | TODO |
+| P5-01 | Reflection Fork、base_revision、STALE | P1-06 | DONE |
+| P5-02 | 只读约束和 Context Injection | P5-01 | DONE |
+| P5-03 | Reflection 预算 | P5-01 | DONE |
+
+反思是一条 `fork_type=reflection` 的平行 Run，写在新的私有 Thread 上。`base_revision` 是开始时的上下文快照修订。主 Run 的执行修订或更新的快照超过它时，反思变为 stale，不能接受。反思里的工具调用不会执行处理函数。`accept` 才在主 Thread 追加一条 `context_injection`，不改主 Run 的状态、结果和原有消息。`max_reflection_runs` 用尽返回预算错误，`max_parallel_runs` 用尽返回过载。默认策略 `risk_based` 只在成功的用户 Run 使用过工具后自动发起 final 反思；`manual` 只接受显式调用，`always` 在每次成功的用户 Run 后发起。启动时收口仍处于 pending 或 running 的反思记录。
 
 ## Phase 6：事件与 Webhook
 

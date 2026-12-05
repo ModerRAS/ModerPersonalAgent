@@ -41,11 +41,13 @@ Tonic、Protobuf、React 和 Playwright 按路线保留，本轮不引入实现�
 
 ## 执行
 
-`AgentRuntime::handle_user_message` 完成需求 2 到需求 5 和需求 8。`AgentRuntime::decide_approval` 在 hash 一致时继续被拦住的 Run。`AgentRuntime::run_task` 完成需求 9。`AgentRuntime::delegate` 完成需求 10。每一轮模型调用前，运行时按需求 11 装入当前 Agent 可见的 active 记忆。模型返回工具调用时，先把该轮模型请求记为成功，再交给 Tool Gateway。内置 `echo`、`clock`、`delegate` 和 `remember` 在启动时注册。上下文版本号是 `context-builder-v0`。Token 估算是字符数除以 4。并发使用信号量和每个 Agent 的计数。软限制只记日志。Schema 校验目前支持对象、数组和标量类型，以及 required 与 additionalProperties。
+`AgentRuntime::handle_user_message` 完成需求 2 到需求 5 和需求 8。`AgentRuntime::decide_approval` 在 hash 一致时继续被拦住的 Run。`AgentRuntime::run_task` 完成需求 9。`AgentRuntime::delegate` 完成需求 10。每一轮模型调用前，运行时按需求 11 装入当前 Agent 可见的 active 记忆。`AgentRuntime::reflect` 完成需求 12。模型返回工具调用时，先把该轮模型请求记为成功，再交给 Tool Gateway。内置 `echo`、`clock`、`delegate` 和 `remember` 在启动时注册。上下文版本号是 `context-builder-v0`。Token 估算是字符数除以 4。并发使用信号量和每个 Agent 的计数。软限制只记日志。Schema 校验目前支持对象、数组和标量类型，以及 required 与 additionalProperties。
 
 委派先写一条 `agent_messages` 记录，再为目标创建私有 Thread。Thread 的 `metadata_json` 标记 `purpose=delegation`，因此这次 Run 的 `fork_type` 是 `delegation`，`trigger_type` 是 `agent`。工具路径把当前 Run 记为父 Run。HTTP 路径没有父 Run。目标上下文只含它自己的系统提示和这条指令。助手回复另写一条 `reply` 消息。委派回调返回装箱后的未来，避免和 Run 循环形成不能跨线程发送的递归类型。
 
 记忆写入 `memories` 和只追加的 `memory_versions`。共享只经过 `memory_grants`。运行时每轮读取最多 20 条可见 active 记忆：当前 Agent 自己的、当前 Thread 用户的，以及授给二者的。预算不足时先丢掉重要性较低的记忆。`remember` 只能写当前 Agent 或当前对话用户。`prompt_hash` 仍只哈希原始系统提示词。
+
+反思先写一条 `reflections` 记录和一条 `fork_type=reflection` 的 Run，Thread 与主 Run 分开。基础修订取开始时最新快照的 revision。主 Run 继续推进后，这条反思变为 stale。反思 Run 上的工具调用在模型请求结算后直接失败，不进入 Tool Gateway。`accept` 在主 Thread 追加 `context_injection`，`agent_run_id` 为空，因此它不属于主 Run。上下文快照把这类消息记入 `untrusted_sources`。`risk_based` 在工具执行成功的用户 Run 返回前自动再发起一条 final 反思，失败只记在反思上。启动恢复在 Run 和任务之后收口仍打开的反思。
 
 任务没有单独的执行器。每个步骤向任务私有 Thread 发送一次用户消息，因此工具、取消和历史与普通对话共用一条路径。调度是串行的：同一时刻只有一个 ready 步骤进入 running。Thread 标识存在 `tasks.input_json` 的 `thread_id` 字段，步骤正文存在 `task_steps.input_json` 的 `content` 字段。启动恢复先处理 Run，再处理 running 任务。
 
@@ -65,4 +67,4 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 ## 未实现但已占位
 
-工具定义、调用、权限、云端只读执行和审批恢复已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。委派和 Agent 消息投递已经接入。记忆的版本、授权、检索和上下文注入已经接入。事件、Worker、审计、Outbox 和 Artifact 仍只有表。Artifact 内容寻址写入、Secret Store 和 Web Console 没有代码。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。独立的上下文检查器还没有实现。
+工具定义、调用、权限、云端只读执行和审批恢复已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。委派和 Agent 消息投递已经接入。记忆的版本、授权、检索和上下文注入已经接入。反思的平行 Run、过期、只读和接受后注入已经接入。事件、Worker、审计、Outbox 和 Artifact 仍只有表。Artifact 内容寻址写入、Secret Store 和 Web Console 没有代码。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。独立的上下文检查器还没有实现。

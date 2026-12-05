@@ -9,6 +9,7 @@ pub struct HistoryItem {
     pub id: Uuid,
     pub role: String,
     pub content: String,
+    pub message_type: String,
 }
 
 #[derive(Debug, Clone)]
@@ -86,7 +87,13 @@ pub fn build_context(
         "omitted_message_ids": &omitted,
         "memory_refs": selected_memories.iter().map(|item| item.id).collect::<Vec<_>>(),
         "omitted_memory_ids": omitted_memories,
-        "untrusted_sources": [],
+        "untrusted_sources": selected
+            .iter()
+            .filter(|item| {
+                matches!(item.message_type.as_str(), "context_injection" | "reflection")
+            })
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
     })
     .to_string();
     Ok(BuiltContext {
@@ -136,6 +143,7 @@ mod tests {
             id: Uuid::now_v7(),
             role: "user".into(),
             content: content.into(),
+            message_type: "user".into(),
         }
     }
 

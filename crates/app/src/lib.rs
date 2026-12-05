@@ -76,6 +76,13 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
     if !recovered_tasks.is_empty() {
         tracing::warn!(count = recovered_tasks.len(), "启动时处理了未完成的任务");
     }
+    let reconciled = runtime
+        .reconcile_reflections()
+        .await
+        .context("恢复未完成的反思失败")?;
+    if reconciled > 0 {
+        tracing::warn!(count = reconciled, "启动时处理了未完成的反思");
+    }
     let bind = config
         .server
         .bind
@@ -111,6 +118,10 @@ fn runtime_config(config: &Config) -> RuntimeConfig {
         output_reserve_tokens: 1_024,
         max_iterations: config.agent.default_max_iterations,
         max_tool_calls: config.agent.default_max_tool_calls,
+        reflection_enabled: config.reflection.enabled,
+        max_parallel_reflections: config.reflection.max_parallel_runs,
+        max_reflection_runs: config.reflection.max_reflection_runs,
+        reflection_policy: config.reflection.default_policy.clone(),
     }
 }
 
