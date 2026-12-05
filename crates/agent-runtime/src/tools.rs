@@ -20,6 +20,12 @@ type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, ToolFailure>> + S
 type Handler = Arc<dyn Fn(Value) -> HandlerFuture + Send + Sync>;
 pub(crate) type ToolDelegator = Arc<dyn Fn(ToolRequest, Value) -> HandlerFuture + Send + Sync>;
 
+#[derive(Default)]
+pub(crate) struct ToolCallbacks {
+    pub delegator: Option<ToolDelegator>,
+    pub remember: Option<ToolDelegator>,
+}
+
 pub(crate) fn tool_delegator<F, Fut>(handler: F) -> ToolDelegator
 where
     F: Fn(ToolRequest, Value) -> Fut + Send + Sync + 'static,
@@ -104,7 +110,7 @@ impl ToolGateway {
     pub async fn execute(
         &self,
         request: ToolRequest,
-        delegator: Option<ToolDelegator>,
+        callbacks: ToolCallbacks,
     ) -> Result<ToolExecution, AppError> {
         let arguments = match serde_json::from_str::<Value>(&request.arguments_json) {
             Ok(value) => value,
@@ -189,7 +195,7 @@ impl ToolGateway {
             }
             "approval" => self.begin_approval(&request, &tool, &arguments).await,
             "auto" => {
-                self.execute_auto(&request, &tool, arguments, delegator)
+                self.execute_auto(&request, &tool, arguments, callbacks)
                     .await
             }
             _ => {
@@ -259,7 +265,7 @@ impl ToolGateway {
         request: &ToolRequest,
         tool: &ToolVersionRecord,
         arguments: Value,
-        delegator: Option<ToolDelegator>,
+        callbacks: ToolCallbacks,
     ) -> Result<ToolExecution, AppError> {
         let key = idempotency_key(
             &tool.idempotency,
@@ -367,7 +373,7 @@ impl ToolGateway {
             }
             Err(err) => return Err(err),
         };
-        self.await_handler(running.id, request, tool, arguments, delegator)
+        self.await_handler(running.id, request, tool, arguments, callbacks)
             .await
     }
 
@@ -424,8 +430,14 @@ impl ToolGateway {
             arguments_json: call.arguments_json.clone(),
             now_ms: self.clock.now_ms(),
         };
-        self.await_handler(call.id, &request, &tool, arguments, None)
-            .await
+        self.await_handler(
+            call.id,
+            &request,
+            &tool,
+            arguments,
+            ToolCallbacks::default(),
+        )
+        .await
     }
 
     async fn await_handler(
@@ -434,11 +446,11 @@ impl ToolGateway {
         request: &ToolRequest,
         tool: &ToolVersionRecord,
         arguments: Value,
-        delegator: Option<ToolDelegator>,
+        callbacks: ToolCallbacks,
     ) -> Result<ToolExecution, AppError> {
         let run_id = request.run_id;
         let invocation = if tool.name == "delegate" {
-            let Some(delegator) = delegator else {
+            let Some(delegator) = callbacks.delegator else {
                 let call = update_tool_call(
                     &self.db,
                     ToolCallUpdate {
@@ -464,6 +476,33 @@ impl ToolGateway {
                 });
             };
             delegator(request.clone(), arguments.clone())
+        } else if tool.name == "remember" {
+            let Some(remember) = callbacks.remember else {
+                let call = update_tool_call(
+                    &self.db,
+                    ToolCallUpdate {
+                        id: running_id,
+                        expected_status: "running".into(),
+                        status: "failed".into(),
+                        result_json: None,
+                        error_json: Some(error_json(
+                            "TOOL_ERROR",
+                            "记忆没有绑定到运行时，没有执行",
+                        )),
+                        finished_at: self.clock.now_ms(),
+                    },
+                )
+                .await?;
+                return Ok(ToolExecution {
+                    call,
+                    halt: Some(ToolHalt {
+                        status: RunStatus::Failed,
+                        code: "TOOL_ERROR".into(),
+                        message: "记忆没有绑定到运行时，没有执行".into(),
+                    }),
+                });
+            };
+            remember(request.clone(), arguments.clone())
         } else {
             let handler = self
                 .handlers

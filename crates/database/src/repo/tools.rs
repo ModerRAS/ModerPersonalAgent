@@ -239,6 +239,8 @@ pub async fn ensure_builtin_tools(
     let clock_output = r#"{"type":"object","additionalProperties":false,"required":["unix_ms"],"properties":{"unix_ms":{"type":"integer"}}}"#;
     let delegate_input = r#"{"type":"object","additionalProperties":false,"required":["agent_name","instruction"],"properties":{"agent_name":{"type":"string"},"instruction":{"type":"string"},"idempotency_key":{"type":"string"}}}"#;
     let delegate_output = r#"{"type":"object","additionalProperties":false,"required":["agent_name","status","reply","receiver_run_id"],"properties":{"agent_name":{"type":"string"},"status":{"type":"string"},"reply":{"type":"string"},"receiver_run_id":{"type":"string"}}}"#;
+    let remember_input = r#"{"type":"object","additionalProperties":false,"required":["title","content"],"properties":{"title":{"type":"string"},"content":{"type":"string"},"category":{"type":"string"},"scope":{"type":"string"}}}"#;
+    let remember_output = r#"{"type":"object","additionalProperties":false,"required":["memory_id","version","content_hash","created"],"properties":{"memory_id":{"type":"string"},"version":{"type":"integer"},"content_hash":{"type":"string"},"created":{"type":"boolean"}}}"#;
     ensure_one(
         db,
         NewTool {
@@ -280,6 +282,22 @@ pub async fn ensure_builtin_tools(
             output_schema_json: delegate_output.into(),
             permission_policy: "auto".into(),
             timeout_ms: 120_000,
+            idempotency: "non_idempotent".into(),
+            now_ms,
+        },
+    )
+    .await?;
+    ensure_one(
+        db,
+        NewTool {
+            name: "remember".into(),
+            description: "为当前 Agent 或当前对话用户保存一条记忆。不能写入其他 Agent 的私有记忆。"
+                .into(),
+            execution_location: "cloud".into(),
+            input_schema_json: remember_input.into(),
+            output_schema_json: remember_output.into(),
+            permission_policy: "auto".into(),
+            timeout_ms: 5_000,
             idempotency: "non_idempotent".into(),
             now_ms,
         },

@@ -40,8 +40,12 @@
 - Router 和专业 Agent 可把一条指令交给专业或临时 Agent。私有 Thread、只回传回复、幂等键、拒绝嵌套和 unknown 不重试都有测试
 - _需求: 7, 10
 
-- [ ] 7.1 接入记忆、Reflection 和事件
-- 不默认共享私有记忆，Reflection 不修改主 Run
+- [x] 7.1 接入记忆授权
+- 版本只追加。私有记忆默认不可见，read 不能修改，归档后退出上下文
+- _需求: 5, 7, 11
+
+- [ ] 7.2 接入 Reflection 和事件
+- Reflection 不修改主 Run
 - _需求: 5, 7
 
 - [ ] 8. 接入 Local Worker、认证、审批和 Web Console

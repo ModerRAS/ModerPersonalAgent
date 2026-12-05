@@ -1191,3 +1191,215 @@ async fn delegation_keeps_each_agents_history_private() {
     assert!(bus_text.contains("公开问题"), "{bus_text}");
     assert!(!bus_text.contains("机密编号"), "{bus_text}");
 }
+
+#[tokio::test]
+async fn private_memory_is_absent_from_another_agents_context() {
+    let server = Server::spawn(0);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let (status, agents, _) = send(&client, "GET", &format!("{base}/agents"), None).await;
+    assert_eq!(status, StatusCode::OK, "{agents}\n{}", server.logs());
+    let router_id = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["agent_type"] == "router")
+        .and_then(|agent| agent["id"].as_str())
+        .unwrap()
+        .to_string();
+    let (status, specialist, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({
+            "name": "研究",
+            "system_prompt": "只回答用户。"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{specialist}\n{}",
+        server.logs()
+    );
+    let specialist_id = specialist["id"].as_str().unwrap();
+    let (status, created, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/memories"),
+        Some(json!({
+            "owner_type": "agent",
+            "owner_id": specialist_id,
+            "category": "fact",
+            "title": "代号",
+            "content": "私有记忆甲乙丙"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}\n{}", server.logs());
+    assert_eq!(created["created"], true);
+    let memory_id = created["memory"]["id"].as_str().unwrap();
+    let (status, hidden, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/agents/{router_id}/memories?q=私有记忆"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{hidden}\n{}", server.logs());
+    assert_eq!(hidden.as_array().unwrap().len(), 0);
+    let (status, visible, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/agents/{specialist_id}/memories?q=私有记忆"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{visible}");
+    assert_eq!(visible.as_array().unwrap().len(), 1);
+
+    let (status, specialist_thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({ "agent_id": specialist_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{specialist_thread}");
+    let (status, specialist_run, _) = send(
+        &client,
+        "POST",
+        &format!(
+            "{base}/threads/{}/messages",
+            specialist_thread["id"].as_str().unwrap()
+        ),
+        Some(json!({ "content": "你好" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{specialist_run}\n{}",
+        server.logs()
+    );
+    let specialist_run_id = specialist_run["run"]["id"].as_str().unwrap();
+    let (status, specialist_context, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/runs/{specialist_run_id}/context"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{specialist_context}");
+    assert!(specialist_context["context_manifest_json"]
+        .as_str()
+        .unwrap()
+        .contains(memory_id));
+
+    let (status, router_thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({ "agent_id": router_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{router_thread}");
+    let router_thread_id = router_thread["id"].as_str().unwrap();
+    let (status, router_run, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{router_thread_id}/messages"),
+        Some(json!({ "content": "你好" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{router_run}\n{}", server.logs());
+    let (status, router_context, _) = send(
+        &client,
+        "GET",
+        &format!(
+            "{base}/runs/{}/context",
+            router_run["run"]["id"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{router_context}");
+    assert!(!router_context["context_manifest_json"]
+        .as_str()
+        .unwrap()
+        .contains(memory_id));
+
+    let (status, grant, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/memories/{memory_id}/grants"),
+        Some(json!({
+            "grantee_type": "agent",
+            "grantee_id": router_id,
+            "permission": "read"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{grant}\n{}", server.logs());
+    let (status, shared_run, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{router_thread_id}/messages"),
+        Some(json!({ "content": "再次" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shared_run}\n{}", server.logs());
+    let (status, shared_context, _) = send(
+        &client,
+        "GET",
+        &format!(
+            "{base}/runs/{}/context",
+            shared_run["run"]["id"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shared_context}");
+    assert!(shared_context["context_manifest_json"]
+        .as_str()
+        .unwrap()
+        .contains(memory_id));
+
+    let (status, archived, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/memories/{memory_id}/status"),
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert_eq!(archived["status"], "archived");
+    let (status, after, _) = send(
+        &client,
+        "POST",
+        &format!(
+            "{base}/threads/{}/messages",
+            specialist_thread["id"].as_str().unwrap()
+        ),
+        Some(json!({ "content": "之后" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}\n{}", server.logs());
+    let (status, after_context, _) = send(
+        &client,
+        "GET",
+        &format!(
+            "{base}/runs/{}/context",
+            after["run"]["id"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_context}");
+    assert!(!after_context["context_manifest_json"]
+        .as_str()
+        .unwrap()
+        .contains(memory_id));
+}

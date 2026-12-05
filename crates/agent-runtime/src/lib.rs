@@ -1,9 +1,10 @@
 //! Agent Runtime 执行一次 Run：构建上下文、调用模型、经 Tool Gateway 执行工具，并保存原始历史。
-//! 委派会为对方新建私有对话，只把回复交还调用方。反思和 Worker 仍未实现。
+//! 委派会为对方新建私有对话，只把回复交还调用方。上下文只注入当前 Agent 可见的记忆。反思和 Worker 仍未实现。
 
 mod context;
 mod delegation;
 mod gate;
+mod memory;
 mod tasks;
 mod tools;
 
@@ -21,10 +22,10 @@ use personal_agent_common::{
 use personal_agent_database::repo::{
     claim_approval, finish_run, get_agent, get_approval, get_model_profile, get_run, get_thread,
     get_tool_call, insert_message, insert_model_request, insert_run, insert_snapshot,
-    list_messages, list_tool_calls, recent_messages, settle_model_request, sum_cost_since,
-    sum_run_cost, sum_run_tokens, transition_run, AgentRecord, MessageRecord, ModelSettlement,
-    NewMessage, NewModelRequest, NewRun, NewSnapshot, RunFinish, RunRecord, ToolCallRecord,
-    Transition,
+    list_messages, list_tool_calls, list_visible_memories, recent_messages, settle_model_request,
+    sum_cost_since, sum_run_cost, sum_run_tokens, transition_run, AgentRecord, MemoryViewer,
+    MessageRecord, ModelSettlement, NewMessage, NewModelRequest, NewRun, NewSnapshot, RunFinish,
+    RunRecord, ToolCallRecord, Transition,
 };
 use personal_agent_database::Database;
 use personal_agent_model::{
@@ -34,7 +35,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-pub use context::{build_context, HistoryItem, BUILDER_VERSION};
+pub use context::{build_context, HistoryItem, MemorySnippet, BUILDER_VERSION};
 pub use delegation::{DelegationSpec, DelegationView};
 pub use tasks::{TaskSpec, TaskStepSpec, TaskView};
 
@@ -402,6 +403,24 @@ impl AgentRuntime {
                     content: message.content.clone(),
                 })
                 .collect::<Vec<_>>();
+            let thread = get_thread(&self.db, thread_id).await?;
+            let visible = list_visible_memories(
+                &self.db,
+                &MemoryViewer {
+                    agent_id: Some(agent.id),
+                    user_id: thread.user_id,
+                },
+                20,
+            )
+            .await?;
+            let memories = visible
+                .iter()
+                .map(|memory| MemorySnippet {
+                    id: memory.id,
+                    title: memory.title.clone(),
+                    content: memory.content.clone(),
+                })
+                .collect::<Vec<_>>();
             let profile = match agent.default_model_profile_id {
                 Some(profile_id) => get_model_profile(&self.db, profile_id).await?,
                 None => {
@@ -430,6 +449,7 @@ impl AgentRuntime {
             let built = match build_context(
                 &agent.system_prompt,
                 &items,
+                &memories,
                 profile.max_context_tokens,
                 self.config.output_reserve_tokens,
             ) {
@@ -708,7 +728,21 @@ impl AgentRuntime {
                 let worker = worker.clone();
                 async move { worker.perform_tool_delegation(request, arguments).await }
             });
-            let execution = self.tools.execute(request, Some(delegator)).await?;
+            let writer = self.clone();
+            let remember = tools::tool_delegator(move |request, arguments| {
+                let writer = writer.clone();
+                async move { writer.remember_from_tool(request, arguments).await }
+            });
+            let execution = self
+                .tools
+                .execute(
+                    request,
+                    tools::ToolCallbacks {
+                        delegator: Some(delegator),
+                        remember: Some(remember),
+                    },
+                )
+                .await?;
             self.record_tool_messages(&current, &execution.call, now_ms)
                 .await?;
             *tool_calls_used = tool_calls_used.saturating_add(1);

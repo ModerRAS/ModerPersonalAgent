@@ -39,6 +39,8 @@
 - `POST /agents/{id}/versions` 追加不可变版本并切换当前版本。
 - `POST /agents/{id}/delegations`
 - `GET /agents/{id}/messages` 只返回该 Agent 发出或收到的 Agent 消息，不返回它的对话历史。
+- `GET /agents/{id}/memories?q=&user_id=&limit=` 只返回该 Agent 可见的 active 记忆。
+- `POST /agents/{id}/memories/{memory_id}/versions` 以该 Agent 的身份追加版本。没有写权限时返回 403，不可见时返回 404。
 
 创建 Agent 时可以省略 `model_profile_id`，此时使用名为 `default` 的模型配置。`agent_type` 默认 `specialist`。
 
@@ -93,6 +95,7 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 - `POST /runs/{id}/cancel`
 - `GET /runs/{id}/events`
 - `GET /runs/{id}/tool-calls`
+- `GET /runs/{id}/context` 返回这次 Run 最新的上下文快照。
 
 取消只对状态机允许的迁移生效。已经成功、失败或取消的 Run 返回 409。`unknown` 不能通过取消接口抹掉。
 
@@ -133,4 +136,19 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 内置工具 `delegate` 接受 `agent_name`、`instruction` 和可选的 `idempotency_key`。它由当前 Run 的 Agent 发起。委派中的 Run 再次调用时失败，并且不会创建下一层对话。目标 Run 为 unknown 时，这次工具调用和当前 Run 也标为 unknown，不自动重试。目标仍在 waiting 时，工具结果只包含状态 `waiting`，不包含对方历史。
 
-Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，`/tool delegate 名字 指令` 调用委派。其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。
+## Memory
+
+- `POST /memories` 创建或按标题更新一条记忆。内容没变时不新增版本。
+- `GET /memories/{id}`
+- `POST /memories/{id}/versions` 给指定 ID 追加版本，不按标题重建。
+- `POST /memories/{id}/status` 的 `status` 只能是 `active`、`archived` 或 `tombstone`。
+- `POST /memories/{id}/grants`
+- `DELETE /memories/{id}/grants/{grant_id}`
+
+创建请求包含 `owner_type`、`owner_id`、`category`、`title`、`content`，以及可选的 `importance` 和 `source_type`。`owner_type` 只能是 `user` 或 `agent`。新建返回 201。已有同标题记忆返回 200，响应里的 `created` 为 false。归档后按 ID 追加返回 409。授权请求包含 `grantee_type`、`grantee_id` 和 `permission`。`permission` 是 `read` 或 `write`。
+
+`GET /runs/{id}/context` 的 `context_manifest_json` 包含实际注入的 `memory_refs`。Agent 的上下文只包含自己的 active 记忆、当前 Thread 用户的 active 记忆，以及授给该 Agent 或该用户的 active 记忆。
+
+内置工具 `remember` 接受 `title`、`content`，以及可选的 `category` 和 `scope`。`scope` 默认 `agent`，也可以是 `user`。它只写当前 Agent 或当前对话用户自己的记忆。
+
+Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，`/tool delegate 名字 指令` 调用委派，`/tool remember 标题 内容` 写入当前 Agent 的记忆。其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。

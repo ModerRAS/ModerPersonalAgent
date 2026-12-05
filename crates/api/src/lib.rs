@@ -7,18 +7,21 @@ use axum::http::{HeaderValue, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
 use personal_agent_common::{now_ms, parse_id, AgentStatus, AppError, RunStatus, Uuid};
 use personal_agent_database::repo::{
-    archive_thread, get_agent, get_approval, get_model_profile, get_model_profile_by_name, get_run,
-    get_thread, insert_agent, insert_agent_version, insert_thread, list_agent_messages,
-    list_agent_versions, list_agents, list_approvals, list_messages, list_model_profiles,
-    list_runs, list_threads, list_tool_calls, set_agent_status, transition_run,
+    append_memory, append_memory_for_viewer, archive_thread, get_agent, get_approval, get_memory,
+    get_model_profile, get_model_profile_by_name, get_run, get_thread, grant_memory, insert_agent,
+    insert_agent_version, insert_thread, latest_snapshot, list_agent_messages, list_agent_versions,
+    list_agents, list_approvals, list_messages, list_model_profiles, list_runs, list_threads,
+    list_tool_calls, list_visible_memories, revoke_memory_grant, save_memory,
+    search_visible_memories, set_agent_status, set_memory_status, transition_run,
     update_agent_profile, AgentMessageRecord, AgentProfilePatch, AgentRecord, AgentVersionRecord,
-    ApprovalRecord, MessageRecord, ModelProfileRecord, NewAgent, NewAgentVersion, NewThread,
-    RunRecord, ThreadRecord, ToolCallRecord, Transition,
+    ApprovalRecord, MemoryGrantRecord, MemoryView, MemoryViewer, MemoryWrite, MessageRecord,
+    ModelProfileRecord, NewAgent, NewAgentVersion, NewMemory, NewThread, RunRecord, SnapshotRecord,
+    ThreadRecord, ToolCallRecord, Transition,
 };
 use personal_agent_database::Database;
 use personal_agent_runtime::{
@@ -51,6 +54,20 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/:id/archive", post(archive_agent))
         .route("/api/v1/agents/:id/delegations", post(delegate_agent))
         .route("/api/v1/agents/:id/messages", get(list_agent_message_route))
+        .route("/api/v1/agents/:id/memories", get(list_agent_memory_route))
+        .route(
+            "/api/v1/agents/:id/memories/:memory_id/versions",
+            post(append_agent_memory_route),
+        )
+        .route("/api/v1/memories", post(create_memory_route))
+        .route("/api/v1/memories/:id", get(get_memory_route))
+        .route("/api/v1/memories/:id/versions", post(append_memory_route))
+        .route("/api/v1/memories/:id/status", post(set_memory_status_route))
+        .route("/api/v1/memories/:id/grants", post(grant_memory_route))
+        .route(
+            "/api/v1/memories/:id/grants/:grant_id",
+            delete(revoke_memory_grant_route),
+        )
         .route(
             "/api/v1/agents/:id/versions",
             get(list_versions).post(create_version),
@@ -72,6 +89,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/:id/cancel", post(cancel_run))
         .route("/api/v1/runs/:id/events", get(replay_run_events))
         .route("/api/v1/runs/:id/tool-calls", get(list_tool_call_route))
+        .route("/api/v1/runs/:id/context", get(get_run_context_route))
         .route(
             "/api/v1/tasks",
             get(list_task_route).post(create_task_route),
@@ -297,6 +315,190 @@ async fn delegate_agent(
     Ok((status, Json(view)))
 }
 
+#[derive(Debug, Deserialize)]
+struct AgentMemoryQuery {
+    q: Option<String>,
+    user_id: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateMemoryBody {
+    owner_type: String,
+    owner_id: String,
+    category: String,
+    title: String,
+    content: String,
+    #[serde(default)]
+    importance: i64,
+    #[serde(default = "user_source")]
+    source_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemoryContentBody {
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemoryStatusBody {
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemoryGrantBody {
+    grantee_type: String,
+    grantee_id: String,
+    permission: String,
+}
+
+fn user_source() -> String {
+    "user".into()
+}
+
+async fn create_memory_route(
+    State(state): State<AppState>,
+    Json(body): Json<CreateMemoryBody>,
+) -> Result<(StatusCode, Json<MemoryWrite>), ApiError> {
+    let write = save_memory(
+        &state.db,
+        NewMemory {
+            owner_type: body.owner_type,
+            owner_id: body.owner_id,
+            category: body.category,
+            title: body.title,
+            content: body.content,
+            importance: body.importance,
+            source_type: body.source_type,
+            source_ref: None,
+            now_ms: now_ms(),
+        },
+    )
+    .await?;
+    let status = if write.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(write)))
+}
+
+async fn get_memory_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<MemoryView>, ApiError> {
+    Ok(Json(get_memory(&state.db, parse_id(&id)?).await?))
+}
+
+async fn append_memory_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<MemoryContentBody>,
+) -> Result<Json<MemoryWrite>, ApiError> {
+    let write = append_memory(
+        &state.db,
+        parse_id(&id)?,
+        body.content,
+        "user".into(),
+        None,
+        now_ms(),
+    )
+    .await?;
+    Ok(Json(write))
+}
+
+async fn set_memory_status_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<MemoryStatusBody>,
+) -> Result<Json<MemoryView>, ApiError> {
+    Ok(Json(
+        set_memory_status(&state.db, parse_id(&id)?, &body.status, now_ms()).await?,
+    ))
+}
+
+async fn grant_memory_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<MemoryGrantBody>,
+) -> Result<(StatusCode, Json<MemoryGrantRecord>), ApiError> {
+    let grant = grant_memory(
+        &state.db,
+        parse_id(&id)?,
+        &body.grantee_type,
+        &body.grantee_id,
+        &body.permission,
+        now_ms(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(grant)))
+}
+
+async fn revoke_memory_grant_route(
+    State(state): State<AppState>,
+    Path((id, grant_id)): Path<(String, String)>,
+) -> Result<Json<MemoryGrantRecord>, ApiError> {
+    let grant = revoke_memory_grant(&state.db, parse_id(&id)?, parse_id(&grant_id)?).await?;
+    Ok(Json(grant))
+}
+
+async fn list_agent_memory_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<AgentMemoryQuery>,
+) -> Result<Json<Vec<MemoryView>>, ApiError> {
+    let agent_id = parse_id(&id)?;
+    let _ = get_agent(&state.db, agent_id).await?;
+    let viewer = MemoryViewer {
+        agent_id: Some(agent_id),
+        user_id: query.user_id,
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let memories = match query.q.as_deref().filter(|value| !value.trim().is_empty()) {
+        Some(q) => search_visible_memories(&state.db, &viewer, q, limit).await?,
+        None => list_visible_memories(&state.db, &viewer, limit).await?,
+    };
+    Ok(Json(memories))
+}
+
+async fn append_agent_memory_route(
+    State(state): State<AppState>,
+    Path((id, memory_id)): Path<(String, String)>,
+    Json(body): Json<MemoryContentBody>,
+) -> Result<Json<MemoryWrite>, ApiError> {
+    let agent_id = parse_id(&id)?;
+    let _ = get_agent(&state.db, agent_id).await?;
+    let write = append_memory_for_viewer(
+        &state.db,
+        &MemoryViewer {
+            agent_id: Some(agent_id),
+            user_id: None,
+        },
+        parse_id(&memory_id)?,
+        body.content,
+        "agent".into(),
+        Some(agent_id.to_string()),
+        now_ms(),
+    )
+    .await?;
+    Ok(Json(write))
+}
+
+async fn get_run_context_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<SnapshotRecord>, ApiError> {
+    let run_id = parse_id(&id)?;
+    let _ = get_run(&state.db, run_id).await?;
+    let snapshot = latest_snapshot(&state.db, run_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound {
+            resource: "上下文",
+            id: run_id.to_string(),
+        })?;
+    Ok(Json(snapshot))
+}
+
 async fn list_agent_message_route(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -399,6 +601,8 @@ struct CreateThreadBody {
     title: String,
     #[serde(default = "private_visibility")]
     visibility: String,
+    #[serde(default)]
+    user_id: Option<String>,
 }
 
 fn private_visibility() -> String {
@@ -417,11 +621,28 @@ async fn create_thread(
         }
         .into());
     }
+    let user_id = body.user_id.and_then(|value| {
+        let value = value.trim().to_string();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value)
+        }
+    });
+    if user_id
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 200)
+    {
+        return Err(AppError::Validation {
+            message: "用户标识过长".into(),
+        }
+        .into());
+    }
     let thread = insert_thread(
         &state.db,
         NewThread {
             owner_agent_id: agent_id,
-            user_id: None,
+            user_id,
             title: body.title,
             visibility: body.visibility,
             metadata_json: "{}".into(),

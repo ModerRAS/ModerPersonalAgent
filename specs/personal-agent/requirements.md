@@ -136,3 +136,16 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 4. While 当前 Run 已经是委派，when 它再次委派时，Personal Agent shall 拒绝，并且 shall 不为下一层创建对话。
 5. When 委派幂等键已经存在时，Personal Agent shall 返回原来的记录，并且 shall 不重新执行。
 6. When 目标执行结果为 unknown 时，Personal Agent shall 把发起方标为 unknown，并且 shall 不自动重试。
+
+### 需求 11 - 记忆授权
+
+**用户故事：** 作为操作者，我希望 Agent 记住事实，同时默认看不到其他 Agent 的私有记忆。
+
+#### 验收标准
+
+1. When 为 user 或 agent 保存记忆，Personal Agent shall 写入不可变版本，并在内容未变化时保持当前版本不变。
+2. While 一条记忆属于某个 Agent 且没有授权，when 另一个 Agent 执行，Personal Agent shall 不把该记忆放进后者的上下文。
+3. When 向一个 Agent 授予 read，Personal Agent shall 允许该 Agent 在后续上下文中读取这条 active 记忆，但不得允许它追加版本。
+4. When 向一个 Agent 授予 write，Personal Agent shall 允许该 Agent 追加新版本，且不得改写旧版本。
+5. When 记忆状态变为 archived 或 tombstone，Personal Agent shall 不再把它注入上下文，也不得在 Agent 检索中返回它。
+6. While Thread 带有 user id，when 该用户拥有一条 active 记忆，Personal Agent shall 只在这个用户的对话上下文中注入它。

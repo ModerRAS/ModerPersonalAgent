@@ -2,7 +2,7 @@
 
 用户自己控制的个人智能体运行平台。Cloud Brain 负责 Agent、对话、模型和持久化，Local Worker 以后负责访问本机资源。
 
-当前仓库是 V0.1 工程基线：一个 Rust 模块化单体，已经能创建 Agent、保存对话、用 Mock 模型完成一轮执行，并在进程重启后保留历史。工具循环、Worker、Webhook、记忆写入和 Web 界面还没有接入。
+当前仓库是 V0.1 工程基线：一个 Rust 模块化单体，已经能创建 Agent、保存对话、用 Mock 模型完成执行，并在进程重启后保留历史。工具循环、任务、审批恢复、多 Agent 委派和记忆授权已经接入。Worker、Webhook、Reflection 和 Web 界面还没有接入。
 
 ## 技术栈
 

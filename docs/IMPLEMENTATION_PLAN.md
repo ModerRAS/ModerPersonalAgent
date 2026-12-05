@@ -56,11 +56,11 @@ P3-01 和 P3-02 允许 Router 与专业 Agent 把一条指令委派给一个启�
 
 | ID | 标题 | 依赖 | 状态 |
 | --- | --- | --- | --- |
-| P4-01 | 用户记忆、Agent 私有记忆、授权共享 | P0-03 | TODO |
-| P4-02 | Memory Version 与 FTS5 检索接入 Context Builder | P4-01 | TODO |
+| P4-01 | 用户记忆、Agent 私有记忆、授权共享 | P0-03 | DONE |
+| P4-02 | Memory Version 与 FTS5 检索接入 Context Builder | P4-01 | DONE |
 | P4-03 | 上下文检查器 | P1-04, P4-02 | TODO |
 
-FTS5 trigram 索引和中文检索已在数据库测试里验证。HTTP 不暴露无认证搜索。
+P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记忆、当前对话用户的记忆，以及 `memory_grants` 显式授权的记忆。全文检索使用同一条可见性条件，不提供无主的全局搜索。版本只追加。读取授权不能修改。归档和 tombstone 不再注入。P4-03 的独立上下文检查器还没有实现。
 
 ## Phase 5：Reflection
 

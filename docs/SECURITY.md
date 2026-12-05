@@ -13,6 +13,7 @@
 - 审批执行前复核 payload hash。摘要不一致、拒绝或过期都不会调用处理函数。通过时写入 `consumed_at`，重复决定不会再次执行。
 - 任务步骤的 unknown 结果会停止任务，不会自动重试或启动后续步骤。
 - 委派只把指令交给目标的新私有 Thread，不读取目标已有对话，也不把调用方历史放进目标上下文。回复只包含目标这次执行的助手文本。一层委派不能继续委派。目标结果 unknown 时不自动重试。
+- 记忆默认私有。Agent 上下文和 Agent 检索只包含自己的记忆、当前对话用户的记忆和显式授权。读取授权不能修改。版本不能改写。
 - 请求体限制为 1 MB。
 - systemd 示例启用 `NoNewPrivileges`、`PrivateTmp`、`ProtectSystem=strict` 和 `ProtectHome`。
 

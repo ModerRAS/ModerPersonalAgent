@@ -88,7 +88,7 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 
 ## ADR-022 上下文预算
 
-第一版 Context Builder 按字符数除以 4 估算 Token。历史从最旧的一条开始丢弃，但始终保留最后一条用户消息。装不下最后一条时，Run 失败，不静默截断。记忆引用目前是空数组，因为记忆检索还没有接入。
+第一版 Context Builder 按字符数除以 4 估算 Token。历史从最旧的一条开始丢弃，但始终保留最后一条用户消息。装不下最后一条时，Run 失败，不静默截断。当时记忆检索还没有接入，引用是空数组。ADR-025 之后，实际注入的记忆写入 `memory_refs`；预算不足时先丢掉重要性较低的记忆。
 
 ## ADR-023 任务执行
 
@@ -97,3 +97,7 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 ## ADR-024 委派不共享对话
 
 委派只传递一条指令。目标 Agent 在新的私有 Thread 上执行，上下文里没有调用方或其他 Thread 的历史。调用方只保存目标的助手回复。Router 和专业 Agent 可以发起；临时 Agent 不能。目标必须是唯一的启用中专业或临时 Agent，不能是自己，也不能是 Router。已经处于委派中的 Run 不能再委派。幂等键命中时返回已有记录，不创建第二次执行。目标 Run 为 unknown 时，调用方也记为 unknown，不自动重试。
+
+## ADR-025 记忆可见性
+
+记忆的拥有者是 user 或 agent。Agent 执行时只能注入三类 active 记忆：自己拥有的、当前 Thread 用户拥有的，以及 `memory_grants` 授给该 Agent 或该用户的。没有授权时，看不到其他 Agent 的私有记忆。`read` 不能追加版本，`write` 可以。版本表拒绝更新和删除。内容不变时不新增版本。归档和 tombstone 退出上下文和检索。上下文快照的 `memory_refs` 记录实际注入的记忆 ID。全文检索复用同一条可见性条件。

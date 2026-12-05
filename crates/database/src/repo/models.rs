@@ -433,6 +433,27 @@ fn map_profile(row: &sqlx::sqlite::SqliteRow) -> Result<ModelProfileRecord, DbEr
     })
 }
 
+pub async fn latest_snapshot(
+    db: &Database,
+    run_id: Uuid,
+) -> Result<Option<SnapshotRecord>, AppError> {
+    let row = sqlx::query(
+        "SELECT id, agent_run_id, revision, builder_version, prompt_hash, context_manifest_json,
+                model_parameters_json, token_count, content_hash, created_at
+         FROM context_snapshots
+         WHERE agent_run_id = ?1
+         ORDER BY revision DESC
+         LIMIT 1",
+    )
+    .bind(run_id.to_string())
+    .fetch_optional(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    row.map(|row| map_snapshot(&row))
+        .transpose()
+        .map_err(AppError::from)
+}
+
 fn map_snapshot(row: &sqlx::sqlite::SqliteRow) -> Result<SnapshotRecord, DbError> {
     Ok(SnapshotRecord {
         id: row_uuid(row, "id")?,

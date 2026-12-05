@@ -5,13 +5,14 @@ use sqlx::Row;
 
 use personal_agent_common::{now_ms, AgentStatus, AppError, Clock, RunStatus, Uuid, WaitReason};
 use personal_agent_database::repo::{
-    create_task, ensure_builtin_tools, ensure_defaults, get_agent, get_model_profile_by_name,
-    insert_agent, insert_message, insert_model_request, insert_run, insert_snapshot, insert_thread,
-    insert_tool, list_agent_messages, list_messages, list_running_tasks, list_runs,
-    list_runs_for_task, list_threads, list_tool_calls, recover_incomplete_runs, set_agent_status,
-    transition_run, transition_step, transition_task, NewAgent, NewMessage, NewModelRequest,
-    NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread, NewTool, SeedDefaults, Transition,
-    DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
+    append_memory_for_viewer, create_task, ensure_builtin_tools, ensure_defaults, get_agent,
+    get_model_profile_by_name, grant_memory, insert_agent, insert_message, insert_model_request,
+    insert_run, insert_snapshot, insert_thread, insert_tool, list_agent_messages, list_messages,
+    list_running_tasks, list_runs, list_runs_for_task, list_threads, list_tool_calls,
+    list_visible_memories, recover_incomplete_runs, save_memory, set_agent_status,
+    set_memory_status, transition_run, transition_step, transition_task, MemoryViewer, NewAgent,
+    NewMemory, NewMessage, NewModelRequest, NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread,
+    NewTool, SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
 };
 use personal_agent_database::{Database, DatabaseSettings};
 use personal_agent_model::{
@@ -2020,5 +2021,142 @@ async fn unknown_delegation_is_not_retried() {
     assert_eq!(bus.len(), 1);
     assert_eq!(bus[0].status, "pending");
     assert_eq!(bus[0].message_type, "delegation");
+    shutdown(db, path).await;
+}
+
+fn memory_draft(owner: Uuid, title: &str, content: &str) -> NewMemory {
+    NewMemory {
+        owner_type: "agent".into(),
+        owner_id: owner.to_string(),
+        category: "fact".into(),
+        title: title.into(),
+        content: content.into(),
+        importance: 2,
+        source_type: "user".into(),
+        source_ref: None,
+        now_ms: 1_700_000_000_000,
+    }
+}
+
+#[tokio::test]
+async fn private_memory_is_injected_only_for_the_owner_until_granted() {
+    let (db, path) = setup().await;
+    let specialist = seed(&db, 32_000).await;
+    let router = named_agent(&db, "总控", "router").await;
+    save_memory(&db, memory_draft(specialist, "代号", "机密记忆编号"))
+        .await
+        .unwrap();
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = fixed_runtime(db.clone(), provider.clone());
+    let specialist_thread = thread(&db, specialist).await;
+    say(&runtime, specialist_thread, "你好").await;
+    assert!(request_text(&provider.calls()[0]).contains("机密记忆编号"));
+    let router_thread = thread(&db, router).await;
+    say(&runtime, router_thread, "你好").await;
+    assert!(provider.calls()[1..]
+        .iter()
+        .all(|request| !request_text(request).contains("机密记忆编号")));
+    let memory_id = list_visible_memories(
+        &db,
+        &MemoryViewer {
+            agent_id: Some(specialist),
+            user_id: None,
+        },
+        10,
+    )
+    .await
+    .unwrap()[0]
+        .id;
+    grant_memory(&db, memory_id, "agent", &router.to_string(), "read", 20)
+        .await
+        .unwrap();
+    say(&runtime, router_thread, "再次").await;
+    assert!(request_text(provider.calls().last().unwrap()).contains("机密记忆编号"));
+    set_memory_status(&db, memory_id, "archived", 21)
+        .await
+        .unwrap();
+    say(&runtime, specialist_thread, "之后").await;
+    assert!(!request_text(provider.calls().last().unwrap()).contains("机密记忆编号"));
+
+    let user_thread = insert_thread(
+        &db,
+        NewThread {
+            owner_agent_id: specialist,
+            user_id: Some("u1".into()),
+            title: String::new(),
+            visibility: "private".into(),
+            metadata_json: "{}".into(),
+            now_ms: 1_700_000_000_000,
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    save_memory(
+        &db,
+        NewMemory {
+            owner_type: "user".into(),
+            owner_id: "u1".into(),
+            category: "fact".into(),
+            title: "暗号".into(),
+            content: "用户暗号甲乙丙".into(),
+            importance: 3,
+            source_type: "user".into(),
+            source_ref: None,
+            now_ms: 30,
+        },
+    )
+    .await
+    .unwrap();
+    say(&runtime, user_thread, "用户问题").await;
+    assert!(request_text(provider.calls().last().unwrap()).contains("用户暗号甲乙丙"));
+    say(&runtime, specialist_thread, "没有用户").await;
+    assert!(!request_text(provider.calls().last().unwrap()).contains("用户暗号甲乙丙"));
+    let denied = append_memory_for_viewer(
+        &db,
+        &MemoryViewer {
+            agent_id: Some(router),
+            user_id: None,
+        },
+        memory_id,
+        "越权".into(),
+        "agent".into(),
+        None,
+        40,
+    )
+    .await;
+    assert!(denied.is_err());
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn remember_tool_writes_agent_memory_without_exposing_it() {
+    let (db, path) = setup().await;
+    let specialist = seed(&db, 32_000).await;
+    let other = named_agent(&db, "旁观", "specialist").await;
+    ensure_builtin_tools(&db, 1, "auto").await.unwrap();
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = fixed_runtime(db.clone(), provider.clone());
+    let specialist_thread = thread(&db, specialist).await;
+    let outcome = say(
+        &runtime,
+        specialist_thread,
+        "/tool remember 喜好 喜欢喝红茶",
+    )
+    .await;
+    assert_eq!(outcome.run.status, RunStatus::Succeeded);
+    say(&runtime, specialist_thread, "还记得吗").await;
+    assert!(request_text(provider.calls().last().unwrap()).contains("喜欢喝红茶"));
+    let hidden = list_visible_memories(
+        &db,
+        &MemoryViewer {
+            agent_id: Some(other),
+            user_id: None,
+        },
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(hidden.iter().all(|memory| memory.content != "喜欢喝红茶"));
     shutdown(db, path).await;
 }

@@ -108,7 +108,7 @@ impl ModelProvider for MockProvider {
     }
 }
 
-/// `/tool echo 文本`、`/tool clock`、`/tool delegate 名字 指令` 或 `/tool 其他名称` 让 Mock 返回工具调用。
+/// `/tool echo 文本`、`/tool clock`、`/tool delegate 名字 指令`、`/tool remember 标题 内容` 或 `/tool 其他名称` 让 Mock 返回工具调用。
 /// 这是测试替身，不是用户协议。同一条用户消息之后如果已经有 tool 消息，则返回文本。
 fn scripted_tool_response(request: &ModelRequest) -> Option<ModelResponse> {
     let last_user = request
@@ -134,6 +134,20 @@ fn scripted_tool_response(request: &ModelRequest) -> Option<ModelResponse> {
             serde_json::json!({
                 "agent_name": name,
                 "instruction": instruction,
+            })
+            .to_string(),
+        )
+    } else if let Some(rest) = rest.strip_prefix("remember ") {
+        let (title, content) = rest.split_once(' ')?;
+        if title.is_empty() || content.is_empty() {
+            return None;
+        }
+        (
+            "remember",
+            serde_json::json!({
+                "title": title,
+                "content": content,
+                "scope": "agent",
             })
             .to_string(),
         )

@@ -1,12 +1,14 @@
 use personal_agent_common::{new_id, AgentStatus, RunStatus, Uuid};
 
 use crate::repo::{
-    archive_thread, create_task, ensure_builtin_tools, ensure_defaults, fts_match_query, get_agent,
-    get_run, get_thread, insert_agent, insert_agent_message, insert_agent_version, insert_message,
-    insert_model_request, insert_run, insert_snapshot, insert_thread, insert_tool_call,
-    list_agent_messages, list_agent_versions, list_messages, list_tool_calls, list_transitions,
-    recover_incomplete_runs, search_messages, set_agent_status, settle_model_request,
-    transition_run, AgentProfilePatch, ModelSettlement, NewAgent, NewAgentMessage, NewAgentVersion,
+    append_memory, append_memory_for_viewer, archive_thread, create_task, ensure_builtin_tools,
+    ensure_defaults, fts_match_query, get_agent, get_run, get_thread, grant_memory, insert_agent,
+    insert_agent_message, insert_agent_version, insert_message, insert_model_request, insert_run,
+    insert_snapshot, insert_thread, insert_tool_call, list_agent_messages, list_agent_versions,
+    list_messages, list_tool_calls, list_transitions, list_visible_memories,
+    recover_incomplete_runs, save_memory, search_messages, search_visible_memories,
+    set_agent_status, set_memory_status, settle_model_request, transition_run, AgentProfilePatch,
+    MemoryViewer, ModelSettlement, NewAgent, NewAgentMessage, NewAgentVersion, NewMemory,
     NewMessage, NewModelRequest, NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread, NewToolCall,
     SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
 };
@@ -957,5 +959,145 @@ async fn agent_messages_keep_idempotency_and_participant_scope() {
     assert_eq!(visible[0].id, message.id);
     let hidden = list_agent_messages(&db, other.id, 10, 0).await.unwrap();
     assert!(hidden.is_empty());
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn memory_versions_are_immutable_and_private_until_granted() {
+    let (db, path) = setup().await;
+    let owner = insert_agent(&db, sample_agent("记忆甲", 1)).await.unwrap();
+    let other = insert_agent(&db, sample_agent("记忆乙", 2)).await.unwrap();
+    let created = save_memory(
+        &db,
+        NewMemory {
+            owner_type: "agent".into(),
+            owner_id: owner.id.to_string(),
+            category: "fact".into(),
+            title: "代号".into(),
+            content: "机密记忆编号".into(),
+            importance: 1,
+            source_type: "user".into(),
+            source_ref: None,
+            now_ms: 10,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(created.created);
+    assert_eq!(created.memory.version, 1);
+    let same = save_memory(
+        &db,
+        NewMemory {
+            owner_type: "agent".into(),
+            owner_id: owner.id.to_string(),
+            category: "fact".into(),
+            title: "代号".into(),
+            content: "机密记忆编号".into(),
+            importance: 1,
+            source_type: "user".into(),
+            source_ref: None,
+            now_ms: 11,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!same.changed);
+    assert_eq!(same.memory.version, 1);
+    let next = append_memory(
+        &db,
+        created.memory.id,
+        "新的机密记忆".into(),
+        "user".into(),
+        None,
+        12,
+    )
+    .await
+    .unwrap();
+    assert!(next.changed);
+    assert_eq!(next.memory.version, 2);
+    assert!(
+        exec(&db, "UPDATE memory_versions SET content = '改写'".into())
+            .await
+            .is_err()
+    );
+    let owner_view = MemoryViewer {
+        agent_id: Some(owner.id),
+        user_id: None,
+    };
+    let other_view = MemoryViewer {
+        agent_id: Some(other.id),
+        user_id: None,
+    };
+    let found = search_visible_memories(&db, &owner_view, "机密记忆", 10)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].content, "新的机密记忆");
+    assert!(search_visible_memories(&db, &other_view, "机密记忆", 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let read = grant_memory(
+        &db,
+        created.memory.id,
+        "agent",
+        &other.id.to_string(),
+        "read",
+        13,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        search_visible_memories(&db, &other_view, "机密记忆", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let denied = append_memory_for_viewer(
+        &db,
+        &other_view,
+        created.memory.id,
+        "越权修改".into(),
+        "agent".into(),
+        None,
+        14,
+    )
+    .await
+    .expect_err("读取授权不能修改");
+    assert!(matches!(
+        denied,
+        personal_agent_common::AppError::Permission { .. }
+    ));
+    grant_memory(
+        &db,
+        created.memory.id,
+        "agent",
+        &other.id.to_string(),
+        "write",
+        15,
+    )
+    .await
+    .unwrap();
+    let updated = append_memory_for_viewer(
+        &db,
+        &other_view,
+        created.memory.id,
+        "授权后的内容".into(),
+        "agent".into(),
+        None,
+        16,
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.memory.version, 3);
+    set_memory_status(&db, created.memory.id, "archived", 17)
+        .await
+        .unwrap();
+    assert!(list_visible_memories(&db, &owner_view, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    let _ = read;
     shutdown(db, path).await;
 }

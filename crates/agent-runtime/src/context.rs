@@ -12,6 +12,13 @@ pub struct HistoryItem {
 }
 
 #[derive(Debug, Clone)]
+pub struct MemorySnippet {
+    pub id: Uuid,
+    pub title: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct BuiltContext {
     pub turns: Vec<ChatTurn>,
     pub manifest_json: String,
@@ -24,6 +31,7 @@ pub struct BuiltContext {
 pub fn build_context(
     system_prompt: &str,
     history: &[HistoryItem],
+    memories: &[MemorySnippet],
     max_context_tokens: i64,
     output_reserve_tokens: i64,
 ) -> Result<BuiltContext, AppError> {
@@ -33,22 +41,33 @@ pub fn build_context(
         });
     }
     let budget = (max_context_tokens - output_reserve_tokens).max(1);
-    let system_tokens = estimate(system_prompt);
+    let mut selected_memories = memories.to_vec();
+    let mut omitted_memories = Vec::new();
     let mut selected = history.to_vec();
     let mut omitted = Vec::new();
-    while selected.len() > 1 && system_tokens + estimate_items(&selected) > budget {
+    while !selected_memories.is_empty()
+        && context_tokens(system_prompt, &selected_memories, &selected) > budget
+    {
+        if let Some(removed) = selected_memories.pop() {
+            omitted_memories.push(removed.id);
+        }
+    }
+    while selected.len() > 1
+        && context_tokens(system_prompt, &selected_memories, &selected) > budget
+    {
         let removed = selected.remove(0);
         omitted.push(removed.id);
     }
-    if system_tokens + estimate_items(&selected) > budget {
+    if context_tokens(system_prompt, &selected_memories, &selected) > budget {
         return Err(AppError::Validation {
             message: "当前消息加上系统提示后仍然超过模型上下文预算".into(),
         });
     }
-    let mut rendered = format!("[system]\n{system_prompt}\n");
+    let system = render_system(system_prompt, &selected_memories);
+    let mut rendered = format!("[system]\n{system}\n");
     let mut turns = vec![ChatTurn {
         role: "system".into(),
-        content: system_prompt.to_string(),
+        content: system,
     }];
     for item in &selected {
         rendered.push_str(&format!("[{}]\n{}\n", item.role, item.content));
@@ -59,13 +78,14 @@ pub fn build_context(
     }
     let prompt_hash = sha256_hex(system_prompt.as_bytes());
     let content_hash = sha256_hex(rendered.as_bytes());
-    let token_count = system_tokens + estimate_items(&selected);
+    let token_count = context_tokens(system_prompt, &selected_memories, &selected);
     let manifest_json = json!({
         "builder_version": BUILDER_VERSION,
         "prompt_hash": prompt_hash,
         "message_ids": selected.iter().map(|item| item.id).collect::<Vec<_>>(),
         "omitted_message_ids": &omitted,
-        "memory_refs": [],
+        "memory_refs": selected_memories.iter().map(|item| item.id).collect::<Vec<_>>(),
+        "omitted_memory_ids": omitted_memories,
         "untrusted_sources": [],
     })
     .to_string();
@@ -77,6 +97,21 @@ pub fn build_context(
         token_count,
         omitted_ids: omitted,
     })
+}
+
+fn render_system(prompt: &str, memories: &[MemorySnippet]) -> String {
+    if memories.is_empty() {
+        return prompt.to_string();
+    }
+    let mut text = format!("{prompt}\n\n[memory]\n");
+    for memory in memories {
+        text.push_str(&format!("- {}: {}\n", memory.title, memory.content));
+    }
+    text
+}
+
+fn context_tokens(prompt: &str, memories: &[MemorySnippet], history: &[HistoryItem]) -> i64 {
+    estimate(&render_system(prompt, memories)) + estimate_items(history)
 }
 
 fn estimate(text: &str) -> i64 {
@@ -112,7 +147,7 @@ mod tests {
             item("最新的问题"),
         ];
         let latest = history[2].id;
-        let built = build_context("系统", &history, 80, 10).unwrap();
+        let built = build_context("系统", &history, &[], 80, 10).unwrap();
         assert_eq!(built.turns.last().unwrap().content, "最新的问题");
         assert!(built.omitted_ids.contains(&history[0].id));
         assert!(built.manifest_json.contains(&latest.to_string()));
@@ -122,7 +157,29 @@ mod tests {
     #[test]
     fn rejects_a_single_message_that_cannot_fit() {
         let history = vec![item(&"超长".repeat(500))];
-        let error = build_context("系统提示也很长".repeat(20).as_str(), &history, 30, 10);
+        let error = build_context("系统提示也很长".repeat(20).as_str(), &history, &[], 30, 10);
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn includes_visible_memory_and_drops_it_before_the_latest_message() {
+        let history = vec![item("最新的问题")];
+        let memory = MemorySnippet {
+            id: Uuid::now_v7(),
+            title: "偏好".into(),
+            content: "喜欢红茶".into(),
+        };
+        let built = build_context("系统", &history, std::slice::from_ref(&memory), 200, 8).unwrap();
+        assert!(built.turns[0].content.contains("喜欢红茶"));
+        assert!(built.manifest_json.contains(&memory.id.to_string()));
+        let huge = MemorySnippet {
+            id: Uuid::now_v7(),
+            title: "长记忆".into(),
+            content: "很长".repeat(200),
+        };
+        let tight = build_context("系统", &history, std::slice::from_ref(&huge), 40, 8).unwrap();
+        assert!(!tight.turns[0].content.contains("很长"));
+        assert!(tight.manifest_json.contains(&huge.id.to_string()));
+        assert_eq!(tight.turns.last().unwrap().content, "最新的问题");
     }
 }

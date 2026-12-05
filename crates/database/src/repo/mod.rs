@@ -1,5 +1,6 @@
 mod agents;
 mod collaboration;
+mod memories;
 mod messages;
 mod models;
 mod runs;
@@ -10,6 +11,7 @@ mod util;
 
 pub use agents::*;
 pub use collaboration::*;
+pub use memories::*;
 pub use messages::*;
 pub use models::*;
 pub use runs::*;
