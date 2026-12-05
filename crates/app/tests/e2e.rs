@@ -1841,3 +1841,271 @@ async fn event_webhook_and_schedule_run_without_a_model_key() {
     );
     db.close().await;
 }
+
+async fn read_worker_addr(path: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            let text = text.trim().to_string();
+            if !text.is_empty() {
+                return text;
+            }
+        }
+        if Instant::now() > deadline {
+            panic!("没有读到 Worker 地址：{}", path.display());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn connect_worker(
+    addr: &str,
+    pairing_code: &str,
+) -> (
+    tokio::sync::mpsc::Sender<personal_agent::grpc::worker_pb::WorkerFrame>,
+    tonic::Streaming<personal_agent::grpc::worker_pb::ServerFrame>,
+    String,
+) {
+    use personal_agent::grpc::worker_pb::worker_frame::Body;
+    use personal_agent::grpc::worker_pb::worker_service_client::WorkerServiceClient;
+    use personal_agent::grpc::worker_pb::{server_frame, Hello, ServerFrame, WorkerFrame};
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let mut client = WorkerServiceClient::connect(format!("http://{addr}"))
+        .await
+        .expect("连接 Worker gRPC 失败");
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let pending = client.attach(ReceiverStream::new(rx));
+    let hello = WorkerFrame {
+        body: Some(Body::Hello(Hello {
+            pairing_code: pairing_code.to_string(),
+            worker_id: String::new(),
+            credential: String::new(),
+            name: "desk".into(),
+            platform: "test".into(),
+            version: "0".into(),
+            capabilities: vec!["local_echo".into()],
+        })),
+    };
+    let (sent, connected) = tokio::join!(tx.send(hello), pending);
+    sent.expect("发送 Hello 失败");
+    let mut inbound = connected.expect("Worker 没有接受连接").into_inner();
+    let ack = inbound
+        .message()
+        .await
+        .expect("读取注册回执失败")
+        .expect("连接被关闭");
+    let credential = match ack.body {
+        Some(server_frame::Body::RegisterAck(ack)) => ack.credential,
+        other => panic!("第一帧应是注册回执：{other:?}"),
+    };
+    assert!(!credential.is_empty());
+    let _ = ServerFrame::default();
+    (tx, inbound, credential)
+}
+
+async fn next_dispatch(
+    inbound: &mut tonic::Streaming<personal_agent::grpc::worker_pb::ServerFrame>,
+) -> personal_agent::grpc::worker_pb::JobDispatch {
+    use personal_agent::grpc::worker_pb::server_frame::Body;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remaining, inbound.message())
+            .await
+            .expect("等待任务派发超时")
+            .expect("读取任务帧失败")
+            .expect("Worker 连接已关闭");
+        if let Some(Body::JobDispatch(job)) = frame.body {
+            return job;
+        }
+        if Instant::now() > deadline {
+            panic!("没有收到任务派发");
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_worker_executes_a_tool_without_a_model_key() {
+    use personal_agent::grpc::worker_pb::worker_frame::Body;
+    use personal_agent::grpc::worker_pb::{JobResult, JobStarted, WorkerFrame};
+
+    let addr_path = std::env::temp_dir().join(format!("pa-worker-{}.addr", new_id()));
+    let addr_string = addr_path.to_string_lossy().to_string();
+    let server = Server::spawn_configured(0, false, &[("PA_WORKER_ADDR_FILE", &addr_string)]);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let addr = read_worker_addr(&addr_path).await;
+    let (status, agent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({"name": "本地", "system_prompt": "只回答用户。"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}\n{}", server.logs());
+    let (status, thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({"agent_id": agent["id"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let (status, pairing, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/worker-pairings"),
+        Some(json!({"name": "desk"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pairing}\n{}", server.logs());
+    let code = pairing["code"].as_str().unwrap().to_string();
+    let (tx, mut inbound, credential) = connect_worker(&addr, &code).await;
+    assert!(!server.logs().contains(&code));
+    assert!(!server.logs().contains(&credential));
+
+    let thread_id = thread["id"].as_str().unwrap();
+    let (status, waiting, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({"content": "/tool local_echo hello"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{waiting}\n{}", server.logs());
+    assert_eq!(waiting["run"]["status"], "waiting");
+    assert_eq!(waiting["run"]["wait_reason"], "worker");
+    let run_id = waiting["run"]["id"].as_str().unwrap().to_string();
+    let job = next_dispatch(&mut inbound).await;
+    assert_eq!(job.tool_name, "local_echo");
+    tx.send(WorkerFrame {
+        body: Some(Body::JobStarted(JobStarted {
+            job_id: job.job_id.clone(),
+        })),
+    })
+    .await
+    .unwrap();
+    tx.send(WorkerFrame {
+        body: Some(Body::JobResult(JobResult {
+            job_id: job.job_id,
+            result_json: r#"{"text":"hello"}"#.into(),
+        })),
+    })
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, run, _) = send(&client, "GET", &format!("{base}/runs/{run_id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{run}\n{}", server.logs());
+        if run["status"] == "succeeded" {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("Worker 完成后 Run 没有成功：{run}\n{}", server.logs());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let (status, messages, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/threads/{thread_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{messages}");
+    assert!(
+        messages.to_string().contains("hello"),
+        "结果应回到对话：{messages}"
+    );
+    drop(tx);
+    drop(inbound);
+    let _ = fs::remove_file(&addr_path);
+}
+
+#[tokio::test]
+async fn started_worker_job_becomes_unknown_when_the_stream_drops() {
+    use personal_agent::grpc::worker_pb::worker_frame::Body;
+    use personal_agent::grpc::worker_pb::{JobStarted, WorkerFrame};
+
+    let addr_path = std::env::temp_dir().join(format!("pa-worker-{}.addr", new_id()));
+    let addr_string = addr_path.to_string_lossy().to_string();
+    let server = Server::spawn_configured(0, false, &[("PA_WORKER_ADDR_FILE", &addr_string)]);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let addr = read_worker_addr(&addr_path).await;
+    let (status, agent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({"name": "断线", "system_prompt": "只回答用户。"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}\n{}", server.logs());
+    let (status, thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({"agent_id": agent["id"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let (status, pairing, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/worker-pairings"),
+        Some(json!({"name": "desk"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pairing}\n{}", server.logs());
+    let code = pairing["code"].as_str().unwrap();
+    let (tx, mut inbound, _) = connect_worker(&addr, code).await;
+    let thread_id = thread["id"].as_str().unwrap();
+    let (status, waiting, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({"content": "/tool local_echo side-effect"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{waiting}\n{}", server.logs());
+    let run_id = waiting["run"]["id"].as_str().unwrap().to_string();
+    let job = next_dispatch(&mut inbound).await;
+    tx.send(WorkerFrame {
+        body: Some(Body::JobStarted(JobStarted { job_id: job.job_id })),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(tx);
+    drop(inbound);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, run, _) = send(&client, "GET", &format!("{base}/runs/{run_id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{run}\n{}", server.logs());
+        if run["status"] == "unknown" {
+            let (status, calls, _) = send(
+                &client,
+                "GET",
+                &format!("{base}/runs/{run_id}/tool-calls"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{calls}");
+            assert!(
+                calls.to_string().contains("unknown"),
+                "已开始的工具应标为 unknown：{calls}"
+            );
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!("断线后 Run 没有进入 unknown：{run}\n{}", server.logs());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let _ = fs::remove_file(&addr_path);
+}

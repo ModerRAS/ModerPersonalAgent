@@ -1,12 +1,12 @@
 # Personal Agent
 
-用户自己控制的个人智能体运行平台。Cloud Brain 负责 Agent、对话、模型和持久化，Local Worker 以后负责访问本机资源。
+用户自己控制的个人智能体运行平台。Cloud Brain 负责 Agent、对话、模型和持久化。Local Worker 主动连上 Cloud Brain，执行云端碰不到的本机工具。
 
-当前仓库是 V0.1 工程基线：一个 Rust 模块化单体，已经能创建 Agent、保存对话、用 Mock 模型完成执行，并在进程重启后保留历史。工具循环、任务、审批恢复、多 Agent 委派、记忆授权、反思、事件入口和调度已经接入。Worker 和 Web 界面还没有接入。
+当前仓库是 V0.1 工程基线：一个 Rust 模块化单体，已经能创建 Agent、保存对话、用 Mock 模型完成执行，并在进程重启后保留历史。工具循环、任务、审批恢复、多 Agent 委派、记忆授权、反思、事件入口、调度，以及环回地址上的 Local Worker 已经接入。登录和 Web 界面还没有接入。
 
 ## 技术栈
 
-Rust、Tokio、Axum、SQLite WAL、SQLx。模型调用走统一网关，测试使用 Mock，不需要 API Key。
+Rust、Tokio、Axum、Tonic、SQLite WAL、SQLx。模型调用走统一网关，测试使用 Mock，不需要 API Key。编译 Worker 的 protobuf 需要本机有 `protoc`。
 
 ## 开发
 

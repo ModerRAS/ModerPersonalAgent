@@ -11,6 +11,7 @@ mod reflection;
 mod schedule;
 mod tasks;
 mod tools;
+mod workers;
 
 #[cfg(test)]
 mod tests;
@@ -45,6 +46,7 @@ pub use events::{EventIngestView, EventSpec, SubscriptionSpec, TriggerSpec, Webh
 pub use reflection::ReflectionView;
 pub use schedule::{ScheduleSpec, ScheduleView};
 pub use tasks::{TaskSpec, TaskStepSpec, TaskView};
+pub use workers::{PairingView, WorkerHello, WorkerJobView, WorkerSession};
 
 use gate::Gate;
 use tools::{ToolGateway, ToolHalt, ToolRequest};
@@ -71,6 +73,8 @@ pub struct RuntimeConfig {
     pub reflection_policy: String,
     pub max_event_payload_bytes: usize,
     pub event_dedup_window_ms: i64,
+    pub worker_offline_timeout_ms: i64,
+    pub worker_job_lease_ms: i64,
 }
 
 impl Default for RuntimeConfig {
@@ -95,6 +99,8 @@ impl Default for RuntimeConfig {
             reflection_policy: "manual".into(),
             max_event_payload_bytes: 1_048_576,
             event_dedup_window_ms: 86_400_000,
+            worker_offline_timeout_ms: 45_000,
+            worker_job_lease_ms: 60_000,
         }
     }
 }
@@ -128,6 +134,7 @@ pub struct AgentRuntime {
     config: RuntimeConfig,
     gate: Arc<Gate>,
     tools: ToolGateway,
+    job_notify: Arc<tokio::sync::Notify>,
 }
 
 impl AgentRuntime {
@@ -142,7 +149,8 @@ impl AgentRuntime {
             config.soft_limit,
             config.per_agent_limit,
         ));
-        let tools = ToolGateway::new(db.clone(), clock.clone());
+        let job_notify = Arc::new(tokio::sync::Notify::new());
+        let tools = ToolGateway::new(db.clone(), clock.clone(), Arc::clone(&job_notify));
         Self {
             db,
             provider,
@@ -150,6 +158,7 @@ impl AgentRuntime {
             config,
             gate,
             tools,
+            job_notify,
         }
     }
 
@@ -828,7 +837,13 @@ impl AgentRuntime {
                 to: halt.status,
                 reason: halt.message.clone(),
                 now_ms,
-                wait_reason: (halt.status == RunStatus::Waiting).then_some(WaitReason::Approval),
+                wait_reason: match halt.status {
+                    RunStatus::Waiting if halt.code == "WORKER_REQUIRED" => {
+                        Some(WaitReason::Worker)
+                    }
+                    RunStatus::Waiting => Some(WaitReason::Approval),
+                    _ => None,
+                },
                 error_json: Some(json!({ "code": halt.code, "message": halt.message }).to_string()),
                 result_json: None,
             },
@@ -866,7 +881,7 @@ impl AgentRuntime {
             },
         )
         .await?;
-        if call.status != "awaiting_approval" {
+        if call.status != "awaiting_approval" && call.status != "pending" {
             self.record_tool_result(run, call, now_ms).await?;
         }
         Ok(())

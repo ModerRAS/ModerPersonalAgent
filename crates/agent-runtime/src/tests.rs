@@ -8,14 +8,15 @@ use personal_agent_common::{
 };
 use personal_agent_database::repo::{
     append_memory_for_viewer, create_task, ensure_builtin_tools, ensure_defaults, get_agent,
-    get_model_profile_by_name, grant_memory, insert_agent, insert_message, insert_model_request,
-    insert_run, insert_snapshot, insert_thread, insert_tool, latest_snapshot, list_agent_messages,
-    list_messages, list_reflections, list_running_tasks, list_runs, list_runs_for_task,
-    list_threads, list_tool_calls, list_visible_memories, recover_incomplete_runs,
-    reserve_reflection, save_memory, set_agent_status, set_memory_status, transition_run,
-    transition_step, transition_task, MemoryViewer, NewAgent, NewMemory, NewMessage,
-    NewModelRequest, NewReflection, NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread, NewTool,
-    SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
+    get_model_profile_by_name, get_run, get_worker, get_worker_job, grant_memory, insert_agent,
+    insert_message, insert_model_request, insert_run, insert_snapshot, insert_thread, insert_tool,
+    latest_snapshot, list_agent_messages, list_jobs_for_worker, list_messages, list_reflections,
+    list_running_tasks, list_runs, list_runs_for_task, list_threads, list_tool_calls,
+    list_visible_memories, recover_incomplete_runs, reserve_reflection, save_memory,
+    set_agent_status, set_memory_status, transition_run, transition_step, transition_task,
+    MemoryViewer, NewAgent, NewMemory, NewMessage, NewModelRequest, NewReflection, NewRun,
+    NewSnapshot, NewTask, NewTaskStep, NewThread, NewTool, SeedDefaults, Transition,
+    DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
 };
 use personal_agent_database::{Database, DatabaseSettings};
 use personal_agent_model::{
@@ -25,7 +26,7 @@ use tokio::sync::Notify;
 
 use crate::{
     AgentRuntime, DelegationSpec, EventSpec, HandleMessage, RuntimeConfig, ScheduleSpec,
-    SubscriptionSpec, TaskSpec, TaskStepSpec, TriggerSpec, WebhookRequest,
+    SubscriptionSpec, TaskSpec, TaskStepSpec, TriggerSpec, WebhookRequest, WorkerHello,
 };
 
 struct ScriptClock {
@@ -2785,5 +2786,185 @@ async fn scheduler_respects_skip_fire_once_and_fire_all() {
     .unwrap();
     assert_eq!(engine.tick_schedules().await.unwrap(), 1);
     assert!(provider.calls().len() >= 4);
+    shutdown(db, path).await;
+}
+
+fn worker_message(thread_id: Uuid, content: &str) -> HandleMessage {
+    HandleMessage {
+        thread_id,
+        content: content.into(),
+        on_delta: None,
+        task_id: None,
+        task_step_id: None,
+    }
+}
+
+fn worker_hello(pairing_code: &str, worker_id: &str, credential: &str) -> WorkerHello {
+    WorkerHello {
+        pairing_code: pairing_code.into(),
+        worker_id: worker_id.into(),
+        credential: credential.into(),
+        name: "desk".into(),
+        platform: "test".into(),
+        version: "0".into(),
+        capabilities: vec!["local_echo".into()],
+    }
+}
+
+#[tokio::test]
+async fn local_worker_runs_a_tool_then_replays_and_marks_a_started_job_unknown() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, now_ms(), "auto").await.unwrap();
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let pairing = engine.create_worker_pairing("desk").await.unwrap();
+    let invalid = engine
+        .accept_worker_hello(worker_hello("not-a-code", "", ""))
+        .await
+        .unwrap_err();
+    let invalid = invalid.to_string();
+    assert!(invalid.contains("配对码"));
+    assert!(!invalid.contains(&pairing.code));
+
+    let session = engine
+        .accept_worker_hello(worker_hello(&pairing.code, "", ""))
+        .await
+        .unwrap();
+    assert!(!session.credential.is_empty());
+    let reused = engine
+        .accept_worker_hello(worker_hello(&pairing.code, "", ""))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!reused.contains(&pairing.code));
+    assert!(!reused.contains(&session.credential));
+    let bad_credential = engine
+        .accept_worker_hello(worker_hello(
+            "",
+            &session.worker_id.to_string(),
+            "wrong-token",
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(bad_credential.contains("凭据无效"));
+    assert!(!bad_credential.contains("wrong-token"));
+    assert!(!bad_credential.contains(&session.credential));
+
+    let waiting = engine
+        .handle_user_message(worker_message(thread_id, "/tool local_echo hello"))
+        .await
+        .unwrap();
+    assert_eq!(waiting.run.status, RunStatus::Waiting);
+    assert_eq!(waiting.run.wait_reason, Some(WaitReason::Worker));
+    let jobs = engine.claim_worker_jobs(session.worker_id).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].tool_name, "local_echo");
+    assert!(jobs[0].arguments_json.contains("hello"));
+    engine
+        .note_worker_job(session.worker_id, jobs[0].id, true)
+        .await
+        .unwrap();
+    let done = engine
+        .complete_worker_job(session.worker_id, jobs[0].id, r#"{"text":"hello"}"#)
+        .await
+        .unwrap();
+    assert_eq!(done.run.status, RunStatus::Succeeded, "{done:?}");
+    assert!(done.assistant_message.unwrap().content.contains("tool-ok"));
+
+    let replayed = engine
+        .handle_user_message(worker_message(thread_id, "/tool local_echo hello"))
+        .await
+        .unwrap();
+    assert_eq!(replayed.run.status, RunStatus::Succeeded);
+    assert_eq!(
+        list_jobs_for_worker(&db, session.worker_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let interrupted = engine
+        .handle_user_message(worker_message(thread_id, "/tool local_echo other"))
+        .await
+        .unwrap();
+    let claimed = engine.claim_worker_jobs(session.worker_id).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    engine
+        .note_worker_job(session.worker_id, claimed[0].id, true)
+        .await
+        .unwrap();
+    engine.worker_disconnected(session.worker_id).await.unwrap();
+    let unknown = get_run(&db, interrupted.run.id).await.unwrap();
+    assert_eq!(unknown.status, RunStatus::Unknown);
+    let calls = list_tool_calls(&db, unknown.id).await.unwrap();
+    assert_eq!(calls[0].status, "unknown");
+    let job = get_worker_job(&db, claimed[0].id).await.unwrap();
+    assert_eq!(job.status, "unknown");
+
+    let back = engine
+        .accept_worker_hello(worker_hello(
+            "",
+            &session.worker_id.to_string(),
+            &session.credential,
+        ))
+        .await
+        .unwrap();
+    assert!(back.credential.is_empty());
+    assert!(engine
+        .claim_worker_jobs(back.worker_id)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let queued = engine
+        .handle_user_message(worker_message(thread_id, "/tool local_echo third"))
+        .await
+        .unwrap();
+    assert_eq!(queued.run.status, RunStatus::Waiting);
+    let fresh = engine.claim_worker_jobs(back.worker_id).await.unwrap();
+    assert_eq!(fresh.len(), 1);
+    engine.worker_disconnected(back.worker_id).await.unwrap();
+    let still_waiting = get_run(&db, queued.run.id).await.unwrap();
+    assert_eq!(still_waiting.status, RunStatus::Waiting);
+    assert_eq!(
+        get_worker_job(&db, fresh[0].id).await.unwrap().status,
+        "queued"
+    );
+    let worker = get_worker(&db, back.worker_id).await.unwrap();
+    assert_eq!(worker.status, "offline");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn stale_worker_heartbeat_marks_the_worker_offline() {
+    let (db, path) = setup().await;
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        RuntimeConfig {
+            worker_offline_timeout_ms: 1,
+            ..config()
+        },
+    );
+    let pairing = engine.create_worker_pairing("desk").await.unwrap();
+    let session = engine
+        .accept_worker_hello(worker_hello(&pairing.code, "", ""))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(engine.reconcile_workers().await.unwrap(), 1);
+    assert_eq!(
+        get_worker(&db, session.worker_id).await.unwrap().status,
+        "offline"
+    );
     shutdown(db, path).await;
 }

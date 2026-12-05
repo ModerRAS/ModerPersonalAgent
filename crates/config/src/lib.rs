@@ -102,6 +102,7 @@ pub struct RunBudgetConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct WorkerConfig {
+    pub grpc_bind: String,
     pub heartbeat_interval_seconds: u64,
     pub offline_timeout_seconds: u64,
     pub job_lease_seconds: u64,
@@ -220,6 +221,7 @@ impl Default for RunBudgetConfig {
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
+            grpc_bind: "127.0.0.1:0".into(),
             heartbeat_interval_seconds: 15,
             offline_timeout_seconds: 45,
             job_lease_seconds: 60,
@@ -362,6 +364,21 @@ impl Config {
             other => {
                 return Err(ConfigError::Invalid(format!("不支持的模型提供方：{other}")));
             }
+        }
+        let worker_bind = self
+            .worker
+            .grpc_bind
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| ConfigError::Invalid("worker.grpc_bind 必须是 host:port".into()))?;
+        if !worker_bind.ip().is_loopback() {
+            return Err(ConfigError::Invalid(
+                "Worker gRPC 在启用 TLS 之前只能绑定环回地址".into(),
+            ));
+        }
+        if self.worker.offline_timeout_seconds == 0 || self.worker.job_lease_seconds == 0 {
+            return Err(ConfigError::Invalid(
+                "Worker 离线超时和任务租约必须大于 0".into(),
+            ));
         }
         if self.artifacts.root.trim().is_empty() {
             return Err(ConfigError::Invalid("artifacts.root 不能为空".into()));

@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 futures.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 personal-agent-common.workspace = true
 personal-agent-database.workspace = true
 personal-agent-model.workspace = true

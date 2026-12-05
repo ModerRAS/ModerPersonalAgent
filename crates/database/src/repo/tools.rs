@@ -303,6 +303,22 @@ pub async fn ensure_builtin_tools(
         },
     )
     .await?;
+    let local_schema = r#"{"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"}}}"#;
+    ensure_one(
+        db,
+        NewTool {
+            name: "local_echo".into(),
+            description: "把文本交给本地 Worker 原样返回。云端不执行。".into(),
+            execution_location: "worker".into(),
+            input_schema_json: local_schema.into(),
+            output_schema_json: local_schema.into(),
+            permission_policy: "auto".into(),
+            timeout_ms: 30_000,
+            idempotency: "idempotent".into(),
+            now_ms,
+        },
+    )
+    .await?;
     Ok(())
 }
 

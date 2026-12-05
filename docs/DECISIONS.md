@@ -109,3 +109,7 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 ## ADR-027 事件先落库，调度走同一入口
 
 事件在返回成功之前先提交。带外部 ID 时按来源名和外部 ID 返回已有记录，不另开 Run。没有外部 ID 时，在配置的时间窗内按来源名和载荷哈希去重。Webhook 只保存 `secret_ref`。签名是正文的 HMAC-SHA256，比对失败或环境变量缺失时返回 403，并且不插入事件。日志和错误信息不包含密钥。触发器 `approval_policy=required` 只记录 skipped。事件 Run 的 `trigger_type` 是 `event`，因此不会按用户消息的风险策略自动反思。Outbox 保证同一投递最多启动一次 Run；结果 unknown 时不重试。调度不直接调用模型，而是写入 `source_type=scheduler` 的事件。漏执行的 `skip` 不触发，`fire_once` 只补最近一个槽，`fire_all` 按槽补齐并限制单次数量。每天一次的 cron 使用显式时区偏移。这一阶段不实现任意 cron，也不把 Outbox 发到外部 HTTP。
+
+## ADR-028 Worker 凭据和已开始任务
+
+配对码和长期凭据只保存 SHA-256，明文不进 `workers` 表，也不写日志。配对码消费和 Worker 登记放在调用方顺序完成；码过期、已用或不存在时返回同一句“无效”，不回显原文。gRPC 在有 TLS 之前拒绝非环回绑定。能力声明不是授权，云端仍不执行 `execution_location=worker` 的工具。幂等工具只在上一次调用已经 succeeded 时复用结果。未开始的 Job 在断线后回到队列。已经写入 `started_at` 的 Job 标为 unknown，Run 先从 waiting 回到 running，再进入 unknown，不自动派发第二次。等待中的 Run 不能直接改成 unknown。

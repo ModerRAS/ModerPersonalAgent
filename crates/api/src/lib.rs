@@ -28,8 +28,8 @@ use personal_agent_database::repo::{
 use personal_agent_database::Database;
 use personal_agent_runtime::{
     AgentRuntime, DelegationSpec, DelegationView, EventIngestView, EventSpec, HandleMessage,
-    ReflectionView, RunOutcome, ScheduleSpec, ScheduleView, SubscriptionSpec, TaskSpec,
-    TaskStepSpec, TaskView, TriggerSpec, WebhookRequest,
+    PairingView, ReflectionView, RunOutcome, ScheduleSpec, ScheduleView, SubscriptionSpec,
+    TaskSpec, TaskStepSpec, TaskView, TriggerSpec, WebhookRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -127,6 +127,9 @@ pub fn router(state: AppState) -> Router {
             get(list_schedule_route).post(create_schedule_route),
         )
         .route("/api/v1/scheduler/tick", post(tick_schedule_route))
+        .route("/api/v1/worker-pairings", post(create_pairing_route))
+        .route("/api/v1/workers", get(list_worker_route))
+        .route("/api/v1/workers/:id/revoke", post(revoke_worker_route))
         .fallback(unknown_route)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
@@ -1340,6 +1343,41 @@ async fn create_schedule_route(
 async fn tick_schedule_route(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let fired = state.runtime.tick_schedules().await?;
     Ok(Json(json!({ "fired": fired })))
+}
+
+#[derive(Deserialize)]
+struct PairingBody {
+    name: String,
+}
+
+async fn create_pairing_route(
+    State(state): State<AppState>,
+    Json(body): Json<PairingBody>,
+) -> Result<(StatusCode, Json<PairingView>), ApiError> {
+    if body.name.trim().is_empty() {
+        return Err(AppError::Validation {
+            message: "Worker 名称不能为空".into(),
+        }
+        .into());
+    }
+    let view = state
+        .runtime
+        .create_worker_pairing(body.name.trim())
+        .await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn list_worker_route(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let workers = state.runtime.list_worker_records().await?;
+    Ok(Json(json!({ "workers": workers })))
+}
+
+async fn revoke_worker_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let worker = state.runtime.revoke_worker(parse_id(&id)?).await?;
+    Ok(Json(json!(worker)))
 }
 
 async fn attach_request_id(request: Request<axum::body::Body>, next: Next) -> Response {

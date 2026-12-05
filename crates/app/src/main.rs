@@ -19,6 +19,17 @@ async fn main() -> anyhow::Result<()> {
     let server = bootstrap(&config).await?;
     let listener = tokio::net::TcpListener::bind(server.bind).await?;
     tracing::info!(address = %server.bind, "Personal Agent 已启动");
+    let workers = server.runtime.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            match workers.reconcile_workers().await {
+                Ok(_) => {}
+                Err(err) if err.to_string().contains("写入器已关闭") => break,
+                Err(err) => tracing::warn!(error = %err, "Worker 离线检查失败"),
+            }
+        }
+    });
     let scheduler = server.runtime.clone();
     tokio::spawn(async move {
         loop {

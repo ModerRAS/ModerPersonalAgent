@@ -1,5 +1,7 @@
 //! 把配置、数据库、模型和运行时组装成一个进程。
 
+pub mod grpc;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -20,6 +22,7 @@ pub struct Server {
     pub bind: SocketAddr,
     pub db: Database,
     pub runtime: personal_agent_runtime::AgentRuntime,
+    pub worker_grpc: SocketAddr,
 }
 
 pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
@@ -95,6 +98,18 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
         .tick_schedules()
         .await
         .context("启动时检查调度失败")?;
+    runtime
+        .reconcile_workers()
+        .await
+        .context("恢复 Worker 连接失败")?;
+    let worker_grpc = config
+        .worker
+        .grpc_bind
+        .parse::<SocketAddr>()
+        .with_context(|| format!("worker.grpc_bind 无法解析：{}", config.worker.grpc_bind))?;
+    let worker_grpc = grpc::serve(worker_grpc, runtime.clone())
+        .await
+        .context("启动 Worker gRPC 失败")?;
     let bind = config
         .server
         .bind
@@ -109,6 +124,7 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
         bind,
         db,
         runtime,
+        worker_grpc,
     })
 }
 
@@ -137,6 +153,9 @@ fn runtime_config(config: &Config) -> RuntimeConfig {
         reflection_policy: config.reflection.default_policy.clone(),
         max_event_payload_bytes: config.event.max_payload_bytes,
         event_dedup_window_ms: (config.event.dedup_window_seconds as i64).saturating_mul(1_000),
+        worker_offline_timeout_ms: (config.worker.offline_timeout_seconds as i64)
+            .saturating_mul(1_000),
+        worker_job_lease_ms: (config.worker.job_lease_seconds as i64).saturating_mul(1_000),
     }
 }
 

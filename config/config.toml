@@ -43,6 +43,7 @@ max_run_cost_microunits = 0
 max_run_duration_seconds = 1800
 
 [worker]
+grpc_bind = "127.0.0.1:50051"
 heartbeat_interval_seconds = 15
 offline_timeout_seconds = 45
 job_lease_seconds = 60

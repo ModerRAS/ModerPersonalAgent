@@ -10,6 +10,7 @@ mod tasks;
 mod threads;
 mod tools;
 mod util;
+mod workers;
 
 pub use agents::*;
 pub use collaboration::*;
@@ -22,3 +23,4 @@ pub use runs::*;
 pub use tasks::*;
 pub use threads::*;
 pub use tools::*;
+pub use workers::*;

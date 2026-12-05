@@ -182,4 +182,12 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 到点的任务写入一条调度事件，外部 ID 是 `{job_id}:{scheduled_for}`，因此重复检查不会再跑一次。
 
-Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，`/tool delegate 名字 指令` 调用委派，`/tool remember 标题 内容` 写入当前 Agent 的记忆。其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。
+## Worker
+
+- `POST /worker-pairings` 接收 `{ "name": "desk" }`，返回 201 和一次性 `code`。数据库只保存哈希。
+- `GET /workers` 返回已登记的 Worker，不包含凭据。
+- `POST /workers/{id}/revoke` 吊销 Worker 和仍有效的凭据。
+
+Worker 使用 gRPC `WorkerService.Attach` 主动连接。第一帧必须是 Hello。配对成功后的 RegisterAck 带一次性凭据；重连时凭据为空。`execution_location=worker` 的工具会让 Run 进入 `waiting`，`wait_reason` 为 `worker`。云端不执行这类工具。
+
+Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，`/tool local_echo 文本` 交给声明了该能力的 Worker，`/tool delegate 名字 指令` 调用委派，`/tool remember 标题 内容` 写入当前 Agent 的记忆。其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。

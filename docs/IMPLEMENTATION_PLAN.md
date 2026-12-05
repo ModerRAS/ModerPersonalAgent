@@ -96,11 +96,11 @@ P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记�
 
 | ID | 标题 | 依赖 | 状态 |
 | --- | --- | --- | --- |
-| P8-01 | Protobuf 与双向 gRPC | P2-02 | TODO |
-| P8-02 | 配对、心跳、能力声明 | P8-01 | TODO |
-| P8-03 | Job 派发、重连、UNKNOWN | P8-02 | TODO |
+| P8-01 | Protobuf 与双向 gRPC | P2-02 | DONE |
+| P8-02 | 配对、心跳、能力声明 | P8-01 | DONE |
+| P8-03 | Job 派发、重连、UNKNOWN | P8-02 | DONE |
 
-协议说明见 `docs/WORKER_PROTOCOL.md`。本轮没有生成代码。
+协议说明见 `docs/WORKER_PROTOCOL.md`。已实现的是环回地址上的明文 gRPC `Attach` 双向流、配对码哈希、可吊销凭据、心跳超时、`local_echo` 派发，以及已开始任务断线后进入 unknown。TLS、产物上传、shell、文件系统和浏览器能力还没有。
 
 ## Phase 9：安全与界面
 

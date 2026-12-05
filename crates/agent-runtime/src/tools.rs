@@ -10,8 +10,8 @@ use std::time::Duration;
 use personal_agent_common::{sha256_hex, AppError, Clock, RunStatus, Uuid};
 use personal_agent_database::repo::{
     find_tool, find_tool_call_by_idempotency, get_run, idempotency_key, insert_approval,
-    insert_tool_call, update_tool_call, validate_json_schema, NewToolCall, ToolCallRecord,
-    ToolCallUpdate, ToolVersionRecord,
+    insert_tool_call, insert_worker_job, update_tool_call, validate_json_schema, NewToolCall,
+    ToolCallRecord, ToolCallUpdate, ToolVersionRecord,
 };
 use personal_agent_database::Database;
 use serde_json::{json, Value};
@@ -70,14 +70,16 @@ pub struct ToolGateway {
     db: Database,
     clock: Arc<dyn Clock>,
     handlers: Arc<Mutex<HashMap<String, Handler>>>,
+    job_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ToolGateway {
-    pub fn new(db: Database, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(db: Database, clock: Arc<dyn Clock>, job_notify: Arc<tokio::sync::Notify>) -> Self {
         let gateway = Self {
             db,
             clock,
             handlers: Arc::new(Mutex::new(HashMap::new())),
+            job_notify,
         };
         gateway.register_handler("echo", |arguments| async move {
             let text = arguments
@@ -144,6 +146,9 @@ impl ToolGateway {
                 )
                 .await;
         };
+        if tool.execution_location == "worker" {
+            return self.queue_for_worker(&request, &tool, arguments).await;
+        }
         if tool.execution_location != "cloud" {
             return self
                 .reject(
@@ -212,6 +217,150 @@ impl ToolGateway {
                 .await
             }
         }
+    }
+
+    async fn queue_for_worker(
+        &self,
+        request: &ToolRequest,
+        tool: &ToolVersionRecord,
+        arguments: Value,
+    ) -> Result<ToolExecution, AppError> {
+        let schema: Value =
+            serde_json::from_str(&tool.input_schema_json).map_err(|_| AppError::Internal {
+                message: "工具输入 schema 无法解析".into(),
+            })?;
+        if let Err(err) = validate_json_schema(&schema, &arguments) {
+            return self
+                .reject(
+                    request,
+                    arguments.to_string(),
+                    "worker",
+                    Some(tool.version),
+                    "failed",
+                    "VALIDATION_ERROR",
+                    &format!("工具参数不符合 schema：{err}"),
+                    RunStatus::Failed,
+                )
+                .await;
+        }
+        if tool.permission_policy == "deny" {
+            return self
+                .reject(
+                    request,
+                    arguments.to_string(),
+                    "worker",
+                    Some(tool.version),
+                    "failed",
+                    "PERMISSION_ERROR",
+                    &format!("工具 {} 的策略是拒绝，没有派发", tool.name),
+                    RunStatus::Failed,
+                )
+                .await;
+        }
+        if tool.permission_policy != "auto" {
+            return self
+                .reject(
+                    request,
+                    arguments.to_string(),
+                    "worker",
+                    Some(tool.version),
+                    "failed",
+                    "TOOL_ERROR",
+                    "Worker 工具目前只接受 auto 策略，没有派发",
+                    RunStatus::Failed,
+                )
+                .await;
+        }
+        let key = idempotency_key(
+            &tool.idempotency,
+            &tool.name,
+            tool.version,
+            &arguments,
+            request.run_id,
+            &request.provider_call_id,
+            request.call_index,
+        );
+        let mut claim_key = Some(key.clone());
+        if let Some(existing) = find_tool_call_by_idempotency(&self.db, &key).await? {
+            match replay_decision(&tool.idempotency, &existing.status) {
+                ReplayDecision::Replay => {
+                    return self
+                        .insert(
+                            request,
+                            &arguments.to_string(),
+                            "worker",
+                            Some(tool.version),
+                            "succeeded",
+                            existing.result_json.clone(),
+                            None,
+                            None,
+                            Some(request.now_ms),
+                        )
+                        .await
+                        .map(|call| ToolExecution { call, halt: None });
+                }
+                ReplayDecision::BlockUnknown => {
+                    return self
+                        .reject(
+                            request,
+                            arguments.to_string(),
+                            "worker",
+                            Some(tool.version),
+                            "unknown",
+                            "UNKNOWN_SIDE_EFFECT",
+                            "相同幂等键的工具调用尚未确认，不会再次派发",
+                            RunStatus::Unknown,
+                        )
+                        .await;
+                }
+                ReplayDecision::BlockFailed => {
+                    return self
+                        .reject(
+                            request,
+                            arguments.to_string(),
+                            "worker",
+                            Some(tool.version),
+                            "failed",
+                            "TOOL_ERROR",
+                            "相同幂等键的工具调用已经失败，不会自动派发",
+                            RunStatus::Failed,
+                        )
+                        .await;
+                }
+                ReplayDecision::ExecuteFresh => claim_key = None,
+            }
+        }
+        let call = self
+            .insert(
+                request,
+                &arguments.to_string(),
+                "worker",
+                Some(tool.version),
+                "pending",
+                None,
+                None,
+                claim_key.clone(),
+                None,
+            )
+            .await?;
+        let request_json = crate::workers::enqueue_worker_job_request(
+            &tool.name,
+            &arguments,
+            claim_key.clone(),
+            tool.timeout_ms,
+            &tool.output_schema_json,
+        )
+        .to_string();
+        insert_worker_job(&self.db, call.id, &request_json, claim_key, request.now_ms).await?;
+        self.job_notify.notify_one();
+        Ok(ToolExecution {
+            call,
+            halt: Some(ToolHalt {
+                status: RunStatus::Waiting,
+                code: "WORKER_REQUIRED".into(),
+                message: format!("工具 {} 已排队，等待本地 Worker", tool.name),
+            }),
+        })
     }
 
     async fn begin_approval(

@@ -29,7 +29,7 @@
 - Prompt Injection 的结构化隔离。系统提示只是文字，不能代替 Tool Gateway。
 - SSRF、路径穿越和符号链接检查。这些要等 HTTP 工具和 Worker 文件系统出现。
 - 审计查询 API。表已经是追加写。
-- Worker 双向认证、吊销和轮换。
+- Worker TLS、凭据轮换，以及本地路径和主机权限。配对码和长期凭据已经只存哈希，吊销会使凭据失效。gRPC 在启用 TLS 之前只能绑定环回地址。
 
 ## 输入
 
@@ -37,4 +37,4 @@ GitHub、网页、文件、邮件和 Worker 返回的文本都应按不可信数
 
 ## 日志
 
-结构化日志可以包含 `agent_id`、`agent_run_id`、`thread_id`。不要记录 API Key、Webhook 密钥、Cookie、SSH 私钥或完整的供应商错误正文。
+结构化日志可以包含 `agent_id`、`agent_run_id`、`thread_id`。不要记录 API Key、Webhook 密钥、配对码、Worker 凭据、Cookie、SSH 私钥或完整的供应商错误正文。

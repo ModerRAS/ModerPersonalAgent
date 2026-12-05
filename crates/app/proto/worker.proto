@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package personal_agent.worker.v1;
+
+// Worker 主动连接。云端不连接 Worker 所在机器的入站端口。
+service WorkerService {
+  rpc Attach(stream WorkerFrame) returns (stream ServerFrame);
+}
+
+message WorkerFrame {
+  oneof body {
+    Hello hello = 1;
+    Heartbeat heartbeat = 2;
+    JobAccepted job_accepted = 3;
+    JobStarted job_started = 4;
+    JobResult job_result = 5;
+    JobFailed job_failed = 6;
+    JobCancelled job_cancelled = 7;
+  }
+}
+
+message Hello {
+  string pairing_code = 1;
+  string worker_id = 2;
+  string credential = 3;
+  string name = 4;
+  string platform = 5;
+  string version = 6;
+  repeated string capabilities = 7;
+}
+
+message Heartbeat {
+  int64 sent_at_ms = 1;
+}
+
+message JobAccepted {
+  string job_id = 1;
+}
+
+message JobStarted {
+  string job_id = 1;
+}
+
+message JobResult {
+  string job_id = 1;
+  string result_json = 2;
+}
+
+message JobFailed {
+  string job_id = 1;
+  string message = 2;
+}
+
+message JobCancelled {
+  string job_id = 1;
+}
+
+message ServerFrame {
+  oneof body {
+    RegisterAck register_ack = 1;
+    HeartbeatAck heartbeat_ack = 2;
+    JobDispatch job_dispatch = 3;
+    JobCancel job_cancel = 4;
+    Error error = 5;
+  }
+}
+
+message RegisterAck {
+  string worker_id = 1;
+  string credential = 2;
+}
+
+message HeartbeatAck {
+  int64 server_time_ms = 1;
+}
+
+message JobDispatch {
+  string job_id = 1;
+  string tool_name = 2;
+  string arguments_json = 3;
+  int64 timeout_ms = 4;
+}
+
+message JobCancel {
+  string job_id = 1;
+}
+
+message Error {
+  string message = 1;
+}

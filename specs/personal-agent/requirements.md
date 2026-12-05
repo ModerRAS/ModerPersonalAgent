@@ -180,3 +180,18 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 7. When 事件 Run 的结果是 unknown，Personal Agent shall 不自动重试该投递。
 8. When 调度到达或错过执行时间，Personal Agent shall 按 skip、fire_once 或 fire_all 处理，并把要执行的槽写成调度事件。
 9. Personal Agent shall 用 `{任务 ID}:{计划时间}` 作为调度事件的外部 ID，避免重复检查启动第二次 Run。
+
+### 需求 14 - 本地 Worker
+
+**用户故事：** 作为操作者，我希望本机 Worker 主动连上 Cloud Brain，由它执行云端碰不到的工具，并且在结果不确定时不要自动再做一次。
+
+#### 验收标准
+
+1. When 创建一个配对码时，Personal Agent shall 只保存哈希，并且 shall 只在当次响应返回明文。
+2. When 配对码过期、已使用或不存在时，Personal Agent shall 拒绝连接，并且 shall 不回显提交的码。
+3. When Worker 使用已吊销的凭据连接时，Personal Agent shall 拒绝连接，并且 shall 不回显凭据。
+4. While 工具的执行位置是 worker，when 模型请求调用它，Personal Agent shall 把任务排队并把 Run 标为 waiting，并且 shall 不在云端执行该工具。
+5. When 相同幂等参数已经成功执行过，Personal Agent shall 复用该结果，并且 shall 不再派发一次任务。
+6. When Worker 在任务开始前断开，Personal Agent shall 把任务放回队列。
+7. When Worker 在任务开始后断开，Personal Agent shall 把任务和 Run 标为 unknown，并且 shall 不自动再执行。
+8. While 尚未启用 TLS，when 配置把 Worker gRPC 绑定到非环回地址，Personal Agent shall 拒绝启动。

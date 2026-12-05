@@ -5,7 +5,7 @@
 第一轮工程基线。
 
 - 建立 Rust Workspace：common、config、database、model、runtime、api、app。
-- 加入 SQLite WAL、八个迁移和单写入器。
+- 加入 SQLite WAL、九个迁移和单写入器。
 - 实现 Agent、Version、Thread、Message、Run、Context Snapshot 和 Model Request。
 - 用 Mock 模型和 OpenAI 兼容客户端完成一轮对话执行。
 - 提供最小 HTTP API 和 SSE。
@@ -19,5 +19,6 @@
 - 接入记忆：不可变版本、用户和 Agent 归属、显式授权、FTS 检索，以及只把可见记忆注入上下文。
 - 接入反思：平行 Run、基础修订、过期、只读、接受后注入上下文，以及次数和平行上限。
 - 接入事件入口和调度：先落库去重，HMAC Webhook，触发器投递，进程内 Outbox，以及 once、interval 和每天一次的 cron。漏执行按 skip、fire_once 或 fire_all 处理。
+- 接入本地 Worker：环回地址上的双向 gRPC、配对码和凭据哈希、心跳超时、`local_echo` 派发。未开始的任务可以重排，已经开始的任务断线后标为 unknown。
 
-还没有 Worker、产物共享、登录、Web 界面、Reconciliation，以及把 Outbox 发到外部 HTTP。cron 还不支持每天一次以外的表达式。
+还没有 Worker TLS、本机 shell 或文件系统能力、产物共享、登录、Web 界面、Reconciliation，以及把 Outbox 发到外部 HTTP。cron 还不支持每天一次以外的表达式。

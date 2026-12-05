@@ -9,15 +9,22 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+futures.workspace = true
 personal-agent-api.workspace = true
 personal-agent-common.workspace = true
 personal-agent-config.workspace = true
 personal-agent-database.workspace = true
 personal-agent-model.workspace = true
 personal-agent-runtime.workspace = true
+prost.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+tonic-build = "0.12"
 
 [dev-dependencies]
 http-body-util = "0.1"
