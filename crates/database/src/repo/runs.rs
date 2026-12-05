@@ -287,6 +287,121 @@ pub async fn finish_run(db: &Database, finish: RunFinish) -> Result<RunFinishRes
     Ok(result)
 }
 
+#[derive(Debug, Clone)]
+pub struct ModelSettlement {
+    pub run_id: Uuid,
+    pub model_request_id: Uuid,
+    pub now_ms: i64,
+    pub status: String,
+    pub provider_request_id: Option<String>,
+    pub response_metadata_json: Option<String>,
+    pub latency_ms: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cost_microunits: i64,
+    pub currency: String,
+    pub error_json: Option<String>,
+}
+
+/// 结束一次已经返回的模型请求，但让 Run 继续。工具循环用它保存中间轮次。
+pub async fn settle_model_request(
+    db: &Database,
+    settlement: ModelSettlement,
+) -> Result<(), AppError> {
+    if !matches!(
+        settlement.status.as_str(),
+        "succeeded" | "failed" | "unknown"
+    ) {
+        return Err(AppError::Validation {
+            message: "模型请求完成状态无效".into(),
+        });
+    }
+    validate_optional_json(
+        settlement.response_metadata_json.as_deref(),
+        "response_metadata_json",
+    )?;
+    validate_optional_json(settlement.error_json.as_deref(), "error_json")?;
+    db.write(move |mut conn| async move {
+        let result = async {
+            let mut tx = conn.begin().await?;
+            let current = load_run_tx(&mut tx, settlement.run_id).await?;
+            sqlx::query(
+                "UPDATE model_requests
+                 SET status = ?1, provider_request_id = ?2, response_metadata_json = ?3,
+                     input_tokens = ?4, output_tokens = ?5, cached_tokens = ?6, reasoning_tokens = ?7,
+                     cost_microunits = ?8, currency = ?9, latency_ms = ?10, error_json = ?11,
+                     finished_at = ?12
+                 WHERE id = ?13 AND agent_run_id = ?14 AND status = 'started'",
+            )
+            .bind(&settlement.status)
+            .bind(&settlement.provider_request_id)
+            .bind(&settlement.response_metadata_json)
+            .bind(settlement.input_tokens)
+            .bind(settlement.output_tokens)
+            .bind(settlement.cached_tokens)
+            .bind(settlement.reasoning_tokens)
+            .bind(settlement.cost_microunits)
+            .bind(&settlement.currency)
+            .bind(settlement.latency_ms)
+            .bind(&settlement.error_json)
+            .bind(settlement.now_ms)
+            .bind(settlement.model_request_id.to_string())
+            .bind(settlement.run_id.to_string())
+            .execute(tx.as_mut())
+            .await?;
+            let updated_rows = sqlx::query_scalar::<_, i64>("SELECT changes()")
+                .fetch_one(tx.as_mut())
+                .await?;
+            if updated_rows != 1 {
+                return Err(DbError::Conflict(
+                    "模型请求不存在，或不处于 started 状态".into(),
+                ));
+            }
+            insert_usage(
+                &mut tx,
+                &current,
+                &settlement.model_request_id,
+                "input_tokens",
+                settlement.input_tokens,
+                "token",
+                0,
+                &settlement.currency,
+                settlement.now_ms,
+            )
+            .await?;
+            insert_usage(
+                &mut tx,
+                &current,
+                &settlement.model_request_id,
+                "output_tokens",
+                settlement.output_tokens,
+                "token",
+                0,
+                &settlement.currency,
+                settlement.now_ms,
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE agent_runs
+                 SET execution_revision = execution_revision + 1, updated_at = ?1
+                 WHERE id = ?2",
+            )
+            .bind(settlement.now_ms)
+            .bind(settlement.run_id.to_string())
+            .execute(tx.as_mut())
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        (conn, result)
+    })
+    .await
+    .map_err(AppError::from)
+}
+
 pub async fn recover_incomplete_runs(
     db: &Database,
     now_ms: i64,
@@ -465,30 +580,58 @@ async fn recover_in(conn: &mut SqliteConnection, now_ms: i64) -> Result<Recovery
     for row in running {
         let id = row_uuid(&row, "id")?;
         let started_count: i64 = row.try_get("started_count")?;
+        let running_tools: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tool_calls WHERE agent_run_id = ?1 AND status = 'running'",
+        )
+        .bind(id.to_string())
+        .fetch_one(tx.as_mut())
+        .await?;
         let current = load_run_tx(&mut tx, id).await?;
-        if started_count > 0 {
+        if started_count > 0 || running_tools > 0 {
+            if started_count > 0 {
+                sqlx::query(
+                    "UPDATE model_requests
+                     SET status = 'unknown', finished_at = ?1,
+                         error_json = '{\"code\":\"UNKNOWN_SIDE_EFFECT\",\"message\":\"进程在模型请求发出后中断\"}'
+                     WHERE agent_run_id = ?2 AND status = 'started'",
+                )
+                .bind(now_ms)
+                .bind(id.to_string())
+                .execute(tx.as_mut())
+                .await?;
+            }
             sqlx::query(
-                "UPDATE model_requests
+                "UPDATE tool_calls
                  SET status = 'unknown', finished_at = ?1,
-                     error_json = '{\"code\":\"UNKNOWN_SIDE_EFFECT\",\"message\":\"进程在模型请求发出后中断\"}'
-                 WHERE agent_run_id = ?2 AND status = 'started'",
+                     error_json = '{\"code\":\"UNKNOWN_SIDE_EFFECT\",\"message\":\"进程在工具执行过程中中断\"}'
+                 WHERE agent_run_id = ?2 AND status = 'running'",
             )
             .bind(now_ms)
             .bind(id.to_string())
             .execute(tx.as_mut())
             .await?;
+            let (reason, message) = if started_count > 0 {
+                (
+                    "进程在模型请求发出后中断",
+                    "进程在模型请求发出后中断，不能确认供应商是否已经处理",
+                )
+            } else {
+                (
+                    "进程在工具执行过程中中断",
+                    "进程在工具执行过程中中断，不能确认工具是否已经产生副作用",
+                )
+            };
             apply_transition(
                 &mut tx,
                 &current,
                 &Transition {
                     to: RunStatus::Unknown,
-                    reason: "进程在模型请求发出后中断".into(),
+                    reason: reason.into(),
                     now_ms,
                     wait_reason: None,
-                    error_json: Some(
-                        "{\"code\":\"UNKNOWN_SIDE_EFFECT\",\"message\":\"进程在模型请求发出后中断，不能确认供应商是否已经处理\"}"
-                            .into(),
-                    ),
+                    error_json: Some(format!(
+                        "{{\"code\":\"UNKNOWN_SIDE_EFFECT\",\"message\":\"{message}\"}}"
+                    )),
                     result_json: None,
                 },
             )

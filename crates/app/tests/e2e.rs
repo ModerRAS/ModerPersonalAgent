@@ -691,3 +691,84 @@ async fn cancel_while_the_model_call_is_still_running() {
     assert_eq!(outcome["assistant_message"]["content"], "echo: 请取消");
     let _ = server;
 }
+
+#[tokio::test]
+async fn cloud_read_only_tool_runs_and_unknown_tool_does_not() {
+    let server = Server::spawn(0);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let (status, agent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({
+            "name": "工具",
+            "system_prompt": "只回答用户。"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}\n{}", server.logs());
+    let agent_id = agent["id"].as_str().unwrap();
+    let (status, thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({ "agent_id": agent_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let thread_id = thread["id"].as_str().unwrap();
+
+    let (status, outcome, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({ "content": "/tool echo 端到端" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{outcome}\n{}", server.logs());
+    assert_eq!(outcome["run"]["status"], "succeeded");
+    let assistant = outcome["assistant_message"]["content"].as_str().unwrap();
+    assert!(assistant.contains("tool-ok:"), "{assistant}");
+    assert!(assistant.contains("端到端"), "{assistant}");
+    let run_id = outcome["run"]["id"].as_str().unwrap();
+    let (status, calls, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/runs/{run_id}/tool-calls"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{calls}");
+    assert_eq!(calls.as_array().unwrap().len(), 1);
+    assert_eq!(calls[0]["tool_name"], "echo");
+    assert_eq!(calls[0]["status"], "succeeded");
+    assert_eq!(calls[0]["result_json"], r#"{"text":"端到端"}"#);
+
+    let (status, failed, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({ "content": "/tool missing" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{failed}\n{}", server.logs());
+    assert_eq!(failed["run"]["status"], "failed");
+    assert!(failed["run"]["error_json"]
+        .as_str()
+        .unwrap()
+        .contains("TOOL_ERROR"));
+    let failed_run_id = failed["run"]["id"].as_str().unwrap();
+    let (status, failed_calls, _) = send(
+        &client,
+        "GET",
+        &format!("{base}/runs/{failed_run_id}/tool-calls"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{failed_calls}");
+    assert_eq!(failed_calls[0]["status"], "failed");
+    assert_eq!(failed_calls[0]["tool_name"], "missing");
+    assert!(failed_calls[0]["result_json"].is_null());
+}

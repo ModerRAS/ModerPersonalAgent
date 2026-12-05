@@ -90,7 +90,12 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 - `GET /runs/{id}`
 - `POST /runs/{id}/cancel`
 - `GET /runs/{id}/events`
+- `GET /runs/{id}/tool-calls`
 
 取消只对状态机允许的迁移生效。已经成功、失败或取消的 Run 返回 409。`unknown` 不能通过取消接口抹掉。
 
 `events` 回放已经保存的助手消息，数据里带 `"replay": true`。它不是正在执行时的实时流。实时流使用发送消息接口。
+
+`tool-calls` 返回这次 Run 的工具调用，包括状态、参数、结果和错误。不存在的 Run 返回 404。
+
+Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。

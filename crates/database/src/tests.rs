@@ -1,12 +1,13 @@
 use personal_agent_common::{new_id, AgentStatus, RunStatus, Uuid};
 
 use crate::repo::{
-    archive_thread, ensure_defaults, fts_match_query, get_agent, get_thread, insert_agent,
-    insert_agent_version, insert_message, insert_model_request, insert_run, insert_snapshot,
-    insert_thread, list_agent_versions, list_messages, list_transitions, recover_incomplete_runs,
-    search_messages, set_agent_status, transition_run, AgentProfilePatch, NewAgent,
-    NewAgentVersion, NewMessage, NewModelRequest, NewRun, NewSnapshot, NewThread, SeedDefaults,
-    Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
+    archive_thread, ensure_builtin_tools, ensure_defaults, fts_match_query, get_agent, get_run,
+    get_thread, insert_agent, insert_agent_version, insert_message, insert_model_request,
+    insert_run, insert_snapshot, insert_thread, insert_tool_call, list_agent_versions,
+    list_messages, list_tool_calls, list_transitions, recover_incomplete_runs, search_messages,
+    set_agent_status, settle_model_request, transition_run, AgentProfilePatch, ModelSettlement,
+    NewAgent, NewAgentVersion, NewMessage, NewModelRequest, NewRun, NewSnapshot, NewThread,
+    NewToolCall, SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
 };
 use crate::{Database, DatabaseSettings, DbError};
 
@@ -651,5 +652,147 @@ async fn profile_patch_rejects_blank_names() {
     )
     .await
     .unwrap();
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn restart_marks_a_running_tool_call_unknown() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, 1).await.unwrap();
+    let agent = insert_agent(&db, sample_agent("工具恢复", 80))
+        .await
+        .unwrap();
+    let thread = insert_thread(
+        &db,
+        NewThread {
+            owner_agent_id: agent.id,
+            user_id: None,
+            title: String::new(),
+            visibility: "private".into(),
+            metadata_json: "{}".into(),
+            now_ms: 81,
+        },
+    )
+    .await
+    .unwrap();
+    let run = insert_run(
+        &db,
+        NewRun {
+            agent_id: agent.id,
+            agent_version_id: agent.active_version_id,
+            thread_id: thread.id,
+            task_id: None,
+            task_step_id: None,
+            parent_run_id: None,
+            fork_type: "normal".into(),
+            trigger_type: "user".into(),
+            input_json: None,
+            created_at: 82,
+        },
+    )
+    .await
+    .unwrap();
+    transition_run(
+        &db,
+        run.id,
+        Transition {
+            to: RunStatus::Running,
+            reason: "开始".into(),
+            now_ms: 83,
+            wait_reason: None,
+            error_json: None,
+            result_json: None,
+        },
+    )
+    .await
+    .unwrap();
+    let snapshot = insert_snapshot(
+        &db,
+        NewSnapshot {
+            agent_run_id: run.id,
+            revision: 1,
+            builder_version: "context-builder-v0".into(),
+            prompt_hash: "abc".into(),
+            context_manifest_json: "{}".into(),
+            model_parameters_json: "{}".into(),
+            token_count: 1,
+            content_hash: "def".into(),
+            created_at: 84,
+        },
+    )
+    .await
+    .unwrap();
+    let model_request_id = insert_model_request(
+        &db,
+        NewModelRequest {
+            agent_run_id: run.id,
+            context_snapshot_id: snapshot.id,
+            logical_call_id: new_id(),
+            provider: "mock".into(),
+            model: "mock-echo".into(),
+            request_manifest_json: "{}".into(),
+            created_at: 85,
+        },
+    )
+    .await
+    .unwrap();
+    settle_model_request(
+        &db,
+        ModelSettlement {
+            run_id: run.id,
+            model_request_id,
+            now_ms: 86,
+            status: "succeeded".into(),
+            provider_request_id: None,
+            response_metadata_json: Some("{}".into()),
+            latency_ms: 1,
+            input_tokens: 1,
+            output_tokens: 1,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+            cost_microunits: 0,
+            currency: "USD".into(),
+            error_json: None,
+        },
+    )
+    .await
+    .unwrap();
+    insert_tool_call(
+        &db,
+        NewToolCall {
+            model_request_id,
+            agent_run_id: run.id,
+            call_index: 0,
+            provider_call_id: Some("call".into()),
+            tool_name: "echo".into(),
+            tool_version: Some(1),
+            execution_location: "cloud".into(),
+            status: "running".into(),
+            arguments_json: r#"{"text":"恢复"}"#.into(),
+            result_json: None,
+            idempotency_key: Some("recover-tool".into()),
+            created_at: 87,
+            started_at: Some(87),
+            finished_at: None,
+            error_json: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let report = recover_incomplete_runs(&db, 88).await.unwrap();
+    assert_eq!(report.unknown, vec![run.id]);
+    assert!(report.interrupted.is_empty());
+    let recovered = get_run(&db, run.id).await.unwrap();
+    assert_eq!(recovered.status, RunStatus::Unknown);
+    let calls = list_tool_calls(&db, run.id).await.unwrap();
+    assert_eq!(calls[0].status, "unknown");
+    let model_status: String =
+        sqlx::query_scalar("SELECT status FROM model_requests WHERE id = ?1")
+            .bind(model_request_id.to_string())
+            .fetch_one(db.read_pool())
+            .await
+            .unwrap();
+    assert_eq!(model_status, "succeeded");
     shutdown(db, path).await;
 }

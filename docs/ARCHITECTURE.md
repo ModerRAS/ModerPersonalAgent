@@ -39,7 +39,7 @@ personal-agent-database ----> SQLite WAL
 6. 用最近的历史和系统提示构建上下文，写入 Context Snapshot 和 `started` Model Request。
 7. 流式调用模型。
 8. 文本结果写入助手消息，Run 变为 `succeeded`。
-9. 工具调用在 Tool Gateway 完成前使 Run 变为 `failed`。
+9. 工具调用只经过 Tool Gateway。未注册、拒绝、参数不合法或非云端工具不会执行。
 10. 响应丢失使 Run 变为 `unknown`。
 11. 如果调用期间用户已经把 Run 取消，完成写入保留 `cancelled`，同时保存已经返回的助手文本。
 
@@ -47,6 +47,6 @@ personal-agent-database ----> SQLite WAL
 
 ## 还没有运行的模块
 
-任务引擎、工具网关、消息总线、Reflection、记忆写入、事件、调度、Worker、审批和审计查询都只有表结构或配置项。不要从目录名称推断它们已经可执行。
+Tool Gateway 已执行云端只读工具。任务引擎、消息总线、Reflection、记忆写入、事件、调度、Worker 和审计查询仍只有表结构或配置项。审批记录会在工具策略为 approval 时创建，但批准后还不能恢复执行。不要从目录名称推断其余模块已经可执行。
 
 目标形态仍然是规格中的模块化单体：Router、常驻专业 Agent、临时 Agent、平行 Reflection、Webhook 加 Reconciliation、出站 Worker。拆分服务或增加基础设施之前，必须先有测试证明单进程方案不够。

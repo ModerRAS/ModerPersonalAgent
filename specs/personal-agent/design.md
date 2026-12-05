@@ -9,6 +9,7 @@ flowchart LR
     Client[HTTP 客户端] --> API[Axum API]
     API --> Runtime[Agent Runtime]
     Runtime --> Model[Model Gateway]
+    Runtime --> Tools[Tool Gateway]
     Model --> Provider[Mock 或 OpenAI 兼容 API]
     Runtime --> DB[(SQLite WAL)]
     API --> DB
@@ -40,7 +41,7 @@ Tonic、Protobuf、React 和 Playwright 按路线保留，本轮不引入实现�
 
 ## 执行
 
-`AgentRuntime::handle_user_message` 完成需求 2 到需求 5 的一轮循环。上下文版本号是 `context-builder-v0`。Token 估算是字符数除以 4。并发使用信号量和每个 Agent 的计数。软限制只记日志。
+`AgentRuntime::handle_user_message` 完成需求 2 到需求 5 和需求 8。模型返回工具调用时，先把该轮模型请求记为成功，再交给 Tool Gateway。内置 `echo` 和 `clock` 在启动时注册。上下文版本号是 `context-builder-v0`。Token 估算是字符数除以 4。并发使用信号量和每个 Agent 的计数。软限制只记日志。Schema 校验目前支持对象、数组和标量类型，以及 required 与 additionalProperties。
 
 启动时 `recover_incomplete_runs` 处理崩溃留下的 Run。已经 `started` 的模型请求改为 `unknown`。没有发出的 `running` Run 改为 `failed`。
 
@@ -58,4 +59,4 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 ## 未实现但已占位
 
-任务、工具、协作、记忆、事件、Worker、审批、审计、Outbox 和 Artifact 只有表。Artifact 内容寻址写入、Secret Store 和 Web Console 没有代码。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。
+工具定义、调用、权限和云端只读执行已经接入。任务、协作、记忆、事件、Worker、审计、Outbox 和 Artifact 仍只有表。审批行会在工具等待时写入，批准后的恢复还没有执行器。Artifact 内容寻址写入、Secret Store 和 Web Console 没有代码。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。

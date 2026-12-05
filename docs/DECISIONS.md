@@ -40,11 +40,11 @@ Agent 只有 `active`、`disabled`、`archived`。没有 `draft`。Run 使用 `p
 
 ## ADR-010 启动恢复
 
-`running` 且存在 `started` 模型请求：模型请求和 Run 都标为 `unknown`。`running` 但还没有发出模型请求：Run 标为 `failed`，原因是执行被中断，不重新排队。`pending` 保持 `pending`，并出现在恢复报告里。
+`running` 且存在 `started` 模型请求：模型请求和 Run 都标为 `unknown`。`running` 且存在 `running` 工具调用：工具调用和 Run 都标为 `unknown`，不自动再执行。`running` 但模型请求和工具都没有处于未确认状态：Run 标为 `failed`，原因是执行被中断，不重新排队。`pending` 保持 `pending`，并出现在恢复报告里。`waiting` 保持等待。
 
-## ADR-011 工具调用在网关完成前失败关闭
+## ADR-011 工具调用只经过 Tool Gateway
 
-Runtime 看到工具调用时，模型请求记为 `succeeded`，Run 记为 `failed`。不把工具参数执行掉，也不把工具调用伪装成普通文本。
+模型返回工具调用后，模型请求记为 `succeeded`，然后进入 Tool Gateway。`auto` 且执行位置为 `cloud` 的工具在 Schema 通过后执行，结果写回对话并进入下一轮模型调用。`deny`、参数不合法、未注册、没有执行器，以及 `worker` / `external` 工具都不会调用处理函数。`approval` 写入待审批记录并把 Run 改为 `waiting`。超时或执行中断记为 `unknown`，不自动重试。幂等工具的成功结果按参数复用。
 
 ## ADR-012 并发
 

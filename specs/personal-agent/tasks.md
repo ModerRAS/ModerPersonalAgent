@@ -24,8 +24,12 @@
 - 后续开发从 `docs/IMPLEMENTATION_STATUS.md` 继续
 - _需求: 7
 
-- [ ] 6. 接入 Tool Gateway 和 Task Engine
-- 工具参数校验、权限、幂等和 UNKNOWN 要先于真实副作用
+- [x] 6. 接入 Tool Gateway
+- 云端只读工具、Schema 校验、AUTO/APPROVAL/DENY、幂等复用、超时和取消、重启后的 unknown
+- _需求: 3, 8
+
+- [ ] 6.1 接入 Task Engine
+- 把 Task、Step 和依赖接到可执行状态机。工具副作用的幂等和 UNKNOWN 已经在 Tool Gateway 落地
 - _需求: 3, 7
 
 - [ ] 7. 接入多 Agent 消息、记忆、Reflection 和事件

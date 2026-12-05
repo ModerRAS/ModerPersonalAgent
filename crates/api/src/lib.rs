@@ -14,9 +14,10 @@ use personal_agent_common::{now_ms, parse_id, AgentStatus, AppError, RunStatus, 
 use personal_agent_database::repo::{
     archive_thread, get_agent, get_model_profile, get_model_profile_by_name, get_run, get_thread,
     insert_agent, insert_agent_version, insert_thread, list_agent_versions, list_agents,
-    list_messages, list_model_profiles, list_runs, list_threads, set_agent_status, transition_run,
-    update_agent_profile, AgentProfilePatch, AgentRecord, AgentVersionRecord, MessageRecord,
-    ModelProfileRecord, NewAgent, NewAgentVersion, NewThread, RunRecord, ThreadRecord, Transition,
+    list_messages, list_model_profiles, list_runs, list_threads, list_tool_calls, set_agent_status,
+    transition_run, update_agent_profile, AgentProfilePatch, AgentRecord, AgentVersionRecord,
+    MessageRecord, ModelProfileRecord, NewAgent, NewAgentVersion, NewThread, RunRecord,
+    ThreadRecord, ToolCallRecord, Transition,
 };
 use personal_agent_database::Database;
 use personal_agent_runtime::{AgentRuntime, HandleMessage, RunOutcome};
@@ -64,6 +65,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/:id", get(get_run_route))
         .route("/api/v1/runs/:id/cancel", post(cancel_run))
         .route("/api/v1/runs/:id/events", get(replay_run_events))
+        .route("/api/v1/runs/:id/tool-calls", get(list_tool_call_route))
         .fallback(unknown_route)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
@@ -511,6 +513,15 @@ async fn get_run_route(
     Path(id): Path<String>,
 ) -> Result<Json<RunRecord>, ApiError> {
     Ok(Json(get_run(&state.db, parse_id(&id)?).await?))
+}
+
+async fn list_tool_call_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ToolCallRecord>>, ApiError> {
+    let run_id = parse_id(&id)?;
+    get_run(&state.db, run_id).await?;
+    Ok(Json(list_tool_calls(&state.db, run_id).await?))
 }
 
 async fn cancel_run(

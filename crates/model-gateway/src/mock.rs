@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::stream;
 
-use crate::types::{ModelOutput, ModelRequest, ModelResponse, ModelStream, StreamItem, TokenUsage};
+use crate::types::{
+    ModelOutput, ModelRequest, ModelResponse, ModelStream, StreamItem, TokenUsage, ToolCallRequest,
+};
 use crate::{ModelError, ModelProvider};
 
 type Handler = Arc<
@@ -41,6 +43,9 @@ impl MockProvider {
             Box::pin(async move {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
+                }
+                if let Some(scripted) = scripted_tool_response(&request) {
+                    return Ok(scripted);
                 }
                 Ok(ModelResponse {
                     output: ModelOutput::Text(text),
@@ -100,6 +105,56 @@ impl ModelProvider for MockProvider {
         Ok(ModelStream {
             inner: Box::pin(stream::iter(items)),
         })
+    }
+}
+
+/// `/tool echo 文本`、`/tool clock` 或 `/tool 其他名称` 让 Mock 返回工具调用。
+/// 同一条用户消息之后如果已经有 tool 消息，则返回文本，避免真实进程测试依赖 API Key。
+fn scripted_tool_response(request: &ModelRequest) -> Option<ModelResponse> {
+    let last_user = request
+        .messages
+        .iter()
+        .rposition(|message| message.role == "user")?;
+    let after = &request.messages[last_user + 1..];
+    if let Some(tool_message) = after.iter().rev().find(|message| message.role == "tool") {
+        return Some(mock_text(format!("tool-ok: {}", tool_message.content)));
+    }
+    let rest = request.messages[last_user].content.strip_prefix("/tool ")?;
+    let (name, arguments) = if let Some(text) = rest.strip_prefix("echo ") {
+        ("echo", serde_json::json!({ "text": text }).to_string())
+    } else if rest == "clock" {
+        ("clock", "{}".to_string())
+    } else if rest.is_empty() {
+        return None;
+    } else {
+        (rest, "{}".to_string())
+    };
+    Some(ModelResponse {
+        output: ModelOutput::ToolCalls(vec![ToolCallRequest {
+            id: "mock-tool".into(),
+            name: name.to_string(),
+            arguments_json: arguments,
+        }]),
+        usage: TokenUsage {
+            input_tokens: estimate_messages(request),
+            output_tokens: 1,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+        },
+        provider_request_id: Some("mock".into()),
+    })
+}
+
+fn mock_text(text: String) -> ModelResponse {
+    ModelResponse {
+        output: ModelOutput::Text(text),
+        usage: TokenUsage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+        },
+        provider_request_id: Some("mock".into()),
     }
 }
 

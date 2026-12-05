@@ -41,7 +41,7 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 2. When 使用测试配置时，Personal Agent shall 用 Mock Provider 完成对话，不要求真实 API Key。
 3. When 模型请求发出后响应丢失时，Personal Agent shall 把 Run 标为 unknown，并且 shall 不自动重试。
 4. When 供应商返回了明确的错误响应时，Personal Agent shall 把 Run 标为 failed。
-5. When 模型请求工具而 Tool Gateway 尚未接入时，Personal Agent shall 记录模型请求成功，并把 Run 标为 failed。
+5. When 模型请求未注册、被拒绝或参数不合法的工具时，Personal Agent shall 记录模型请求成功，不调用工具处理函数，并把 Run 标为 failed。
 6. Personal Agent shall 不把 API Key 写入提示词、调试输出或普通错误文本。
 
 ### 需求 4 - 预算、取消和恢复
@@ -91,3 +91,17 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 2. While 这些模块还没有执行引擎，Personal Agent shall 在状态文档中把它们标为未完成。
 3. Personal Agent shall 不让多个 Agent 默认读取彼此的全部对话或私有记忆。
 4. Personal Agent shall 不让 Reflection 直接修改主 Run。
+
+### 需求 8 - 工具执行
+
+**用户故事：** 作为用户，我希望模型请求的工具先经过校验和权限，只读工具可以执行，不确定的副作用不会被自动重做。
+
+#### 验收标准
+
+1. When 模型请求已注册且策略为 auto 的云端工具时，Personal Agent shall 校验参数、执行工具、保存调用和结果，并把结果交给下一轮模型调用。
+2. When 工具策略为 deny 时，Personal Agent shall 不执行处理函数。
+3. When 工具策略为 approval 时，Personal Agent shall 写入待审批记录，把 Run 标为 waiting，并且 shall 不执行处理函数。
+4. When 工具执行超时，或进程在工具仍为 running 时中断，Personal Agent shall 把该调用和 Run 标为 unknown，并且 shall 不自动重试。
+5. When 幂等工具已经有相同参数的成功结果时，Personal Agent shall 复用该结果，并且 shall 不再次执行处理函数。
+6. When 工具执行位置不是 cloud 时，Personal Agent shall 不在云端代为执行。
+7. While 本次 Run 的工具调用次数达到上限，Personal Agent shall 在执行这批工具之前停止。

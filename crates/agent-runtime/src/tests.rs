@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use personal_agent_common::{now_ms, AgentStatus, Clock, RunStatus, Uuid};
+use personal_agent_common::{now_ms, AgentStatus, Clock, RunStatus, Uuid, WaitReason};
 use personal_agent_database::repo::{
-    ensure_defaults, get_model_profile_by_name, insert_agent, insert_message, insert_thread,
-    list_messages, list_runs, set_agent_status, transition_run, NewAgent, NewMessage, NewThread,
-    SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
+    ensure_builtin_tools, ensure_defaults, get_model_profile_by_name, insert_agent, insert_message,
+    insert_thread, insert_tool, list_messages, list_runs, list_tool_calls, set_agent_status,
+    transition_run, NewAgent, NewMessage, NewThread, NewTool, SeedDefaults, Transition,
+    DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
 };
 use personal_agent_database::{Database, DatabaseSettings};
 use personal_agent_model::{
@@ -280,6 +281,11 @@ async fn tool_calls_fail_closed_without_a_gateway() {
     assert!(outcome.assistant_message.is_none());
     let error = outcome.run.error_json.unwrap();
     assert!(error.contains("TOOL_ERROR"));
+    let calls = list_tool_calls(&db, outcome.run.id).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].status, "failed");
+    assert!(calls[0].result_json.is_none());
+    assert!(calls[0].started_at.is_none());
     let model_status: String =
         sqlx::query_scalar("SELECT status FROM model_requests WHERE agent_run_id = ?1")
             .bind(outcome.run.id.to_string())
@@ -651,5 +657,399 @@ async fn provider_error_with_a_response_is_a_confirmed_failure() {
             .await
             .unwrap();
     assert_eq!(model_status, "failed");
+    shutdown(db, path).await;
+}
+
+fn tool_schema() -> (String, String) {
+    (
+        r#"{"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"}}}"#.into(),
+        r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer"}}}"#.into(),
+    )
+}
+
+async fn define_tool(db: &Database, name: &str, policy: &str, idempotency: &str, timeout_ms: i64) {
+    let (input, output) = tool_schema();
+    insert_tool(
+        db,
+        NewTool {
+            name: name.into(),
+            description: "测试工具".into(),
+            execution_location: "cloud".into(),
+            input_schema_json: input,
+            output_schema_json: output,
+            permission_policy: policy.into(),
+            timeout_ms,
+            idempotency: idempotency.into(),
+            now_ms: 1,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn scripted_tool(name: &'static str) -> Arc<MockProvider> {
+    Arc::new(MockProvider::from_fn(move |request| {
+        let last_user = request
+            .messages
+            .iter()
+            .rposition(|message| message.role == "user");
+        let has_tool_after = last_user
+            .map(|index| {
+                request.messages[index + 1..]
+                    .iter()
+                    .any(|message| message.role == "tool")
+            })
+            .unwrap_or(false);
+        Box::pin(async move {
+            if has_tool_after {
+                return text_response("tool-ok");
+            }
+            Ok(ModelResponse {
+                output: ModelOutput::ToolCalls(vec![ToolCallRequest {
+                    id: "call".into(),
+                    name: name.into(),
+                    arguments_json: r#"{"text":"same"}"#.into(),
+                }]),
+                usage: TokenUsage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cached_tokens: 0,
+                    reasoning_tokens: 0,
+                },
+                provider_request_id: None,
+            })
+        })
+    }))
+}
+
+#[tokio::test]
+async fn echo_tool_result_is_sent_back_to_the_model() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, 1).await.unwrap();
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = runtime(
+        db.clone(),
+        provider.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let outcome = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "/tool echo 你好".into(),
+            on_delta: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Succeeded);
+    let assistant = outcome.assistant_message.unwrap().content;
+    assert!(assistant.contains("tool-ok:"));
+    assert!(assistant.contains("你好"));
+    assert_eq!(provider.calls().len(), 2);
+    let calls = list_tool_calls(&db, outcome.run.id).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_name, "echo");
+    assert_eq!(calls[0].status, "succeeded");
+    assert_eq!(calls[0].result_json.as_deref(), Some(r#"{"text":"你好"}"#));
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn invalid_tool_arguments_do_not_execute() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, 1).await.unwrap();
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let provider = Arc::new(MockProvider::from_fn(|_| {
+        Box::pin(async {
+            Ok(ModelResponse {
+                output: ModelOutput::ToolCalls(vec![ToolCallRequest {
+                    id: "bad".into(),
+                    name: "echo".into(),
+                    arguments_json: r#"{"text":1}"#.into(),
+                }]),
+                usage: TokenUsage::default(),
+                provider_request_id: None,
+            })
+        })
+    }));
+    let runtime = runtime(
+        db.clone(),
+        provider.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let outcome = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "参数错误".into(),
+            on_delta: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Failed);
+    assert!(outcome.run.error_json.unwrap().contains("VALIDATION_ERROR"));
+    assert_eq!(provider.calls().len(), 1);
+    let calls = list_tool_calls(&db, outcome.run.id).await.unwrap();
+    assert_eq!(calls[0].status, "failed");
+    assert!(calls[0].result_json.is_none());
+    assert!(calls[0].started_at.is_none());
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn deny_policy_does_not_call_the_handler() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    define_tool(&db, "blocked", "deny", "idempotent", 1_000).await;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runtime = runtime(
+        db.clone(),
+        scripted_tool("blocked"),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let hits_for_handler = Arc::clone(&hits);
+    runtime.register_tool_handler("blocked", move |_| {
+        hits_for_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Ok(serde_json::json!({ "n": 1 })) }
+    });
+    let outcome = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "不要执行".into(),
+            on_delta: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Failed);
+    assert!(outcome.run.error_json.unwrap().contains("PERMISSION_ERROR"));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let calls = list_tool_calls(&db, outcome.run.id).await.unwrap();
+    assert_eq!(calls[0].status, "failed");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn approval_policy_waits_without_executing() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    define_tool(&db, "needs_approval", "approval", "non_idempotent", 1_000).await;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runtime = runtime(
+        db.clone(),
+        scripted_tool("needs_approval"),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let hits_for_handler = Arc::clone(&hits);
+    runtime.register_tool_handler("needs_approval", move |_| {
+        hits_for_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Ok(serde_json::json!({ "n": 1 })) }
+    });
+    let outcome = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "请审批".into(),
+            on_delta: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Waiting);
+    assert_eq!(outcome.run.wait_reason, Some(WaitReason::Approval));
+    assert!(outcome.assistant_message.is_none());
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let calls = list_tool_calls(&db, outcome.run.id).await.unwrap();
+    assert_eq!(calls[0].status, "awaiting_approval");
+    let approval_status: String =
+        sqlx::query_scalar("SELECT status FROM approvals WHERE agent_run_id = ?1")
+            .bind(outcome.run.id.to_string())
+            .fetch_one(db.read_pool())
+            .await
+            .unwrap();
+    assert_eq!(approval_status, "pending");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn tool_timeout_is_unknown_and_is_not_retried() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    define_tool(&db, "slow", "auto", "non_idempotent", 40).await;
+    let provider = scripted_tool("slow");
+    let runtime = runtime(
+        db.clone(),
+        provider.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    runtime.register_tool_handler("slow", |_| async {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        Ok(serde_json::json!({ "n": 1 }))
+    });
+    let outcome = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "慢工具".into(),
+            on_delta: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Unknown);
+    assert_eq!(provider.calls().len(), 1);
+    let calls = list_tool_calls(&db, outcome.run.id).await.unwrap();
+    assert_eq!(calls[0].status, "unknown");
+    assert!(calls[0]
+        .error_json
+        .as_deref()
+        .unwrap()
+        .contains("UNKNOWN_SIDE_EFFECT"));
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn idempotent_tool_replays_a_previous_success() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    define_tool(&db, "count", "auto", "idempotent", 1_000).await;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runtime = runtime(
+        db.clone(),
+        scripted_tool("count"),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let hits_for_handler = Arc::clone(&hits);
+    runtime.register_tool_handler("count", move |_| {
+        hits_for_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Ok(serde_json::json!({ "n": 1 })) }
+    });
+    let first = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "第一次".into(),
+            on_delta: None,
+        })
+        .await
+        .unwrap();
+    let second = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "第二次".into(),
+            on_delta: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.run.status, RunStatus::Succeeded);
+    assert_eq!(second.run.status, RunStatus::Succeeded);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let first_call = list_tool_calls(&db, first.run.id).await.unwrap();
+    let second_call = list_tool_calls(&db, second.run.id).await.unwrap();
+    assert!(first_call[0].idempotency_key.is_some());
+    assert!(second_call[0].idempotency_key.is_none());
+    assert_eq!(first_call[0].result_json, second_call[0].result_json);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn tool_call_limit_stops_before_execution() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, 1).await.unwrap();
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let provider = Arc::new(MockProvider::echo());
+    let mut limits = config();
+    limits.max_tool_calls = 0;
+    let runtime = runtime(
+        db.clone(),
+        provider.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        limits,
+    );
+    let outcome = runtime
+        .handle_user_message(HandleMessage {
+            thread_id,
+            content: "/tool echo 不会执行".into(),
+            on_delta: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Failed);
+    assert!(outcome.run.error_json.unwrap().contains("工具调用上限"));
+    assert!(list_tool_calls(&db, outcome.run.id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(provider.calls().len(), 1);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn cancel_during_a_read_only_tool_stops_the_handler() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    define_tool(&db, "pausable", "auto", "idempotent", 5_000).await;
+    let entered = Arc::new(Notify::new());
+    let entered_for_handler = Arc::clone(&entered);
+    let runtime = runtime(
+        db.clone(),
+        scripted_tool("pausable"),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let release = Arc::new(Notify::new());
+    let release_for_handler = Arc::clone(&release);
+    runtime.register_tool_handler("pausable", move |_| {
+        let entered = Arc::clone(&entered_for_handler);
+        let release = Arc::clone(&release_for_handler);
+        async move {
+            let notified = release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            entered.notify_one();
+            notified.await;
+            Ok(serde_json::json!({ "n": 1 }))
+        }
+    });
+    let running = runtime.clone();
+    let task = tokio::spawn(async move {
+        running
+            .handle_user_message(HandleMessage {
+                thread_id,
+                content: "取消工具".into(),
+                on_delta: None,
+            })
+            .await
+    });
+    entered.notified().await;
+    let run = list_runs(&db, Some(thread_id), 10, 0)
+        .await
+        .unwrap()
+        .remove(0);
+    transition_run(
+        &db,
+        run.id,
+        Transition {
+            to: RunStatus::Cancelled,
+            reason: "用户取消".into(),
+            now_ms: now_ms(),
+            wait_reason: None,
+            error_json: None,
+            result_json: None,
+        },
+    )
+    .await
+    .unwrap();
+    let outcome = task.await.unwrap().unwrap();
+    assert_eq!(outcome.run.status, RunStatus::Cancelled);
+    let calls = list_tool_calls(&db, outcome.run.id).await.unwrap();
+    assert_eq!(calls[0].status, "cancelled");
     shutdown(db, path).await;
 }

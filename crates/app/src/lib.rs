@@ -8,7 +8,8 @@ use personal_agent_api::{router, AppState};
 use personal_agent_common::{now_ms, Clock, SystemClock};
 use personal_agent_config::Config;
 use personal_agent_database::repo::{
-    ensure_defaults, recover_incomplete_runs, SeedDefaults, DEFAULT_ROUTER_PROMPT,
+    ensure_builtin_tools, ensure_defaults, recover_incomplete_runs, SeedDefaults,
+    DEFAULT_ROUTER_PROMPT,
 };
 use personal_agent_database::Database;
 use personal_agent_model::{MockProvider, ModelProvider, OpenAiCompatibleProvider};
@@ -27,6 +28,9 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
     let db = Database::connect(&config.database_settings())
         .await
         .context("初始化数据库失败")?;
+    ensure_builtin_tools(&db, now_ms())
+        .await
+        .context("注册内置工具失败")?;
     ensure_defaults(
         &db,
         SeedDefaults {
@@ -94,6 +98,8 @@ fn runtime_config(config: &Config) -> RuntimeConfig {
         history_limit: config.agent.history_message_limit,
         max_message_chars: config.agent.max_message_chars,
         output_reserve_tokens: 1_024,
+        max_iterations: config.agent.default_max_iterations,
+        max_tool_calls: config.agent.default_max_tool_calls,
     }
 }
 
