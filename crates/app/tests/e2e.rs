@@ -2437,6 +2437,23 @@ fn worker_bin() -> &'static str {
         .expect("集成测试应能找到 personal-agent-worker")
 }
 
+/// GitHub 托管的 Ubuntu 把 Chrome 放在 `/usr/bin/google-chrome`。
+/// `/usr/local/bin/google-chrome` 只存在于部分开发机，不能当唯一路径。
+fn browser_bin() -> &'static str {
+    const CANDIDATES: &[&str] = &[
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/local/bin/google-chrome",
+    ];
+    CANDIDATES
+        .iter()
+        .copied()
+        .find(|path| Path::new(path).is_file())
+        .unwrap_or_else(|| panic!("找不到无头浏览器。已检查 {}", CANDIDATES.join(", ")))
+}
+
 fn test_cert(dir: &Path) -> (PathBuf, PathBuf) {
     let key = rcgen::KeyPair::generate().unwrap();
     let params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
@@ -2675,7 +2692,7 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
             "echo",
             "--allow-loopback",
             "--browser-bin",
-            "/usr/local/bin/google-chrome",
+            browser_bin(),
         ],
         &worker_log,
     );

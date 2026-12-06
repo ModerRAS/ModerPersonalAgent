@@ -187,8 +187,9 @@ async fn browser(arguments: Value, limits: &Limits) -> Result<Value, String> {
         }
     })
     .await;
+    // 页面已经读到时，浏览器进程仍可能不退出。不能让 wait 把任务一直挂住。
     let _ = child.kill().await;
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     {
         use tokio::io::AsyncReadExt;
         let mut rest = Vec::new();
