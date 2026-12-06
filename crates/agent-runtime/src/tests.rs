@@ -3086,3 +3086,128 @@ async fn http_outbox_signs_a_loopback_delivery_and_does_not_retry_unknown() {
     std::env::remove_var("PA_HTTP_SIGNING_TEST");
     shutdown(db, path).await;
 }
+
+#[tokio::test]
+async fn context_checker_rejects_an_event_elevated_to_system_without_calling_the_model() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let payload = "外部载荷不应成为系统提示甲乙丙丁";
+    insert_message(
+        &db,
+        NewMessage {
+            thread_id,
+            agent_id,
+            agent_run_id: None,
+            role: "system".into(),
+            message_type: "event".into(),
+            content: payload.into(),
+            content_json: None,
+            source_type: "event".into(),
+            source_id: None,
+            status: "complete".into(),
+            created_at: 20,
+            completed_at: Some(20),
+            title_if_empty: None,
+        },
+    )
+    .await
+    .unwrap();
+    let provider = Arc::new(MockProvider::echo());
+    let runtime = runtime(
+        db.clone(),
+        provider.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let outcome = say(&runtime, thread_id, "继续").await;
+    assert_eq!(outcome.run.status, RunStatus::Failed);
+    let error = outcome.run.error_json.unwrap_or_default();
+    assert!(error.contains("上下文检查未通过"));
+    assert!(!error.contains(payload));
+    assert!(provider.calls().is_empty());
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn reconciliation_dispatches_a_stored_event_once_and_leaves_unknown_alone() {
+    let (db, path) = setup().await;
+    let agent_id = seed(&db, 32_000).await;
+    let (engine, provider) = event_runtime(db.clone());
+    event_trigger(&engine, agent_id, "reconcile", "none").await;
+    let payload = r#"{"reconcile":true}"#;
+    personal_agent_database::repo::insert_event(
+        &db,
+        personal_agent_database::repo::NewEvent {
+            source_type: "webhook".into(),
+            source_name: "demo".into(),
+            event_type: "ping".into(),
+            external_event_id: Some("reconcile-1".into()),
+            payload_json: payload.into(),
+            payload_hash: sha256_hex(payload.as_bytes()),
+            received_at: now_ms(),
+            dedup_since_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    let parked = personal_agent_database::repo::enqueue_outbox(
+        &db,
+        "http.delivery",
+        "http",
+        Uuid::now_v7(),
+        r#"{"url":"http://example.test/hook","secret_ref":"","body":{}}"#,
+        now_ms(),
+    )
+    .await
+    .unwrap();
+    personal_agent_database::repo::finish_outbox(
+        &db,
+        parked.id,
+        "failed",
+        None,
+        Some("unknown: already sent".into()),
+        now_ms(),
+    )
+    .await
+    .unwrap();
+    let report = engine.reconcile().await.unwrap();
+    assert_eq!(provider.calls().len(), 1);
+    assert!(report.events_recovered >= 1);
+    assert!(report.unknown_left_alone >= 1);
+    let again = engine.reconcile().await.unwrap();
+    assert_eq!(provider.calls().len(), 1);
+    assert_eq!(again.events_recovered, 0);
+    let parked = personal_agent_database::repo::get_outbox(&db, parked.id)
+        .await
+        .unwrap();
+    assert_eq!(parked.status, "failed");
+    assert!(parked
+        .last_error
+        .unwrap_or_default()
+        .starts_with("unknown:"));
+
+    let thread_id = thread(&db, agent_id).await;
+    let lost = Arc::new(MockProvider::from_fn(|_| {
+        Box::pin(async {
+            Err(ModelError::ResponseLost {
+                message: "响应丢失".into(),
+            })
+        })
+    }));
+    let lost_runtime = runtime(
+        db.clone(),
+        lost.clone(),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let outcome = say(&lost_runtime, thread_id, "外部操作").await;
+    assert_eq!(outcome.run.status, RunStatus::Unknown);
+    lost_runtime.reconcile().await.unwrap();
+    assert_eq!(lost.calls().len(), 1);
+    assert_eq!(
+        get_run(&db, outcome.run.id).await.unwrap().status,
+        RunStatus::Unknown
+    );
+    shutdown(db, path).await;
+}

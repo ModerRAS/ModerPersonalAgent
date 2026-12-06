@@ -48,9 +48,9 @@ P2-03 把每个步骤实现成任务私有 Thread 上的一次 Agent Run，按�
 | --- | --- | --- | --- |
 | P3-01 | Router、专业 Agent、临时 Agent 的调度规则 | P1-01 | DONE |
 | P3-02 | Agent Message Bus 与 Delegation | P3-01, P0-04 | DONE |
-| P3-03 | 并发池与产物共享边界 | P3-02 | TODO |
+| P3-03 | 并发池与产物共享边界 | P3-02 | DONE |
 
-P3-01 和 P3-02 允许 Router 与专业 Agent 把一条指令委派给一个启用中的专业或临时 Agent。临时 Agent 不能发起。不能委派给自己或 Router。同名 Agent 多于一个时拒绝。目标在新的私有 Thread 上运行，只看到指令，调用方只收到回复文本。委派中的 Run 不能再委派。相同幂等键直接返回原结果。目标结果为 unknown 时不自动重试。P3-03 的产物共享还没有实现；Run 的全局和单 Agent 并发上限已经在运行。
+P3-01 和 P3-02 允许 Router 与专业 Agent 把一条指令委派给一个启用中的专业或临时 Agent。临时 Agent 不能发起。不能委派给自己或 Router。同名 Agent 多于一个时拒绝。目标在新的私有 Thread 上运行，只看到指令，调用方只收到回复文本。委派中的 Run 不能再委派。相同幂等键直接返回原结果。目标结果为 unknown 时不自动重试。Run 的全局和单 Agent 并发上限已经在运行。模型请求使用 `model_requests_limit`，默认 8。产物共享不复制文件：操作者把 ready 产物显式链接给目标 Agent，关系是 `share`。目标已经有任意 Agent 链接时返回原关系，不新增。共享不会自动再传给其他 Agent。Worker 上传时会给该 Run 的 Agent 记一条 `produced`。`worker_jobs_limit` 只校验大于 0，还没有用来限制 Worker 队列。
 
 ## Phase 4：记忆与上下文
 
@@ -58,9 +58,9 @@ P3-01 和 P3-02 允许 Router 与专业 Agent 把一条指令委派给一个启�
 | --- | --- | --- | --- |
 | P4-01 | 用户记忆、Agent 私有记忆、授权共享 | P0-03 | DONE |
 | P4-02 | Memory Version 与 FTS5 检索接入 Context Builder | P4-01 | DONE |
-| P4-03 | 上下文检查器 | P1-04, P4-02 | TODO |
+| P4-03 | 上下文检查器 | P1-04, P4-02 | DONE |
 
-P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记忆、当前对话用户的记忆，以及 `memory_grants` 显式授权的记忆。全文检索使用同一条可见性条件，不提供无主的全局搜索。版本只追加。读取授权不能修改。归档和 tombstone 不再注入。P4-03 的独立上下文检查器还没有实现。
+P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记忆、当前对话用户的记忆，以及 `memory_grants` 显式授权的记忆。全文检索使用同一条可见性条件，不提供无主的全局搜索。版本只追加。读取授权不能修改。归档和 tombstone 不再注入。P4-03 的检查器独立于 Context Builder。系统轮次必须是第一条，且全文等于 Agent 提示词加上已授权记忆。历史里不能有 system 角色。`event`、`tool_call`、`tool_result`、`context_injection`、`reflection`、`approval` 和 `agent_message` 必须出现在 `untrusted_sources`，并且不能进入系统轮次。失败时 Run 在调用模型前结束，错误是“上下文检查未通过：外部内容不能进入系统提示”，不回显正文。接受反思写入的 `context_injection` 使用 user 角色。
 
 ## Phase 5：Reflection
 
@@ -70,7 +70,7 @@ P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记�
 | P5-02 | 只读约束和 Context Injection | P5-01 | DONE |
 | P5-03 | Reflection 预算 | P5-01 | DONE |
 
-反思是一条 `fork_type=reflection` 的平行 Run，写在新的私有 Thread 上。`base_revision` 是开始时的上下文快照修订。主 Run 的执行修订或更新的快照超过它时，反思变为 stale，不能接受。反思里的工具调用不会执行处理函数。`accept` 才在主 Thread 追加一条 `context_injection`，不改主 Run 的状态、结果和原有消息。`max_reflection_runs` 用尽返回预算错误，`max_parallel_runs` 用尽返回过载。默认策略 `risk_based` 只在成功的用户 Run 使用过工具后自动发起 final 反思；`manual` 只接受显式调用，`always` 在每次成功的用户 Run 后发起。启动时收口仍处于 pending 或 running 的反思记录。
+反思是一条 `fork_type=reflection` 的平行 Run，写在新的私有 Thread 上。`base_revision` 是开始时的上下文快照修订。主 Run 的执行修订或更新的快照超过它时，反思变为 stale，不能接受。反思里的工具调用不会执行处理函数。`accept` 才在主 Thread 追加一条 user 角色的 `context_injection`，不改主 Run 的状态、结果和原有消息。`max_reflection_runs` 用尽返回预算错误，`max_parallel_runs` 用尽返回过载。默认策略 `risk_based` 只在成功的用户 Run 使用过工具后自动发起 final 反思；`manual` 只接受显式调用，`always` 在每次成功的用户 Run 后发起。启动时收口仍处于 pending 或 running 的反思记录。
 
 ## Phase 6：事件与 Webhook
 
@@ -88,9 +88,9 @@ P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记�
 | ID | 标题 | 依赖 | 状态 |
 | --- | --- | --- | --- |
 | P7-01 | 持久化 Scheduler，含时区和漏执行策略 | P6-03 | DONE |
-| P7-02 | Reconciliation | P6-04, P1-08 | TODO |
+| P7-02 | Reconciliation | P6-04, P1-08 | DONE |
 
-调度任务写入 `scheduled_jobs`，到点后生成 `source_type=scheduler` 的事件，再走事件入口。`once` 的表达式是 Unix 毫秒。`interval` 是不小于 1000 的毫秒间隔。`cron` 接受五段表达式，支持星号、列表、范围和步长。日和星期都受限制时按或关系匹配。时区是 UTC、GMT 或 `UTC±小时[:分钟]`。`skip` 跳过错过的槽，`fire_once` 只补最近一个，`fire_all` 按顺序补，单次最多 8 个。外部 ID 是 `{job_id}:{scheduled_for}`。进程启动时检查一次，之后每秒检查。Reconciliation 还没有实现。
+调度任务写入 `scheduled_jobs`，到点后生成 `source_type=scheduler` 的事件，再走事件入口。`once` 的表达式是 Unix 毫秒。`interval` 是不小于 1000 的毫秒间隔。`cron` 接受五段表达式，支持星号、列表、范围和步长。日和星期都受限制时按或关系匹配。时区是 UTC、GMT 或 `UTC±小时[:分钟]`。`skip` 跳过错过的槽，`fire_once` 只补最近一个，`fire_all` 按顺序补，单次最多 8 个。外部 ID 是 `{job_id}:{scheduled_for}`。进程启动时检查一次。之后每秒调用 `reconcile`：先数出 unknown 的 Run、工具、Worker 任务和不再重试的 Outbox，并保持它们不动；再为缺少 Outbox 的已匹配或已派发投递补 `trigger.dispatched`，排空 Outbox，恢复事件，最后检查到期调度。只有真的补上投递、领走 Outbox、恢复事件或触发调度时才写审计。不合成 `source_type=reconciliation` 的新事件。`POST /reconciliation` 走同一条路径。
 
 ## Phase 8：Local Worker
 
@@ -107,21 +107,23 @@ P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记�
 | ID | 标题 | 依赖 | 状态 |
 | --- | --- | --- | --- |
 | P9-01 | 单用户登录、Session、CSRF | P1-07 | DONE |
-| P9-02 | Secret Store，主密钥不进数据库 | P0-02 | TODO |
-| P9-03 | Approval 绑定 payload hash，一次性消费 | P2-02 | TODO |
-| P9-04 | Audit 查询接口 | P0-03 | TODO |
+| P9-02 | Secret Store，主密钥不进数据库 | P0-02 | DONE |
+| P9-03 | Approval 绑定 payload hash，一次性消费 | P2-02 | DONE |
+| P9-04 | Audit 查询接口 | P0-03 | DONE |
 | P9-05 | 管理界面 | P9-01, P1-07 | DONE |
 
-配置 `auth.password_env` 后，除健康检查、登录和 Webhook 外，API 需要会话和 CSRF。密码只存在该环境变量里。未配置时只允许绑定环回地址，审批决定者记为 `local-operator`。管理界面在 `/`，由同一进程提供。
+配置 `auth.password_env` 后，除健康检查、登录和 Webhook 外，API 需要会话和 CSRF。密码只存在该环境变量里。未配置时只允许绑定环回地址，审批决定者记为 `local-operator`。管理界面在 `/`，由同一进程提供。P9-03 在批准前复核 payload hash，通过后写 `consumed_at`，重复决定不再次执行。P9-02 的 `secret_refs` 只有名字、用途和创建时间，没有密钥列，也不能更新。用途是 `model`、`webhook`、`http`、`operator`、`master` 或 `other`。请求体若带 `value`、`secret`、`password`、`api_key`、`token`、`credential` 或 `master_key`，返回 400，且错误不回显该值。`[secrets] master_key_env` 为空则不启用；非空时必须是环境变量名，启动时读取并要求至少 16 个字符，然后丢掉明文，再连接数据库。模型、Webhook 和外部 HTTP 在使用时才读环境变量。P9-04 只有 `GET /audit-logs`。审计详情拒绝密钥字段名。表上的触发器继续拒绝更新和删除。主密钥轮换还没有单独命令。
 
 ## Phase 10：可靠性与发布
 
 | ID | 标题 | 依赖 | 状态 |
 | --- | --- | --- | --- |
-| P10-01 | 数据库和 Artifact 一起备份、恢复演练 | P0-03 | TODO |
-| P10-02 | 故障注入清单 | P2-04, P6-04, P8-03 | TODO |
-| P10-03 | 16 个 Run、8 个模型请求的压力测试 | P1-06 | TODO |
-| P10-04 | 安装和升级脚本 | P0-06, P10-01 | TODO |
+| P10-01 | 数据库和 Artifact 一起备份、恢复演练 | P0-03 | DONE |
+| P10-02 | 故障注入清单 | P2-04, P6-04, P8-03 | DONE |
+| P10-03 | 16 个 Run、8 个模型请求的压力测试 | P1-06 | DONE |
+| P10-04 | 安装和升级脚本 | P0-06, P10-01 | DONE |
+
+`personal-agent backup --dest 目录` 在进程外执行：用 `VACUUM INTO` 写出 `agent.db`，复制 `artifacts/`，并写 `manifest.json`。不复制 WAL。目标不能嵌在产物目录里，也不接受符号链接。`personal-agent restore --from 目录` 只在数据库、WAL、SHM 都不存在且产物目录为空时复制回去，不启动服务。没有 HTTP 备份接口。故障清单由测试覆盖：模型响应丢失、工具超时、外部 HTTP 无法确认、Worker 在任务开始后断开、unknown 步骤停止任务，以及 Reconciliation 只投递一次且不重试 unknown。压力测试启动 16 个 Run，模型许可为 8，断言同时在途的模型请求峰值是 8，且 VmRSS 大于 0、小于 1 GiB。`deploy/install.sh` 安装二进制、示例配置和 systemd 单元。`--upgrade` 只替换二进制；已有配置、数据库和产物保持不动。测试用 `PREFIX` 和 `BINARY`，不调用真实的 systemctl。
 
 ## 依赖关系
 

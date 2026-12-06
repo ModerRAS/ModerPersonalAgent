@@ -1,10 +1,13 @@
 //! SQLite 是事实来源。所有写操作进入单一写入器，读操作使用独立连接池。
 //! 独立业务事务不会被合并进同一个 SQLite 事务。
 
+mod backup;
 mod error;
 mod settings;
 
 pub mod repo;
+
+pub use backup::{create_backup, restore_backup, BackupManifest};
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -22,6 +25,8 @@ use tokio::sync::{mpsc, oneshot, Notify};
 pub use error::DbError;
 pub use settings::DatabaseSettings;
 
+#[cfg(test)]
+mod reliability_tests;
 #[cfg(test)]
 mod tests;
 

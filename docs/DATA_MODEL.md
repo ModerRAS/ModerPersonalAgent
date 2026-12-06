@@ -1,6 +1,6 @@
 # 数据模型
 
-事实来源是 `crates/database/migrations/`。下面是当前十个迁移的约束摘要。改表时先加迁移，再改这段说明。
+事实来源是 `crates/database/migrations/`。下面是当前十一个迁移的约束摘要。改表时先加迁移，再改这段说明。
 
 通用约定：主键 TEXT，存 UUIDv7。时间是 UTC Unix 毫秒 INTEGER。JSON 列使用 `json_valid()`。可空幂等键使用部分唯一索引，避免多个 NULL 互相冲突。
 
@@ -60,7 +60,7 @@
 
 ## 0007 文件与安全
 
-- `artifacts`、`artifact_links`：文件本体不进 SQLite。关联表表达归属。
+- `artifacts`、`artifact_links`：文件本体不进 SQLite。关联表表达归属。`(artifact_id, owner_type, owner_id, relation_type)` 唯一。Agent 列表只看 `owner_type=agent`。共享关系是 `share`，Worker 产出是 `produced`，上传是 `upload`。共享不复制文件。
 - `approvals`：状态不含 `consumed`。消费时间在 `consumed_at`。
 - `audit_logs`：追加触发器拒绝更新和删除。
 - `outbox`：至少一次投递。`trigger.dispatched` 在进程内启动 Run。`http.delivery` 发到外部 HTTP。连接失败可以重试；请求已经发出但响应无法确认时记为 failed，`last_error` 以 `unknown:` 开头，并且不再领取。
@@ -69,6 +69,11 @@
 ## 0008 搜索
 
 `messages_fts` 和 `memory_versions_fts` 是外部内容 FTS5 trigram 索引，使用表的 INTEGER rowid。删除或消息内容变化时由触发器维护。索引可以重建，不能把它当成事实来源。
+
+## 0011 共享与密钥引用
+
+- `artifact_links_owner_uidx` 保证同一归属只有一条关系。
+- `secret_refs` 保存 `name` 和 `purpose`。`purpose` 只能是 `model`、`webhook`、`http`、`operator`、`master` 或 `other`。没有密钥列。触发器拒绝更新，删除没有开放接口。
 
 ## 写入
 

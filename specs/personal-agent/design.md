@@ -35,7 +35,7 @@ Tonic 和 Protobuf 用于 Worker 双向流。配置了证书和私钥后，这�
 
 ## 数据
 
-十个迁移位于 `crates/database/migrations`。写路径是一个 actor：调用方把闭包送进有界通道，单连接执行并返回结果。读路径是连接池。事务不能包含网络请求。
+十一个迁移位于 `crates/database/migrations`。0011 增加产物归属唯一索引和只保存环境变量名的 `secret_refs`。写路径是一个 actor：调用方把闭包送进有界通道，单连接执行并返回结果。读路径是连接池。事务不能包含网络请求。
 
 标识使用 UUIDv7。时间使用 UTC 毫秒。费用使用整数微单位，0 表示该限制未启用。
 
@@ -47,7 +47,7 @@ Tonic 和 Protobuf 用于 Worker 双向流。配置了证书和私钥后，这�
 
 记忆写入 `memories` 和只追加的 `memory_versions`。共享只经过 `memory_grants`。运行时每轮读取最多 20 条可见 active 记忆：当前 Agent 自己的、当前 Thread 用户的，以及授给二者的。预算不足时先丢掉重要性较低的记忆。`remember` 只能写当前 Agent 或当前对话用户。`prompt_hash` 仍只哈希原始系统提示词。
 
-反思先写一条 `reflections` 记录和一条 `fork_type=reflection` 的 Run，Thread 与主 Run 分开。基础修订取开始时最新快照的 revision。主 Run 继续推进后，这条反思变为 stale。反思 Run 上的工具调用在模型请求结算后直接失败，不进入 Tool Gateway。`accept` 在主 Thread 追加 `context_injection`，`agent_run_id` 为空，因此它不属于主 Run。上下文快照把这类消息记入 `untrusted_sources`。`risk_based` 在工具执行成功的用户 Run 返回前自动再发起一条 final 反思，失败只记在反思上。启动恢复在 Run 和任务之后收口仍打开的反思。
+反思先写一条 `reflections` 记录和一条 `fork_type=reflection` 的 Run，Thread 与主 Run 分开。基础修订取开始时最新快照的 revision。主 Run 继续推进后，这条反思变为 stale。反思 Run 上的工具调用在模型请求结算后直接失败，不进入 Tool Gateway。`accept` 在主 Thread 追加 user 角色的 `context_injection`，`agent_run_id` 为空，因此它不属于主 Run。上下文快照把这类消息记入 `untrusted_sources`。`risk_based` 在工具执行成功的用户 Run 返回前自动再发起一条 final 反思，失败只记在反思上。启动恢复在 Run 和任务之后收口仍打开的反思。
 
 任务没有单独的执行器。每个步骤向任务私有 Thread 发送一次用户消息，因此工具、取消和历史与普通对话共用一条路径。调度是串行的：同一时刻只有一个 ready 步骤进入 running。Thread 标识存在 `tasks.input_json` 的 `thread_id` 字段，步骤正文存在 `task_steps.input_json` 的 `content` 字段。启动恢复先处理 Run，再处理 running 任务，然后收口反思、继续未完成事件，检查一次到期调度，并核对心跳超时的 Worker。进程入口每秒再检查调度和 Worker；数据库关闭后循环退出。
 
@@ -69,4 +69,4 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 ## 未实现但已占位
 
-工具定义、调用、权限、云端只读执行和审批恢复已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。委派和 Agent 消息投递已经接入。记忆的版本、授权、检索和上下文注入已经接入。反思的平行 Run、过期、只读和接受后注入已经接入。事件入口、Webhook HMAC、触发器投递、进程内 Outbox、外部 HTTP Outbox 和五段 cron 已经接入。Worker gRPC、可选 TLS、配对哈希、`local_echo`、文件、shell、浏览器和按内容哈希保存的产物已经接入。需要审批的 Worker 工具先停下，批准后才派发。单用户登录、CSRF 和 React 管理界面已经接入。产物在 Agent 之间共享、Reconciliation、审计查询和 Secret Store 还没有。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。独立的上下文检查器还没有实现。
+工具定义、调用、权限、云端只读执行和审批恢复已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。委派和 Agent 消息投递已经接入。记忆的版本、授权、检索和上下文注入已经接入。反思的平行 Run、过期、只读和接受后注入已经接入。事件入口、Webhook HMAC、触发器投递、进程内 Outbox、外部 HTTP Outbox 和五段 cron 已经接入。Worker gRPC、可选 TLS、配对哈希、`local_echo`、文件、shell、浏览器和按内容哈希保存的产物已经接入。需要审批的 Worker 工具先停下，批准后才派发。单用户登录、CSRF 和 React 管理界面已经接入。产物可以按内容哈希显式共享，不复制文件。Reconciliation 每秒补投递，不重试 unknown。审计可以查询，表只追加。Secret Store 只登记环境变量名，主密钥不进数据库。独立上下文检查器在调用模型前拒绝外部正文进入系统轮次。`model_requests_limit` 限制同时进行的模型请求，默认 8。`worker_jobs_limit`、`batch_size` 和 `batch_interval_ms` 已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。真实供应商冒烟、主密钥轮换和管理界面上的新管理页还没有。
