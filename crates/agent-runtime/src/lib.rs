@@ -1,11 +1,12 @@
 //! Agent Runtime 执行一次 Run：构建上下文、调用模型、经 Tool Gateway 执行工具，并保存原始历史。
 //! 委派会为对方新建私有对话，只把回复交还调用方。上下文只注入当前 Agent 可见的记忆。
-//! 反思是平行 Run，不改主 Run。Worker 仍未实现。
+//! 反思是平行 Run，不改主 Run。Worker 工具在本机执行，云端只排队和记录结果。
 
 mod context;
 mod delegation;
 mod events;
 mod gate;
+mod http_outbox;
 mod memory;
 mod reflection;
 mod schedule;
@@ -75,6 +76,10 @@ pub struct RuntimeConfig {
     pub event_dedup_window_ms: i64,
     pub worker_offline_timeout_ms: i64,
     pub worker_job_lease_ms: i64,
+    pub http_allow_loopback: bool,
+    pub http_timeout_ms: u64,
+    pub artifact_root: std::path::PathBuf,
+    pub artifact_max_bytes: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -101,6 +106,10 @@ impl Default for RuntimeConfig {
             event_dedup_window_ms: 86_400_000,
             worker_offline_timeout_ms: 45_000,
             worker_job_lease_ms: 60_000,
+            http_allow_loopback: false,
+            http_timeout_ms: 5_000,
+            artifact_root: std::path::PathBuf::from("data/artifacts"),
+            artifact_max_bytes: 1_048_576,
         }
     }
 }

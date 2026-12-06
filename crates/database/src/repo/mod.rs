@@ -1,4 +1,5 @@
 mod agents;
+mod artifacts;
 mod collaboration;
 mod events;
 mod memories;
@@ -14,6 +15,7 @@ mod util;
 mod workers;
 
 pub use agents::*;
+pub use artifacts::*;
 pub use collaboration::*;
 pub use events::*;
 pub use memories::*;

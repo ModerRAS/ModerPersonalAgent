@@ -1,6 +1,6 @@
 # Worker 协议
 
-环回地址上的明文 gRPC 已经实现。TLS 还没有。配置若把 `worker.grpc_bind` 指到非环回地址，进程拒绝启动。示例配置使用 `127.0.0.1:50051`；省略该字段时，代码默认绑定 `127.0.0.1:0`。
+gRPC 双向流已经实现。`worker.tls_cert` 和 `worker.tls_key` 必须同时配置或同时留空。两者都配置时，服务端使用该证书接受 TLS，客户端用对应的 CA 连接，校验的域名是 `localhost`。没有 TLS 时，配置若把 `worker.grpc_bind` 指到非环回地址，进程拒绝启动。示例配置使用 `127.0.0.1:50051`；省略该字段时，代码默认绑定 `127.0.0.1:0`。
 
 ## 连接
 
@@ -36,7 +36,7 @@ Worker 到云端：
 - ConfigUpdate
 - Error
 
-当前 protobuf 包含 Hello、Heartbeat、JobAccepted、JobStarted、JobResult、JobFailed、JobCancelled，以及 RegisterAck、HeartbeatAck、JobDispatch、JobCancel 和 Error。JobProgress、ArtifactUpload、CapabilityUpdate 和 ConfigUpdate 仍是协议目标，还没有生成。
+当前 protobuf 包含 Hello、Heartbeat、JobAccepted、JobStarted、JobResult、JobFailed、JobCancelled、ArtifactUpload，以及 RegisterAck、HeartbeatAck、JobDispatch、JobCancel、Error 和 ArtifactAck。JobProgress、CapabilityUpdate 和 ConfigUpdate 仍是协议目标，还没有生成。ArtifactUpload 携带任务 ID、文件名、类型和正文。服务端按内容哈希落盘后回 ArtifactAck。文件名不能包含斜杠。
 
 ## 身份
 
@@ -49,7 +49,7 @@ Worker 到云端：
 
 ## 能力
 
-当前内置工具 `local_echo` 要求 Worker 声明同名能力。`filesystem`、`shell`、`browser`、`desktop`、`ssh` 和 `http` 仍是以后的能力名。能力声明不等于授权。目录、主机和操作类型的检查还没有实现。
+内置工具 `local_echo`、`local_fs`、`local_fs_write`、`local_shell` 和 `local_browser` 要求 Worker 声明同名能力。`local_fs` 的读取和列出是 auto。写入、shell 和浏览器需要审批，批准后才派发。Worker 进程把文件路径限制在自己的工作目录内，拒绝 `..` 和跳出该目录的符号链接。shell 只接受允许列表里的命令名，参数数组不经过 shell 解释。浏览器默认拒绝私网地址，只有 Worker 显式允许环回时才能打开本机页面。`desktop`、`ssh` 和通用 `http` 仍是以后的能力名。能力声明不等于授权。
 
 SSH 私钥、浏览器 Cookie、本地数据库密码和设备凭据应留在 Worker。Cloud Brain 只保存能力名称。
 
@@ -63,4 +63,4 @@ SSH 私钥、浏览器 Cookie、本地数据库密码和设备凭据应留在 Wo
 
 ## 实现约束
 
-Cloud Brain 侧使用 Rust 和 Tonic。独立 Worker 进程、Playwright 浏览器和 Windows 桌面接口还没有。当前测试由进程里的 gRPC 客户端完成 `local_echo`。不要为了浏览器把 Cloud Brain 改成 Node。本地执行日志可以使用 SQLite 或轻量文件，但它不是 Cloud Brain 的事实来源。
+Cloud Brain 和 Worker 都使用 Rust 和 Tonic。Worker 二进制是 `personal-agent-worker`，用 `--brain`、`--pairing`、`--root` 连接，可选 `--tls-ca`、`--shell-allow`、`--allow-loopback` 和 `--browser-bin`。浏览器能力调用本机的无头 Chrome 打印 DOM，不在云端启动浏览器。Windows 桌面接口还没有。测试覆盖进程内的 `local_echo`，也覆盖真实 Worker 进程的 TLS、文件、shell 和浏览器。不要为了浏览器把 Cloud Brain 改成 Node。本地执行日志可以使用 SQLite 或轻量文件，但它不是 Cloud Brain 的事实来源。

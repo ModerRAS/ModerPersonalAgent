@@ -257,6 +257,9 @@ impl ToolGateway {
                 )
                 .await;
         }
+        if tool.permission_policy == "approval" {
+            return self.begin_approval(request, tool, &arguments).await;
+        }
         if tool.permission_policy != "auto" {
             return self
                 .reject(
@@ -266,7 +269,7 @@ impl ToolGateway {
                     Some(tool.version),
                     "failed",
                     "TOOL_ERROR",
-                    "Worker 工具目前只接受 auto 策略，没有派发",
+                    "Worker 工具的权限策略无效，没有派发",
                     RunStatus::Failed,
                 )
                 .await;
@@ -544,7 +547,37 @@ impl ToolGateway {
                 )
                 .await;
         };
-        if call.tool_version != Some(tool.version) || tool.execution_location != "cloud" {
+        if call.tool_version != Some(tool.version) {
+            return self
+                .fail_running(
+                    &call,
+                    "CONFLICT",
+                    "工具定义已经变化，没有执行已批准的参数",
+                    RunStatus::Failed,
+                )
+                .await;
+        }
+        if tool.execution_location == "worker" {
+            let request_json = crate::workers::enqueue_worker_job_request(
+                &tool.name,
+                &arguments,
+                None,
+                tool.timeout_ms,
+                &tool.output_schema_json,
+            )
+            .to_string();
+            insert_worker_job(&self.db, call.id, &request_json, None, self.clock.now_ms()).await?;
+            self.job_notify.notify_one();
+            return Ok(ToolExecution {
+                call,
+                halt: Some(ToolHalt {
+                    status: RunStatus::Waiting,
+                    code: "WORKER_REQUIRED".into(),
+                    message: format!("工具 {} 已批准，等待本地 Worker", tool.name),
+                }),
+            });
+        }
+        if tool.execution_location != "cloud" {
             return self
                 .fail_running(
                     &call,

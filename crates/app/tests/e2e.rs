@@ -44,6 +44,21 @@ impl Server {
         let db_path = dir.join("agent.db");
         let config_path = dir.join("config.toml");
         let port = free_port();
+        let artifacts = dir.join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let tls = match (
+            extra_env
+                .iter()
+                .find(|(key, _)| *key == "PA_TLS_CERT")
+                .map(|(_, value)| *value),
+            extra_env
+                .iter()
+                .find(|(key, _)| *key == "PA_TLS_KEY")
+                .map(|(_, value)| *value),
+        ) {
+            (Some(cert), Some(key)) => format!("tls_cert = \"{cert}\"\ntls_key = \"{key}\"\n"),
+            _ => String::new(),
+        };
         let auth = if extra_env
             .iter()
             .any(|(key, _)| *key == "PA_OPERATOR_PASSWORD")
@@ -73,10 +88,23 @@ provider = "mock"
 
 [agent]
 seed_router = true
+
+[http]
+allow_loopback = true
+timeout_ms = 800
+
+[artifacts]
+root = "{artifacts}"
+
+[worker]
+grpc_bind = "127.0.0.1:0"
+{tls}
 {auth}
 "#,
                 db = db_path.display(),
-                auth = auth
+                auth = auth,
+                artifacts = artifacts.display(),
+                tls = tls
             ),
         )
         .unwrap();
@@ -2298,4 +2326,399 @@ async fn console_login_gates_the_api_and_records_the_operator() {
         .await
         .unwrap();
     assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cron_accepts_weekdays_steps_and_month_days() {
+    let server = Server::spawn(0);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let agent = client
+        .post(format!("{}/agents", server.base))
+        .json(&json!({"name": "日程", "system_prompt": "只根据用户消息回答。"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    for expression in ["0 9 * * 1", "*/15 * * * *", "0 0 1 * *", "30 8 * * *"] {
+        let response = client
+            .post(format!("{}/schedules", server.base))
+            .json(&json!({
+                "name": expression,
+                "target_agent_id": agent["id"],
+                "schedule_type": "cron",
+                "schedule_expression": expression,
+                "content": "报时"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "{expression}\n{}",
+            server.logs()
+        );
+    }
+    let rejected = client
+        .post(format!("{}/schedules", server.base))
+        .json(&json!({
+            "name": "坏表达式",
+            "target_agent_id": agent["id"],
+            "schedule_type": "cron",
+            "schedule_expression": "0 9 * * 1-",
+            "content": "不会执行"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn http_outbox_delivers_to_loopback_and_rejects_private_targets() {
+    let server =
+        Server::spawn_configured(0, false, &[("PA_E2E_HTTP_SECRET", "e2e-signing-secret")]);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(Mutex::new(String::new()));
+    let incoming = Arc::clone(&received);
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0_u8; 2048];
+        let count = std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0);
+        *incoming.lock().unwrap() = String::from_utf8_lossy(&buffer[..count]).to_string();
+        let _ = std::io::Write::write_all(
+            &mut stream,
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+    let response = client
+        .post(format!("{}/outbox/http", server.base))
+        .json(&json!({
+            "url": format!("http://127.0.0.1:{port}/hook"),
+            "secret_ref": "PA_E2E_HTTP_SECRET",
+            "body": {"event": "ping"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED, "{}", server.logs());
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(body["status"], "delivered", "{}", server.logs());
+    let wire = received.lock().unwrap().clone();
+    assert!(wire.contains("x-personal-agent-signature: sha256="));
+    assert!(!wire.contains("e2e-signing-secret"));
+    let blocked = client
+        .post(format!("{}/outbox/http", server.base))
+        .json(&json!({
+            "url": "http://10.1.1.1/hook",
+            "secret_ref": "PA_E2E_HTTP_SECRET",
+            "body": {"event": "no"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked.status(),
+        StatusCode::BAD_REQUEST,
+        "{}",
+        server.logs()
+    );
+}
+
+fn worker_bin() -> &'static str {
+    option_env!("CARGO_BIN_EXE_personal-agent-worker")
+        .or(option_env!("CARGO_BIN_EXE_personal_agent_worker"))
+        .expect("集成测试应能找到 personal-agent-worker")
+}
+
+fn test_cert(dir: &Path) -> (PathBuf, PathBuf) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    fs::write(&cert_path, cert.pem()).unwrap();
+    fs::write(&key_path, key.serialize_pem()).unwrap();
+    (cert_path, key_path)
+}
+
+struct StopProcess(Child);
+
+impl Drop for StopProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_worker(args: &[&str], log_path: &Path) -> StopProcess {
+    let log = fs::File::create(log_path).unwrap();
+    let child = Command::new(worker_bin())
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .spawn()
+        .expect("启动 personal-agent-worker 失败");
+    StopProcess(child)
+}
+
+async fn wait_for_message(server: &Server, thread_id: &str, needle: &str) -> Value {
+    let client = http_client();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let messages = client
+            .get(format!("{}/threads/{thread_id}/messages", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<Value>>()
+            .await
+            .unwrap();
+        if messages.iter().any(|message| {
+            message["role"] != "user" && message["content"].as_str().unwrap_or("").contains(needle)
+        }) {
+            return Value::Array(messages);
+        }
+        if Instant::now() > deadline {
+            panic!("等待消息 {needle} 超时\n{}", server.logs());
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}
+
+async fn approve_pending(server: &Server) {
+    let client = http_client();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pending = client
+            .get(format!("{}/approvals?status=pending", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<Value>>()
+            .await
+            .unwrap();
+        if let Some(approval) = pending.first() {
+            let response = client
+                .post(format!(
+                    "{}/approvals/{}/decide",
+                    server.base,
+                    approval["id"].as_str().unwrap()
+                ))
+                .json(&json!({
+                    "decision": "approve",
+                    "payload_hash": approval["payload_hash"],
+                    "reason": "端到端批准"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{}", server.logs());
+            return;
+        }
+        if Instant::now() > deadline {
+            panic!("没有出现等待中的审批\n{}", server.logs());
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}
+
+#[tokio::test]
+async fn worker_over_tls_runs_local_echo() {
+    let cert_dir = std::env::temp_dir().join(format!("pa-cert-{}", new_id()));
+    fs::create_dir_all(&cert_dir).unwrap();
+    let (cert_path, key_path) = test_cert(&cert_dir);
+    let addr_path = cert_dir.join("addr");
+    let server = Server::spawn_configured(
+        0,
+        false,
+        &[
+            ("PA_TLS_CERT", cert_path.to_str().unwrap()),
+            ("PA_TLS_KEY", key_path.to_str().unwrap()),
+            ("PA_WORKER_ADDR_FILE", addr_path.to_str().unwrap()),
+        ],
+    );
+    server.wait_until_ready().await;
+    let client = http_client();
+    let paired = client
+        .post(format!("{}/worker-pairings", server.base))
+        .json(&json!({"name": "tls-worker"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let addr = fs::read_to_string(&addr_path).unwrap();
+    let log_path = cert_dir.join("worker.log");
+    let _worker = spawn_worker(
+        &[
+            "--brain",
+            addr.trim(),
+            "--pairing",
+            paired["code"].as_str().unwrap(),
+            "--root",
+            cert_dir.to_str().unwrap(),
+            "--tls-ca",
+            cert_path.to_str().unwrap(),
+        ],
+        &log_path,
+    );
+    let agent = client
+        .post(format!("{}/agents", server.base))
+        .json(&json!({"name": "TLS", "system_prompt": "只根据用户消息回答。"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let thread = client
+        .post(format!("{}/threads", server.base))
+        .json(&json!({"agent_id": agent["id"]}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let sent = client
+        .post(format!(
+            "{}/threads/{}/messages",
+            server.base,
+            thread["id"].as_str().unwrap()
+        ))
+        .json(&json!({"content": "/tool local_echo tls-ok"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::OK, "{}", server.logs());
+    let messages = wait_for_message(&server, thread["id"].as_str().unwrap(), "tls-ok").await;
+    assert!(messages.to_string().contains("tls-ok"));
+    let worker_log = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        !worker_log.to_ascii_lowercase().contains("error"),
+        "{worker_log}\n{}",
+        server.logs()
+    );
+}
+
+#[tokio::test]
+async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
+    let root = std::env::temp_dir().join(format!("pa-worker-root-{}", new_id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("note.txt"), "hello-file").unwrap();
+    let addr_path = root.join("addr");
+    let server = Server::spawn_configured(
+        0,
+        false,
+        &[("PA_WORKER_ADDR_FILE", addr_path.to_str().unwrap())],
+    );
+    server.wait_until_ready().await;
+    let client = http_client();
+    let paired = client
+        .post(format!("{}/worker-pairings", server.base))
+        .json(&json!({"name": "tools"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let addr = fs::read_to_string(&addr_path).unwrap();
+    let worker_log = root.join("worker.log");
+    let _worker = spawn_worker(
+        &[
+            "--brain",
+            addr.trim(),
+            "--pairing",
+            paired["code"].as_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--shell-allow",
+            "echo",
+            "--allow-loopback",
+            "--browser-bin",
+            "/usr/local/bin/google-chrome",
+        ],
+        &worker_log,
+    );
+    let agent = client
+        .post(format!("{}/agents", server.base))
+        .json(&json!({"name": "本机", "system_prompt": "只根据用户消息回答。"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let thread = client
+        .post(format!("{}/threads", server.base))
+        .json(&json!({"agent_id": agent["id"]}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+    let sent = client
+        .post(format!("{}/threads/{thread_id}/messages", server.base))
+        .json(&json!({"content": "/tool local_fs read note.txt"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::OK, "{}", server.logs());
+    wait_for_message(&server, &thread_id, "hello-file").await;
+    let db = open_db(&server.db_path()).await;
+    let artifact: Option<(String, String)> =
+        sqlx::query_as("SELECT filename, content_hash FROM artifacts LIMIT 1")
+            .fetch_optional(db.read_pool())
+            .await
+            .unwrap();
+    let (filename, hash) = artifact.expect("文件读取应上传产物");
+    assert_eq!(filename, "read.txt");
+    let stored = fs::read(server.dir.join("artifacts").join(&hash[..2]).join(&hash)).unwrap();
+    assert_eq!(stored, b"hello-file");
+
+    let shell = client
+        .post(format!("{}/threads/{thread_id}/messages", server.base))
+        .json(&json!({"content": "/tool local_shell echo hello-shell"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shell.status(), StatusCode::OK, "{}", server.logs());
+    approve_pending(&server).await;
+    wait_for_message(&server, &thread_id, "hello-shell").await;
+
+    let page = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let page_port = page.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in page.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let body = "<html><body>page-marker</body></html>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+        }
+    });
+    let browse = client
+        .post(format!("{}/threads/{thread_id}/messages", server.base))
+        .json(&json!({
+            "content": format!("/tool local_browser http://127.0.0.1:{page_port}/")
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(browse.status(), StatusCode::OK, "{}", server.logs());
+    approve_pending(&server).await;
+    wait_for_message(&server, &thread_id, "page-marker").await;
 }

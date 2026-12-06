@@ -19,6 +19,7 @@ target
 *.db-wal
 *.db-shm
 .env
+web/node_modules/
 
 # rustc will dump stack traces when hitting an internal compiler error to PWD
 rustc-ice-*.txt

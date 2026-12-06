@@ -660,6 +660,22 @@ pub async fn requeue_outbox(
     .map_err(AppError::from)
 }
 
+pub async fn get_outbox(db: &Database, id: Uuid) -> Result<OutboxRecord, AppError> {
+    let row = sqlx::query(
+        "SELECT id, event_type, aggregate_type, aggregate_id, payload_json, status, attempts,
+                available_at, lease_until, created_at, delivered_at, last_error
+         FROM outbox WHERE id = ?1",
+    )
+    .bind(id.to_string())
+    .fetch_optional(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    match row {
+        Some(row) => map_outbox(&row).map_err(AppError::from),
+        None => Err(not_found("Outbox 记录", id)),
+    }
+}
+
 pub async fn list_outbox_for_aggregate(
     db: &Database,
     aggregate_id: Uuid,

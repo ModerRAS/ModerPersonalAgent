@@ -22,5 +22,8 @@
 - 接入本地 Worker：环回地址上的双向 gRPC、配对码和凭据哈希、心跳超时、`local_echo` 派发。未开始的任务可以重排，已经开始的任务断线后标为 unknown。
 
 - 接入单用户登录和管理界面：会话和 CSRF 只存哈希，密码留在环境变量。启用登录后，审批决定者是操作者。界面可以创建 Agent、对话、发送消息并处理审批。
+- 调度接受标准五段 cron。Outbox 可以发到外部 HTTP，连接失败可重试，发出后无法确认则不再重试，并拒绝私网目标。
+- Worker 可以启用 TLS，上传按内容哈希保存的产物，并在本机执行文件、shell 和浏览器。写入、shell 和浏览器需要审批。
+- 管理界面改为 React，构建结果由进程直接提供。
 
-还没有 Worker TLS、本机 shell 或文件系统能力、产物共享、Reconciliation，以及把 Outbox 发到外部 HTTP。cron 还不支持每天一次以外的表达式。Secret Store 还没有。
+还没有产物在 Agent 之间共享、Reconciliation、审计查询和 Secret Store。

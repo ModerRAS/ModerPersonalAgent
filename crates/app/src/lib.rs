@@ -107,7 +107,15 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
         .grpc_bind
         .parse::<SocketAddr>()
         .with_context(|| format!("worker.grpc_bind 无法解析：{}", config.worker.grpc_bind))?;
-    let worker_grpc = grpc::serve(worker_grpc, runtime.clone())
+    let tls = if config.worker.tls_cert.trim().is_empty() {
+        None
+    } else {
+        Some(grpc::WorkerTlsFiles {
+            cert_path: config.worker.tls_cert.clone(),
+            key_path: config.worker.tls_key.clone(),
+        })
+    };
+    let worker_grpc = grpc::serve(worker_grpc, runtime.clone(), tls)
         .await
         .context("启动 Worker gRPC 失败")?;
     let bind = config
@@ -173,6 +181,10 @@ fn runtime_config(config: &Config) -> RuntimeConfig {
         worker_offline_timeout_ms: (config.worker.offline_timeout_seconds as i64)
             .saturating_mul(1_000),
         worker_job_lease_ms: (config.worker.job_lease_seconds as i64).saturating_mul(1_000),
+        http_allow_loopback: config.http.allow_loopback,
+        http_timeout_ms: config.http.timeout_ms,
+        artifact_root: std::path::PathBuf::from(&config.artifacts.root),
+        artifact_max_bytes: config.artifacts.max_upload_bytes,
     }
 }
 

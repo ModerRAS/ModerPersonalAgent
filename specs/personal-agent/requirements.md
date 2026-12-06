@@ -209,3 +209,40 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 5. When 操作者批准一条审批，Personal Agent shall 把决定者记为已登录的操作者。
 6. When 进程重新打开同一数据库，Personal Agent shall 仍然接受尚未过期且未吊销的会话。
 7. When 操作者打开管理界面，Personal Agent shall 提供创建 Agent、发起对话、发送消息和决定审批的页面。
+
+### 需求 16 - 标准 cron 与外部 HTTP
+
+**用户故事：** 作为操作者，我希望用普通的五段 cron 安排任务，并把事件投递到自己的 HTTP 服务，同时不要让失败的请求打到内网。
+
+#### 验收标准
+
+1. When 调度表达式是五段 cron，Personal Agent shall 接受星号、列表、范围和步长，并按日和星期同时受限时的或关系计算下一次。
+2. When cron 表达式无法解析，Personal Agent shall 拒绝创建调度。
+3. When 创建外部 HTTP 投递，Personal Agent shall 拒绝指向私网、环回、链路本地、CGNAT 或组播地址的目标，除非测试配置明确允许环回。
+4. When HTTP 连接在发出请求前失败，Personal Agent shall 可以重试，并且 shall 不超过三次。
+5. When 请求已经发出但响应无法确认，Personal Agent shall 把投标记为 unknown，并且 shall 不再重试。
+6. Personal Agent shall 不跟随重定向。签名密钥 shall 只以环境变量名保存，发送时再读取。
+
+### 需求 17 - Worker 传输与本机能力
+
+**用户故事：** 作为操作者，我希望 Worker 用 TLS 连接，并在本机读写文件、运行允许的命令、打开页面，同时把读到的文件作为产物交回云端。
+
+#### 验收标准
+
+1. When 同时配置证书和私钥，Personal Agent shall 用 TLS 接受 Worker 连接。
+2. While 没有同时配置证书和私钥，when Worker gRPC 绑定到非环回地址，Personal Agent shall 拒绝启动。
+3. When Worker 上传产物，Personal Agent shall 按内容哈希保存文件，并把记录关联到对应任务。文件名 shall 不能包含路径分隔符。
+4. While 工具是 local_fs，when Worker 执行读取或列出，Personal Agent shall 只允许工作目录内的相对路径，并且 shall 拒绝跳出该目录的路径。
+5. When 模型请求 local_fs_write、local_shell 或 local_browser，Personal Agent shall 先等待审批，批准后才把任务派给 Worker。
+6. When Worker 执行 shell，Personal Agent shall 只运行允许列表中的命令名，并且 shall 不经过 shell 解释器。
+7. When Worker 打开浏览器，Personal Agent shall 拒绝指向私网的地址，除非该 Worker 明确允许环回。
+
+### 需求 18 - React 管理界面
+
+**用户故事：** 作为操作者，我希望管理界面是可构建的 React 页面，而不是单独维护的一段 HTML。
+
+#### 验收标准
+
+1. When 操作者打开 `/` 或 `/console`，Personal Agent shall 返回构建后的 React 页面。
+2. When 页面请求 `/assets/` 下的脚本或样式，Personal Agent shall 在未登录时也能返回这些静态文件。
+3. While 已启用登录，when 操作者在页面中登录，Personal Agent shall 允许继续创建 Agent、发送消息和决定审批。

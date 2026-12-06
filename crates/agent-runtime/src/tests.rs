@@ -3004,3 +3004,85 @@ async fn stale_worker_heartbeat_marks_the_worker_offline() {
     );
     shutdown(db, path).await;
 }
+
+#[tokio::test]
+async fn http_outbox_signs_a_loopback_delivery_and_does_not_retry_unknown() {
+    let (db, path) = setup().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_task = Arc::clone(&hits);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut buf = vec![0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("x-personal-agent-signature: sha256="));
+        let _ = socket
+            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    });
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        RuntimeConfig {
+            http_allow_loopback: true,
+            http_timeout_ms: 300,
+            ..config()
+        },
+    );
+    let blocked = engine
+        .enqueue_http_delivery("http://10.1.1.1/hook", "", &serde_json::json!({"n": 1}))
+        .await
+        .unwrap_err();
+    assert!(blocked.to_string().contains("不允许"));
+    std::env::set_var("PA_HTTP_SIGNING_TEST", "signing-secret");
+    let delivered = engine
+        .enqueue_http_delivery(
+            &format!("http://{addr}/hook"),
+            "PA_HTTP_SIGNING_TEST",
+            &serde_json::json!({"hello": "world"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivered.status, "delivered", "{delivered:?}");
+    assert!(!delivered.payload_json.contains("signing-secret"));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_addr = hang.local_addr().unwrap();
+    let hang_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hang_hits_task = Arc::clone(&hang_hits);
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        loop {
+            let Ok((mut socket, _)) = hang.accept().await else {
+                break;
+            };
+            hang_hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = vec![0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+        }
+    });
+    let unknown = engine
+        .enqueue_http_delivery(
+            &format!("http://{hang_addr}/hook"),
+            "",
+            &serde_json::json!({"n": 2}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown.status, "failed", "{unknown:?}");
+    assert!(unknown
+        .last_error
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("unknown:"));
+    engine.dispatch_outbox().await.unwrap();
+    assert_eq!(hang_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    std::env::remove_var("PA_HTTP_SIGNING_TEST");
+    shutdown(db, path).await;
+}

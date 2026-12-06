@@ -11,6 +11,7 @@ axum.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+include_dir = "0.7"
 personal-agent-common.workspace = true
 personal-agent-database.workspace = true
 personal-agent-runtime.workspace = true

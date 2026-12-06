@@ -31,7 +31,7 @@ flowchart LR
 | 模型 | 外部 OpenAI 兼容 API，测试用 Mock |
 | 许可 | GPL-3.0-only |
 
-Tonic 和 Protobuf 已用于环回地址上的 Worker 流。React 和 Playwright 按路线保留，本轮不引入实现。
+Tonic 和 Protobuf 用于 Worker 双向流。配置了证书和私钥后，这条流使用 TLS，非环回绑定必须启用 TLS。管理界面是 `web/` 里的 React 应用，构建结果放在 `web/dist`，由 API 进程直接提供。
 
 ## 数据
 
@@ -41,7 +41,7 @@ Tonic 和 Protobuf 已用于环回地址上的 Worker 流。React 和 Playwright
 
 ## 执行
 
-`AgentRuntime::handle_user_message` 完成需求 2 到需求 5 和需求 8。`AgentRuntime::decide_approval` 在 hash 一致时继续被拦住的 Run。`AgentRuntime::run_task` 完成需求 9。`AgentRuntime::delegate` 完成需求 10。每一轮模型调用前，运行时按需求 11 装入当前 Agent 可见的 active 记忆。`AgentRuntime::reflect` 完成需求 12。`AgentRuntime::ingest_event` 和 `tick_schedules` 完成需求 13。`AgentRuntime::accept_worker_hello` 和工具排队完成需求 14。模型返回工具调用时，先把该轮模型请求记为成功，再交给 Tool Gateway。内置 `echo`、`clock`、`delegate`、`remember` 和 `local_echo` 在启动时注册。`local_echo` 的执行位置是 worker。上下文版本号是 `context-builder-v0`。Token 估算是字符数除以 4。并发使用信号量和每个 Agent 的计数。软限制只记日志。Schema 校验目前支持对象、数组和标量类型，以及 required 与 additionalProperties。
+`AgentRuntime::handle_user_message` 完成需求 2 到需求 5 和需求 8。`AgentRuntime::decide_approval` 在 hash 一致时继续被拦住的 Run。`AgentRuntime::run_task` 完成需求 9。`AgentRuntime::delegate` 完成需求 10。每一轮模型调用前，运行时按需求 11 装入当前 Agent 可见的 active 记忆。`AgentRuntime::reflect` 完成需求 12。`AgentRuntime::ingest_event` 和 `tick_schedules` 完成需求 13。`AgentRuntime::accept_worker_hello` 和工具排队完成需求 14。模型返回工具调用时，先把该轮模型请求记为成功，再交给 Tool Gateway。内置 `echo`、`clock`、`delegate`、`remember`、`local_echo`、`local_fs`、`local_fs_write`、`local_shell` 和 `local_browser` 在启动时注册。名称以 `local_` 开头的工具执行位置是 worker，云端不代为执行。`local_fs` 的读取和列出是 auto，写入、shell 和浏览器需要审批。调度的 cron 是标准五段表达式。`http.delivery` 类型的 Outbox 发到外部 HTTP：连接失败可重试，发出后无法确认则标为 unknown 并不再重试。上下文版本号是 `context-builder-v0`。Token 估算是字符数除以 4。并发使用信号量和每个 Agent 的计数。软限制只记日志。Schema 校验目前支持对象、数组和标量类型，以及 required 与 additionalProperties。
 
 委派先写一条 `agent_messages` 记录，再为目标创建私有 Thread。Thread 的 `metadata_json` 标记 `purpose=delegation`，因此这次 Run 的 `fork_type` 是 `delegation`，`trigger_type` 是 `agent`。工具路径把当前 Run 记为父 Run。HTTP 路径没有父 Run。目标上下文只含它自己的系统提示和这条指令。助手回复另写一条 `reply` 消息。委派回调返回装箱后的未来，避免和 Run 循环形成不能跨线程发送的递归类型。
 
@@ -61,7 +61,7 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 ## 安全
 
-密钥只以环境变量名进入配置和数据库。Webhook 签名校验读取该变量，错误信息不回显密钥。Worker 配对码和凭据只存哈希。本轮没有用户认证，HTTP 和 Worker gRPC 都绑定环回地址。文件系统的安全控制还没有实现，见 `docs/SECURITY.md`。
+密钥只以环境变量名进入配置和数据库。Webhook 和外部 HTTP 的签名在发送或校验时读取该变量，错误信息不回显密钥。Worker 配对码和凭据只存哈希。配置 `auth.password_env` 后，管理 API 需要会话和 CSRF。未配置 TLS 时，Worker gRPC 只能绑定环回地址。文件工具把路径限制在 Worker 自己的工作目录里。外部 HTTP 默认拒绝私网、环回、链路本地、CGNAT 和组播，并且不跟随重定向。
 
 ## 测试
 
@@ -69,4 +69,4 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 ## 未实现但已占位
 
-工具定义、调用、权限、云端只读执行和审批恢复已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。委派和 Agent 消息投递已经接入。记忆的版本、授权、检索和上下文注入已经接入。反思的平行 Run、过期、只读和接受后注入已经接入。事件入口、Webhook HMAC、触发器投递、进程内 Outbox 和调度已经接入。Outbox 还没有外部 HTTP 出口。环回地址上的 Worker gRPC、配对哈希和 `local_echo` 派发已经接入。单用户登录、CSRF 和管理界面已经接入。TLS、真实本机能力、Reconciliation、任意 cron、审计查询和 Artifact 仍未实现。Artifact 内容寻址写入和 Secret Store 没有代码。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。独立的上下文检查器还没有实现。
+工具定义、调用、权限、云端只读执行和审批恢复已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。委派和 Agent 消息投递已经接入。记忆的版本、授权、检索和上下文注入已经接入。反思的平行 Run、过期、只读和接受后注入已经接入。事件入口、Webhook HMAC、触发器投递、进程内 Outbox、外部 HTTP Outbox 和五段 cron 已经接入。Worker gRPC、可选 TLS、配对哈希、`local_echo`、文件、shell、浏览器和按内容哈希保存的产物已经接入。需要审批的 Worker 工具先停下，批准后才派发。单用户登录、CSRF 和 React 管理界面已经接入。产物在 Agent 之间共享、Reconciliation、审计查询和 Secret Store 还没有。配置里的模型并发、Worker 并发和写入批大小已解析，执行时未使用。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。独立的上下文检查器还没有实现。

@@ -335,22 +335,28 @@ impl AgentRuntime {
         Ok(())
     }
 
+    pub async fn dispatch_outbox(&self) -> Result<(), AppError> {
+        self.drain_outbox().await
+    }
+
     async fn drain_outbox(&self) -> Result<(), AppError> {
         let claimed = claim_outbox(&self.db, self.now_ms(), OUTBOX_LEASE_MS, 16).await?;
         for item in claimed {
-            if item.event_type != "trigger.dispatched" {
-                finish_outbox(
-                    &self.db,
-                    item.id,
-                    "failed",
-                    None,
-                    Some("不支持的 outbox 类型".into()),
-                    self.now_ms(),
-                )
-                .await?;
-                continue;
+            match item.event_type.as_str() {
+                "trigger.dispatched" => self.deliver_outbox(item).await?,
+                "http.delivery" => self.deliver_http(item).await?,
+                _ => {
+                    finish_outbox(
+                        &self.db,
+                        item.id,
+                        "failed",
+                        None,
+                        Some("不支持的 outbox 类型".into()),
+                        self.now_ms(),
+                    )
+                    .await?;
+                }
             }
-            self.deliver_outbox(item).await?;
         }
         Ok(())
     }

@@ -81,7 +81,7 @@ P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记�
 | P6-03 | Trigger 与 Delivery 记录 | P6-01 | DONE |
 | P6-04 | Outbox Dispatcher | P0-04 | DONE |
 
-事件先提交到 `events`，再匹配启用的触发器。相同外部 ID 返回已有事件，不另开 Run。没有外部 ID 时，在 `dedup_window_seconds` 内按来源名和载荷哈希去重。规则只认 `source_type`、`source_name`、`event_type` 和 `payload.<字段>`。`approval_policy=required` 的投递记为 skipped，不调用模型。签名失败的 Webhook 不插入事件。密钥只保存环境变量名。Outbox 领取 `trigger.dispatched`，同一投递已有 Thread 时不创建第二次 Run。Run 为 unknown 时投递失败且不重试。这一阶段不把 Outbox 发到外部 HTTP。
+事件先提交到 `events`，再匹配启用的触发器。相同外部 ID 返回已有事件，不另开 Run。没有外部 ID 时，在 `dedup_window_seconds` 内按来源名和载荷哈希去重。规则只认 `source_type`、`source_name`、`event_type` 和 `payload.<字段>`。`approval_policy=required` 的投递记为 skipped，不调用模型。签名失败的 Webhook 不插入事件。密钥只保存环境变量名。Outbox 领取 `trigger.dispatched`，同一投递已有 Thread 时不创建第二次 Run。Run 为 unknown 时投递失败且不重试。`http.delivery` 发到外部 HTTP，连接失败可重试，发出后无法确认则不再重试。
 
 ## Phase 7：调度与核对
 
@@ -90,7 +90,7 @@ P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记�
 | P7-01 | 持久化 Scheduler，含时区和漏执行策略 | P6-03 | DONE |
 | P7-02 | Reconciliation | P6-04, P1-08 | TODO |
 
-调度任务写入 `scheduled_jobs`，到点后生成 `source_type=scheduler` 的事件，再走事件入口。`once` 的表达式是 Unix 毫秒。`interval` 是不小于 1000 的毫秒间隔。`cron` 目前只接受每天一次的 `分 时 * * *`，时区是 UTC、GMT 或 `UTC±小时[:分钟]`。`skip` 跳过错过的槽，`fire_once` 只补最近一个，`fire_all` 按顺序补，单次最多 8 个。外部 ID 是 `{job_id}:{scheduled_for}`。进程启动时检查一次，之后每秒检查。Reconciliation 还没有实现。
+调度任务写入 `scheduled_jobs`，到点后生成 `source_type=scheduler` 的事件，再走事件入口。`once` 的表达式是 Unix 毫秒。`interval` 是不小于 1000 的毫秒间隔。`cron` 接受五段表达式，支持星号、列表、范围和步长。日和星期都受限制时按或关系匹配。时区是 UTC、GMT 或 `UTC±小时[:分钟]`。`skip` 跳过错过的槽，`fire_once` 只补最近一个，`fire_all` 按顺序补，单次最多 8 个。外部 ID 是 `{job_id}:{scheduled_for}`。进程启动时检查一次，之后每秒检查。Reconciliation 还没有实现。
 
 ## Phase 8：Local Worker
 
@@ -100,7 +100,7 @@ P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记�
 | P8-02 | 配对、心跳、能力声明 | P8-01 | DONE |
 | P8-03 | Job 派发、重连、UNKNOWN | P8-02 | DONE |
 
-协议说明见 `docs/WORKER_PROTOCOL.md`。已实现的是环回地址上的明文 gRPC `Attach` 双向流、配对码哈希、可吊销凭据、心跳超时、`local_echo` 派发，以及已开始任务断线后进入 unknown。TLS、产物上传、shell、文件系统和浏览器能力还没有。
+协议说明见 `docs/WORKER_PROTOCOL.md`。已实现的是 gRPC `Attach` 双向流、可选 TLS、配对码哈希、可吊销凭据、心跳超时、`local_echo`、文件、shell、浏览器、产物上传，以及已开始任务断线后进入 unknown。写入、shell 和浏览器需要审批。
 
 ## Phase 9：安全与界面
 

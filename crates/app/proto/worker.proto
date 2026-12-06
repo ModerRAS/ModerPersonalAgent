@@ -16,6 +16,7 @@ message WorkerFrame {
     JobResult job_result = 5;
     JobFailed job_failed = 6;
     JobCancelled job_cancelled = 7;
+    ArtifactUpload artifact_upload = 8;
   }
 }
 
@@ -55,6 +56,13 @@ message JobCancelled {
   string job_id = 1;
 }
 
+message ArtifactUpload {
+  string job_id = 1;
+  string filename = 2;
+  string mime_type = 3;
+  bytes content = 4;
+}
+
 message ServerFrame {
   oneof body {
     RegisterAck register_ack = 1;
@@ -62,6 +70,7 @@ message ServerFrame {
     JobDispatch job_dispatch = 3;
     JobCancel job_cancel = 4;
     Error error = 5;
+    ArtifactAck artifact_ack = 6;
   }
 }
 
@@ -87,4 +96,10 @@ message JobCancel {
 
 message Error {
   string message = 1;
+}
+
+message ArtifactAck {
+  string job_id = 1;
+  string artifact_id = 2;
+  string content_hash = 3;
 }

@@ -173,8 +173,8 @@ fn initial_next_run(
             Ok(now.saturating_add(step))
         }
         "cron" => {
-            let (minute, hour) = parse_daily_cron(expression)?;
-            Ok(next_daily_ms(now, hour, minute, offset_minutes))
+            let cron = parse_cron(expression)?;
+            next_cron_ms(now, &cron, offset_minutes)
         }
         _ => Err(AppError::Validation {
             message: "schedule_type 只能是 once、interval 或 cron".into(),
@@ -256,12 +256,12 @@ fn plan_due(
             })
         }
         "cron" => {
-            let (minute, hour) = parse_daily_cron(expression)?;
+            let cron = parse_cron(expression)?;
             let mut slots = Vec::new();
             let mut cursor = next_run_at;
             while cursor <= now && slots.len() < 64 {
                 slots.push(cursor);
-                cursor = next_daily_ms(cursor, hour, minute, offset_minutes);
+                cursor = next_cron_ms(cursor, &cron, offset_minutes)?;
             }
             let (fire, skip, next) = match policy {
                 "skip" => (Vec::new(), slots, Some(cursor)),
@@ -305,21 +305,182 @@ fn parse_millis(expression: &str) -> Result<i64, AppError> {
         })
 }
 
-fn parse_daily_cron(expression: &str) -> Result<(u32, u32), AppError> {
-    let parts = expression.split_whitespace().collect::<Vec<_>>();
-    if parts.len() != 5 || parts[2] != "*" || parts[3] != "*" || parts[4] != "*" {
+#[derive(Clone)]
+struct CronField {
+    mask: u64,
+    starred: bool,
+}
+
+struct CronExpr {
+    minute: CronField,
+    hour: CronField,
+    day_of_month: CronField,
+    month: CronField,
+    day_of_week: CronField,
+}
+
+fn parse_cron(expression: &str) -> Result<CronExpr, AppError> {
+    let parts: Vec<&str> = expression.split_whitespace().collect();
+    if parts.len() != 5 {
         return Err(AppError::Validation {
-            message: "cron 目前只支持每天一次，格式是“分 时 * * *”".into(),
+            message: "cron 需要五段：分 时 日 月 周".into(),
         });
     }
-    let minute = parts[0].parse::<u32>().unwrap_or(99);
-    let hour = parts[1].parse::<u32>().unwrap_or(99);
-    if minute > 59 || hour > 23 {
-        return Err(AppError::Validation {
-            message: "cron 的分钟必须是 0 到 59，小时必须是 0 到 23".into(),
+    Ok(CronExpr {
+        minute: parse_cron_field(parts[0], 0, 59)?,
+        hour: parse_cron_field(parts[1], 0, 23)?,
+        day_of_month: parse_cron_field(parts[2], 1, 31)?,
+        month: parse_cron_field(parts[3], 1, 12)?,
+        day_of_week: parse_dow_field(parts[4])?,
+    })
+}
+
+fn parse_dow_field(text: &str) -> Result<CronField, AppError> {
+    let mut field = parse_cron_field(text, 0, 7)?;
+    if field.mask & (1 << 7) != 0 {
+        field.mask |= 1;
+    }
+    Ok(field)
+}
+
+fn parse_cron_field(text: &str, min: u32, max: u32) -> Result<CronField, AppError> {
+    if text == "*" {
+        return Ok(CronField {
+            mask: fill_mask(min, max),
+            starred: true,
         });
     }
-    Ok((minute, hour))
+    let mut mask = 0u64;
+    for part in text.split(',') {
+        if part.is_empty() {
+            return Err(cron_field_error());
+        }
+        let (range, step) = part.split_once('/').unwrap_or((part, "1"));
+        let step = step.parse::<u32>().map_err(|_| cron_field_error())?;
+        if step == 0 {
+            return Err(cron_field_error());
+        }
+        let (start, end) = if range == "*" {
+            (min, max)
+        } else if let Some((start, end)) = range.split_once('-') {
+            (
+                start.parse::<u32>().map_err(|_| cron_field_error())?,
+                end.parse::<u32>().map_err(|_| cron_field_error())?,
+            )
+        } else {
+            let value = range.parse::<u32>().map_err(|_| cron_field_error())?;
+            (value, value)
+        };
+        if start < min || end > max || start > end {
+            return Err(cron_field_error());
+        }
+        let mut value = start;
+        while value <= end {
+            mask |= 1u64 << value;
+            value = value.saturating_add(step);
+        }
+    }
+    if mask == 0 {
+        return Err(cron_field_error());
+    }
+    Ok(CronField {
+        mask,
+        starred: false,
+    })
+}
+
+fn fill_mask(min: u32, max: u32) -> u64 {
+    let mut mask = 0u64;
+    for value in min..=max {
+        mask |= 1u64 << value;
+    }
+    mask
+}
+
+fn cron_field_error() -> AppError {
+    AppError::Validation {
+        message: "cron 字段无效。支持数字、列表、范围和步进，例如 */15、1-5 和 0,30".into(),
+    }
+}
+
+fn field_contains(field: &CronField, value: u32) -> bool {
+    value < 64 && field.mask & (1u64 << value) != 0
+}
+
+fn cron_matches(
+    expr: &CronExpr,
+    month: u32,
+    day: u32,
+    weekday: u32,
+    hour: u32,
+    minute: u32,
+) -> bool {
+    if !field_contains(&expr.minute, minute)
+        || !field_contains(&expr.hour, hour)
+        || !field_contains(&expr.month, month)
+    {
+        return false;
+    }
+    let dom = field_contains(&expr.day_of_month, day);
+    let dow = field_contains(&expr.day_of_week, weekday);
+    match (expr.day_of_month.starred, expr.day_of_week.starred) {
+        (true, true) => true,
+        (false, true) => dom,
+        (true, false) => dow,
+        (false, false) => dom || dow,
+    }
+}
+
+fn next_cron_ms(after_ms: i64, expr: &CronExpr, offset_minutes: i32) -> Result<i64, AppError> {
+    let offset_ms = i64::from(offset_minutes) * 60_000;
+    let local = after_ms.saturating_add(offset_ms);
+    let mut cursor = local
+        .div_euclid(60_000)
+        .saturating_add(1)
+        .saturating_mul(60_000);
+    for _ in 0..(366 * 24 * 60) {
+        let days = cursor.div_euclid(86_400_000);
+        let minute_of_day = (cursor.rem_euclid(86_400_000) / 60_000) as u32;
+        let (year, month, day) = civil_from_unix_days(days);
+        let _ = year;
+        if cron_matches(
+            expr,
+            month,
+            day,
+            weekday_from_unix_days(days),
+            minute_of_day / 60,
+            minute_of_day % 60,
+        ) {
+            return Ok(cursor - offset_ms);
+        }
+        cursor = cursor.saturating_add(60_000);
+    }
+    Err(AppError::Validation {
+        message: "一年内没有匹配的 cron 时间".into(),
+    })
+}
+
+fn weekday_from_unix_days(days: i64) -> u32 {
+    (days + 4).rem_euclid(7) as u32
+}
+
+fn civil_from_unix_days(days: i64) -> (i32, u32, u32) {
+    let days = days + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let day_of_era = (days - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_part = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
+    let month = if month_part < 10 {
+        month_part + 3
+    } else {
+        month_part - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year as i32, month as u32, day as u32)
 }
 
 pub fn parse_offset_minutes(timezone: &str) -> Result<i32, AppError> {
@@ -361,6 +522,7 @@ pub fn parse_offset_minutes(timezone: &str) -> Result<i32, AppError> {
     Ok(sign * (hour * 60 + minute))
 }
 
+#[cfg(test)]
 pub fn next_daily_ms(after_ms: i64, hour: u32, minute: u32, offset_minutes: i32) -> i64 {
     let offset_ms = i64::from(offset_minutes) * 60_000;
     let local = after_ms.saturating_add(offset_ms);
@@ -408,5 +570,36 @@ mod tests {
         assert_eq!(late.status, "completed");
         let catch_up = plan_due("once", "1000", "fire_once", 0, 1_000, 5_000).unwrap();
         assert_eq!(catch_up.fire, vec![1_000]);
+    }
+
+    #[test]
+    fn cron_supports_steps_weekdays_and_month_days() {
+        let monday = 1_704_067_200_000; // 2024-01-01 00:00:00 UTC，星期一
+        let daily = parse_cron("30 8 * * *").unwrap();
+        assert_eq!(
+            next_cron_ms(monday - 1, &daily, 0).unwrap(),
+            monday + (8 * 60 + 30) * 60_000
+        );
+        let quarter = parse_cron("*/15 * * * *").unwrap();
+        assert_eq!(
+            next_cron_ms(monday, &quarter, 0).unwrap(),
+            monday + 15 * 60_000
+        );
+        let mondays = parse_cron("0 9 * * 1").unwrap();
+        assert_eq!(
+            next_cron_ms(monday - 1, &mondays, 0).unwrap(),
+            monday + 9 * 3_600_000
+        );
+        assert_eq!(
+            next_cron_ms(monday + 9 * 3_600_000, &mondays, 0).unwrap(),
+            monday + 7 * 86_400_000 + 9 * 3_600_000
+        );
+        let first = parse_cron("0 0 1 * *").unwrap();
+        assert_eq!(
+            next_cron_ms(monday, &first, 0).unwrap(),
+            1_706_745_600_000 // 2024-02-01 00:00:00 UTC
+        );
+        assert!(parse_cron("0 9 * * 1-").is_err());
+        assert!(parse_cron("* * * *").is_err());
     }
 }

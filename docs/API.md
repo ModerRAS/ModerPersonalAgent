@@ -183,11 +183,17 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 ## Schedule
 
-- `POST /schedules` 创建触发器和 `scheduled_jobs`。`schedule_type` 是 `once`、`interval` 或 `cron`。`once` 和 `interval` 的表达式是整数毫秒，间隔至少 1000。`cron` 只支持 `分 时 * * *`。`timezone` 默认 `UTC`。`misfire_policy` 默认 `fire_once`，还可以是 `skip` 或 `fire_all`。返回 201。
+- `POST /schedules` 创建触发器和 `scheduled_jobs`。`schedule_type` 是 `once`、`interval` 或 `cron`。`once` 和 `interval` 的表达式是整数毫秒，间隔至少 1000。`cron` 是五段表达式：分、时、日、月、星期。支持星号、列表、范围和步长。日和星期都受限制时按或关系匹配。星期日是 0 或 7。`timezone` 默认 `UTC`，也可以是 `GMT` 或 `UTC±小时[:分钟]`。`misfire_policy` 默认 `fire_once`，还可以是 `skip` 或 `fire_all`。返回 201。
 - `GET /schedules`
 - `POST /scheduler/tick` 立即检查到期任务，返回 `{ "fired": 数量 }`。进程启动时也会检查一次，之后每秒检查。
 
 到点的任务写入一条调度事件，外部 ID 是 `{job_id}:{scheduled_for}`，因此重复检查不会再跑一次。
+
+## HTTP Outbox
+
+- `POST /outbox/http` 接收 `{ "url", "secret_ref", "body" }`。`secret_ref` 是环境变量名，可以为空。返回 201，字段是 `id`、`status`、`attempts` 和 `last_error`。
+
+目标在发送前解析。私网、环回、链路本地、CGNAT 和组播会被拒绝，测试配置 `http.allow_loopback = true` 时才允许环回。请求不跟随重定向。连接失败最多再试到 3 次。请求已经发出但响应无法确认时，`status` 为 `failed`，`last_error` 以 `unknown:` 开头，并且不会再投。2xx 记为 delivered，4xx 记为 failed 且不重试。签名放在 `x-personal-agent-signature`，格式是 `sha256=` 加 HMAC-SHA256。密钥不写入载荷。
 
 ## Worker
 
@@ -195,6 +201,6 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 - `GET /workers` 返回已登记的 Worker，不包含凭据。
 - `POST /workers/{id}/revoke` 吊销 Worker 和仍有效的凭据。
 
-Worker 使用 gRPC `WorkerService.Attach` 主动连接。第一帧必须是 Hello。配对成功后的 RegisterAck 带一次性凭据；重连时凭据为空。`execution_location=worker` 的工具会让 Run 进入 `waiting`，`wait_reason` 为 `worker`。云端不执行这类工具。
+Worker 使用 gRPC `WorkerService.Attach` 主动连接。配置了 `worker.tls_cert` 和 `worker.tls_key` 时这条连接使用 TLS，非环回绑定必须同时给出这两个文件。第一帧必须是 Hello。配对成功后的 RegisterAck 带一次性凭据；重连时凭据为空。`execution_location=worker` 的工具会让 Run 进入 `waiting`，`wait_reason` 为 `worker`。云端不执行这类工具。`local_fs_write`、`local_shell` 和 `local_browser` 先进入审批，批准后才派发。Worker 可以在任务仍处于 dispatched、acknowledged 或 running 时上传产物，服务端回 `ArtifactAck`。
 
-Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，`/tool local_echo 文本` 交给声明了该能力的 Worker，`/tool delegate 名字 指令` 调用委派，`/tool remember 标题 内容` 写入当前 Agent 的记忆。其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。
+Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，`/tool local_echo 文本`、`/tool local_fs 操作 路径`、`/tool local_fs_write 路径 内容`、`/tool local_shell 参数...` 和 `/tool local_browser 地址` 交给声明了同名能力的 Worker。`/tool delegate 名字 指令` 调用委派，`/tool remember 标题 内容` 写入当前 Agent 的记忆。其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。

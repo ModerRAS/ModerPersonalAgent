@@ -8,8 +8,9 @@ use personal_agent_database::repo::{
     finish_worker_job, get_agent, get_run, get_tool_call, get_worker, get_worker_job,
     insert_pairing_code, insert_worker, insert_worker_credential, list_claimable_jobs,
     list_stale_online_workers, list_tool_calls, mark_job_progress, mark_worker_offline,
-    mark_worker_online, requeue_unstarted_jobs, touch_worker, transition_run, unknown_started_jobs,
-    validate_json_schema, PairingRecord, Transition, WorkerJobRecord, WorkerRecord,
+    mark_worker_online, requeue_unstarted_jobs, store_artifact, touch_worker, transition_run,
+    unknown_started_jobs, validate_json_schema, ArtifactRecord, PairingRecord, Transition,
+    WorkerJobRecord, WorkerRecord,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -211,6 +212,42 @@ impl AgentRuntime {
             job_id,
             worker_id,
             if started { "running" } else { "acknowledged" },
+            self.now_ms(),
+        )
+        .await
+    }
+
+    pub async fn accept_worker_artifact(
+        &self,
+        worker_id: Uuid,
+        job_id: Uuid,
+        filename: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<ArtifactRecord, AppError> {
+        let job = get_worker_job(&self.db, job_id).await?;
+        if job.worker_id != Some(worker_id) {
+            return Err(AppError::Permission {
+                message: "任务不属于这个 Worker".into(),
+            });
+        }
+        if !matches!(
+            job.status.as_str(),
+            "dispatched" | "acknowledged" | "running"
+        ) {
+            return Err(AppError::Conflict {
+                message: "任务已经结束，不能再上传产物".into(),
+            });
+        }
+        store_artifact(
+            &self.db,
+            &self.config.artifact_root,
+            self.config.artifact_max_bytes,
+            filename,
+            mime_type,
+            bytes,
+            "worker_job",
+            job_id,
             self.now_ms(),
         )
         .await

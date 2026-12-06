@@ -56,6 +56,6 @@ personal-agent-database ----> SQLite WAL
 
 ## 还没有运行的模块
 
-Tool Gateway 已执行云端只读工具，并提供 `delegate`。需要审批的调用会停下，直到决定携带相同的 payload hash。Task Engine 已按依赖执行步骤，步骤停在审批时会在批准后继续。委派会写入 Agent 消息，并为目标新建私有 Thread；调用方拿不到对方的原有对话。记忆按拥有者和授权注入上下文，默认不共享私有记忆。反思是平行 Run，不改主 Run，接受后才把发现注入后续上下文。事件先落库，再按触发器投递；调度到点后写入同一条入口。Worker 从本机主动连接环回 gRPC，云端不执行 `execution_location=worker` 的工具。配置密码后，管理 API 需要会话。进程在 `/` 提供管理界面。审计查询和外部 HTTP Outbox 仍只有表结构或配置项。不要从目录名称推断其余模块已经可执行。
+Tool Gateway 已执行云端只读工具，并提供 `delegate`。需要审批的调用会停下，直到决定携带相同的 payload hash。Task Engine 已按依赖执行步骤，步骤停在审批时会在批准后继续。委派会写入 Agent 消息，并为目标新建私有 Thread；调用方拿不到对方的原有对话。记忆按拥有者和授权注入上下文，默认不共享私有记忆。反思是平行 Run，不改主 Run，接受后才把发现注入后续上下文。事件先落库，再按触发器投递；调度到点后写入同一条入口。Worker 从本机主动连接 gRPC。没有 TLS 时只能绑定环回地址；配置证书和私钥后可以接受非环回连接。云端不执行 `execution_location=worker` 的工具。文件、shell 和浏览器在 Worker 进程里执行，读到的文件可以按内容哈希上传。配置密码后，管理 API 需要会话。进程在 `/` 提供 React 管理界面。审计查询、产物共享和 Reconciliation 还没有。不要从目录名称推断其余模块已经可执行。
 
 目标形态仍然是规格中的模块化单体：Router、常驻专业 Agent、临时 Agent、平行 Reflection、Webhook 加 Reconciliation、出站 Worker。拆分服务或增加基础设施之前，必须先有测试证明单进程方案不够。

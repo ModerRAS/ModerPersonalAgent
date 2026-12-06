@@ -2,8 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State;
-use axum::http::{header, HeaderMap, Method, Request};
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -143,6 +143,8 @@ pub async fn guard(
 fn is_public(method: &Method, path: &str) -> bool {
     path == "/"
         || path == "/console"
+        || path.starts_with("/assets/")
+        || path == "/favicon.ico"
         || path == "/api/v1/health"
         || path == "/api/v1/ready"
         || path.starts_with("/api/v1/webhooks/")
@@ -291,11 +293,35 @@ pub(crate) async fn logout_route(
     Ok(response)
 }
 
-pub(crate) async fn console_page() -> impl IntoResponse {
+pub(crate) async fn console_page() -> Response {
+    web_response("index.html")
+}
+
+pub(crate) async fn web_asset(Path(path): Path<String>) -> Response {
+    web_response(&format!("assets/{path}"))
+}
+
+fn web_response(path: &str) -> Response {
+    use include_dir::{include_dir, Dir};
+    static WEB: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../web/dist");
+    let Some(file) = WEB.get_file(path) else {
+        return (StatusCode::NOT_FOUND, "页面不存在").into_response();
+    };
+    let content_type = if path.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else {
+        "text/html; charset=utf-8"
+    };
     (
-        [(header::CACHE_CONTROL, "no-store")],
-        axum::response::Html(include_str!("console.html")),
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        file.contents(),
     )
+        .into_response()
 }
 
 fn random_token() -> Result<String, AppError> {

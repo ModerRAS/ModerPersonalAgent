@@ -108,7 +108,7 @@ impl ModelProvider for MockProvider {
     }
 }
 
-/// `/tool echo 文本`、`/tool clock`、`/tool local_echo 文本`、`/tool delegate 名字 指令`、`/tool remember 标题 内容` 或 `/tool 其他名称` 让 Mock 返回工具调用。
+/// `/tool echo 文本`、`/tool clock`、`/tool local_echo 文本`、`/tool local_fs 操作 路径`、`/tool local_shell 参数...`、`/tool local_browser 地址`、`/tool delegate 名字 指令`、`/tool remember 标题 内容` 或 `/tool 其他名称` 让 Mock 返回工具调用。
 /// 这是测试替身，不是用户协议。同一条用户消息之后如果已经有 tool 消息，则返回文本。
 fn scripted_tool_response(request: &ModelRequest) -> Option<ModelResponse> {
     let last_user = request
@@ -136,6 +136,32 @@ fn scripted_tool_response(request: &ModelRequest) -> Option<ModelResponse> {
                 "instruction": instruction,
             })
             .to_string(),
+        )
+    } else if let Some(rest) = rest.strip_prefix("local_fs ") {
+        let (op, path) = rest.split_once(' ')?;
+        (
+            "local_fs",
+            serde_json::json!({ "op": op, "path": path }).to_string(),
+        )
+    } else if let Some(rest) = rest.strip_prefix("local_fs_write ") {
+        let (path, content) = rest.split_once(' ')?;
+        (
+            "local_fs_write",
+            serde_json::json!({ "path": path, "content": content }).to_string(),
+        )
+    } else if let Some(rest) = rest.strip_prefix("local_shell ") {
+        let argv: Vec<&str> = rest.split_whitespace().collect();
+        if argv.is_empty() {
+            return None;
+        }
+        (
+            "local_shell",
+            serde_json::json!({ "argv": argv }).to_string(),
+        )
+    } else if let Some(url) = rest.strip_prefix("local_browser ") {
+        (
+            "local_browser",
+            serde_json::json!({ "url": url }).to_string(),
         )
     } else if let Some(text) = rest.strip_prefix("local_echo ") {
         (

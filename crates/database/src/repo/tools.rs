@@ -319,6 +319,77 @@ pub async fn ensure_builtin_tools(
         },
     )
     .await?;
+    let fs_input = r#"{"type":"object","additionalProperties":false,"required":["op","path"],"properties":{"op":{"type":"string"},"path":{"type":"string"}}}"#;
+    let fs_output = r#"{"type":"object","additionalProperties":false,"required":["op","path"],"properties":{"op":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"},"entries":{"type":"array","items":{"type":"string"}}}}"#;
+    ensure_one(
+        db,
+        NewTool {
+            name: "local_fs".into(),
+            description: "让本地 Worker 在工作目录内读取或列出文件。云端不访问这些文件。".into(),
+            execution_location: "worker".into(),
+            input_schema_json: fs_input.into(),
+            output_schema_json: fs_output.into(),
+            permission_policy: "auto".into(),
+            timeout_ms: 15_000,
+            idempotency: "idempotent".into(),
+            now_ms,
+        },
+    )
+    .await?;
+    let write_input = r#"{"type":"object","additionalProperties":false,"required":["path","content"],"properties":{"path":{"type":"string"},"content":{"type":"string"}}}"#;
+    let write_output = r#"{"type":"object","additionalProperties":false,"required":["path","bytes"],"properties":{"path":{"type":"string"},"bytes":{"type":"integer"}}}"#;
+    ensure_one(
+        db,
+        NewTool {
+            name: "local_fs_write".into(),
+            description: "让本地 Worker 在工作目录内写入文件。需要审批，云端不写文件。".into(),
+            execution_location: "worker".into(),
+            input_schema_json: write_input.into(),
+            output_schema_json: write_output.into(),
+            permission_policy: "approval".into(),
+            timeout_ms: 15_000,
+            idempotency: "non_idempotent".into(),
+            now_ms,
+        },
+    )
+    .await?;
+    let shell_input = r#"{"type":"object","additionalProperties":false,"required":["argv"],"properties":{"argv":{"type":"array","items":{"type":"string"}}}}"#;
+    let shell_output = r#"{"type":"object","additionalProperties":false,"required":["exit_code","stdout","stderr"],"properties":{"exit_code":{"type":"integer"},"stdout":{"type":"string"},"stderr":{"type":"string"}}}"#;
+    ensure_one(
+        db,
+        NewTool {
+            name: "local_shell".into(),
+            description: "让本地 Worker 按参数数组运行允许的命令，不经过 shell 解释。需要审批。"
+                .into(),
+            execution_location: "worker".into(),
+            input_schema_json: shell_input.into(),
+            output_schema_json: shell_output.into(),
+            permission_policy: "approval".into(),
+            timeout_ms: 20_000,
+            idempotency: "non_idempotent".into(),
+            now_ms,
+        },
+    )
+    .await?;
+    let browser_input = r#"{"type":"object","additionalProperties":false,"required":["url"],"properties":{"url":{"type":"string"}}}"#;
+    let browser_output = r#"{"type":"object","additionalProperties":false,"required":["title","text"],"properties":{"title":{"type":"string"},"text":{"type":"string"}}}"#;
+    ensure_one(
+        db,
+        NewTool {
+            name: "local_browser".into(),
+            description:
+                "让本地 Worker 用无头浏览器打开 http 或 https 页面并返回标题和正文。需要审批。"
+                    .into(),
+            execution_location: "worker".into(),
+            input_schema_json: browser_input.into(),
+            output_schema_json: browser_output.into(),
+            permission_policy: "approval".into(),
+            timeout_ms: 20_000,
+            idempotency: "non_idempotent".into(),
+            now_ms,
+        },
+    )
+    .await?;
     Ok(())
 }
 

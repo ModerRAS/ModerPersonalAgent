@@ -53,6 +53,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(auth::console_page))
         .route("/console", get(auth::console_page))
+        .route("/assets/*path", get(auth::web_asset))
+        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/api/v1/session",
             get(auth::session_route)
@@ -141,6 +143,7 @@ pub fn router(state: AppState) -> Router {
             get(list_schedule_route).post(create_schedule_route),
         )
         .route("/api/v1/scheduler/tick", post(tick_schedule_route))
+        .route("/api/v1/outbox/http", post(enqueue_http_route))
         .route("/api/v1/worker-pairings", post(create_pairing_route))
         .route("/api/v1/workers", get(list_worker_route))
         .route("/api/v1/workers/:id/revoke", post(revoke_worker_route))
@@ -1363,6 +1366,33 @@ async fn create_schedule_route(
 async fn tick_schedule_route(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let fired = state.runtime.tick_schedules().await?;
     Ok(Json(json!({ "fired": fired })))
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpOutboxBody {
+    url: String,
+    #[serde(default)]
+    secret_ref: String,
+    body: Value,
+}
+
+async fn enqueue_http_route(
+    State(state): State<AppState>,
+    Json(body): Json<HttpOutboxBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let record = state
+        .runtime
+        .enqueue_http_delivery(&body.url, &body.secret_ref, &body.body)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": record.id,
+            "status": record.status,
+            "attempts": record.attempts,
+            "last_error": record.last_error,
+        })),
+    ))
 }
 
 #[derive(Deserialize)]

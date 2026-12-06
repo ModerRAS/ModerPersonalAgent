@@ -63,7 +63,7 @@
 - `artifacts`、`artifact_links`：文件本体不进 SQLite。关联表表达归属。
 - `approvals`：状态不含 `consumed`。消费时间在 `consumed_at`。
 - `audit_logs`：追加触发器拒绝更新和删除。
-- `outbox`：进程内至少一次投递。当前只领取 `trigger.dispatched`，不向外部 HTTP 发送。
+- `outbox`：至少一次投递。`trigger.dispatched` 在进程内启动 Run。`http.delivery` 发到外部 HTTP。连接失败可以重试；请求已经发出但响应无法确认时记为 failed，`last_error` 以 `unknown:` 开头，并且不再领取。
 - `usage_ledger`：Token 和费用。费用是整数微单位。
 
 ## 0008 搜索

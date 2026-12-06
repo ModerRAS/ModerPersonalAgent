@@ -29,6 +29,7 @@ pub struct Config {
     pub budgets: BudgetConfig,
     pub worker: WorkerConfig,
     pub event: EventConfig,
+    pub http: HttpConfig,
     pub reflection: ReflectionConfig,
     pub artifacts: ArtifactConfig,
     pub logging: LoggingConfig,
@@ -107,6 +108,15 @@ pub struct WorkerConfig {
     pub heartbeat_interval_seconds: u64,
     pub offline_timeout_seconds: u64,
     pub job_lease_seconds: u64,
+    pub tls_cert: String,
+    pub tls_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HttpConfig {
+    pub allow_loopback: bool,
+    pub timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -235,6 +245,17 @@ impl Default for WorkerConfig {
             heartbeat_interval_seconds: 15,
             offline_timeout_seconds: 45,
             job_lease_seconds: 60,
+            tls_cert: String::new(),
+            tls_key: String::new(),
+        }
+    }
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            allow_loopback: false,
+            timeout_ms: 5_000,
         }
     }
 }
@@ -390,10 +411,20 @@ impl Config {
             .grpc_bind
             .parse::<std::net::SocketAddr>()
             .map_err(|_| ConfigError::Invalid("worker.grpc_bind 必须是 host:port".into()))?;
-        if !worker_bind.ip().is_loopback() {
+        let tls_cert = self.worker.tls_cert.trim();
+        let tls_key = self.worker.tls_key.trim();
+        if tls_cert.is_empty() != tls_key.is_empty() {
+            return Err(ConfigError::Invalid(
+                "Worker TLS 必须同时配置证书和私钥路径".into(),
+            ));
+        }
+        if !worker_bind.ip().is_loopback() && tls_cert.is_empty() {
             return Err(ConfigError::Invalid(
                 "Worker gRPC 在启用 TLS 之前只能绑定环回地址".into(),
             ));
+        }
+        if self.http.timeout_ms == 0 {
+            return Err(ConfigError::Invalid("HTTP 超时必须大于 0".into()));
         }
         if self.worker.offline_timeout_seconds == 0 || self.worker.job_lease_seconds == 0 {
             return Err(ConfigError::Invalid(
@@ -498,5 +529,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("password_env"));
+    }
+
+    #[test]
+    fn worker_tls_allows_a_non_loopback_bind() {
+        let error = Config::parse(
+            r#"
+            [worker]
+            grpc_bind = "0.0.0.0:50051"
+            "#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("TLS"));
+        Config::parse(
+            r#"
+            [worker]
+            grpc_bind = "0.0.0.0:50051"
+            tls_cert = "cert.pem"
+            tls_key = "key.pem"
+            "#,
+        )
+        .unwrap();
     }
 }

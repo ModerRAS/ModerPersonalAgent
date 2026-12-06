@@ -14,20 +14,42 @@ pub mod worker_pb {
 
 use worker_pb::worker_service_server::{WorkerService, WorkerServiceServer};
 use worker_pb::{
-    server_frame, worker_frame, Error, HeartbeatAck, JobDispatch, RegisterAck, ServerFrame,
-    WorkerFrame,
+    server_frame, worker_frame, ArtifactAck, Error, HeartbeatAck, JobDispatch, RegisterAck,
+    ServerFrame, WorkerFrame,
 };
 
-pub async fn serve(bind: SocketAddr, runtime: AgentRuntime) -> anyhow::Result<SocketAddr> {
+pub struct WorkerTlsFiles {
+    pub cert_path: String,
+    pub key_path: String,
+}
+
+pub async fn serve(
+    bind: SocketAddr,
+    runtime: AgentRuntime,
+    tls: Option<WorkerTlsFiles>,
+) -> anyhow::Result<SocketAddr> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let local = listener.local_addr()?;
     if let Ok(path) = std::env::var("PA_WORKER_ADDR_FILE") {
         std::fs::write(path, local.to_string())?;
     }
-    tracing::info!(address = %local, "worker_grpc_listening");
+    tracing::info!(address = %local, tls = tls.is_some(), "worker_grpc_listening");
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let mut builder = tonic::transport::Server::builder();
+    if let Some(files) = tls {
+        let cert = tokio::fs::read(&files.cert_path)
+            .await
+            .map_err(|_| anyhow::anyhow!("无法读取 Worker TLS 证书"))?;
+        let key = tokio::fs::read(&files.key_path)
+            .await
+            .map_err(|_| anyhow::anyhow!("无法读取 Worker TLS 私钥"))?;
+        let identity = tonic::transport::Identity::from_pem(cert, key);
+        builder = builder
+            .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+            .map_err(|err| anyhow::anyhow!("Worker TLS 配置无效：{err}"))?;
+    }
     tokio::spawn(async move {
-        if let Err(err) = tonic::transport::Server::builder()
+        if let Err(err) = builder
             .add_service(WorkerServiceServer::new(WorkerGrpc { runtime }))
             .serve_with_incoming(incoming)
             .await
@@ -163,6 +185,27 @@ async fn handle_frame(
             runtime
                 .fail_worker_job(worker_id, job_id, "Worker 取消了任务")
                 .await?;
+        }
+        Some(worker_frame::Body::ArtifactUpload(body)) => {
+            let job_id = parse_job(&body.job_id)?;
+            let artifact = runtime
+                .accept_worker_artifact(
+                    worker_id,
+                    job_id,
+                    &body.filename,
+                    &body.mime_type,
+                    &body.content,
+                )
+                .await?;
+            let _ = tx
+                .send(Ok(ServerFrame {
+                    body: Some(server_frame::Body::ArtifactAck(ArtifactAck {
+                        job_id: body.job_id,
+                        artifact_id: artifact.id.to_string(),
+                        content_hash: artifact.content_hash,
+                    })),
+                }))
+                .await;
         }
         _ => {
             return Err(personal_agent_common::AppError::Validation {
