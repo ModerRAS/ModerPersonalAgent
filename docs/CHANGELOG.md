@@ -1,0 +1,29 @@
+# 变更记录
+
+## 0.1.0 - 2026-12-05
+
+第一轮工程基线。
+
+- 建立 Rust Workspace：common、config、database、model、runtime、api、app。
+- 加入 SQLite WAL、十个迁移和单写入器。
+- 实现 Agent、Version、Thread、Message、Run、Context Snapshot 和 Model Request。
+- 用 Mock 模型和 OpenAI 兼容客户端完成一轮对话执行。
+- 提供最小 HTTP API 和 SSE。
+- 进程启动时识别未完成 Run：已发出的模型请求标为 unknown，未发出的标为 failed。
+- 补齐实施文档、示例配置和 systemd 单元。
+- 增加进程级端到端测试：真实二进制的启动、对话、流式输出、执行中取消、重启后历史保留和 unknown 恢复。
+- 接入 Tool Gateway：内置只读 echo 和 clock，Schema 校验，auto / approval / deny，幂等复用，超时和取消，重启时把 running 工具调用标为 unknown。
+- 接入 Task Engine：按依赖顺序执行步骤，支持四种失败策略、幂等键、执行中取消，以及 unknown 步骤停止任务且不自动继续。
+- 审批通过前复核 payload hash。摘要一致才执行工具并继续原来的 Run；拒绝、过期或摘要不一致都不会调用处理函数。
+- 接入多 Agent 委派：私有 Thread、只回传回复、幂等键、拒绝自己、Router 和临时发起方，以及 unknown 不自动重试。
+- 接入记忆：不可变版本、用户和 Agent 归属、显式授权、FTS 检索，以及只把可见记忆注入上下文。
+- 接入反思：平行 Run、基础修订、过期、只读、接受后注入上下文，以及次数和平行上限。
+- 接入事件入口和调度：先落库去重，HMAC Webhook，触发器投递，进程内 Outbox，以及 once、interval 和每天一次的 cron。漏执行按 skip、fire_once 或 fire_all 处理。
+- 接入本地 Worker：环回地址上的双向 gRPC、配对码和凭据哈希、心跳超时、`local_echo` 派发。未开始的任务可以重排，已经开始的任务断线后标为 unknown。
+
+- 接入单用户登录和管理界面：会话和 CSRF 只存哈希，密码留在环境变量。启用登录后，审批决定者是操作者。界面可以创建 Agent、对话、发送消息并处理审批。
+- 调度接受标准五段 cron。Outbox 可以发到外部 HTTP，连接失败可重试，发出后无法确认则不再重试，并拒绝私网目标。
+- Worker 可以启用 TLS，上传按内容哈希保存的产物，并在本机执行文件、shell 和浏览器。写入、shell 和浏览器需要审批。
+- 管理界面改为 React，构建结果由进程直接提供。
+
+还没有产物在 Agent 之间共享、Reconciliation、审计查询和 Secret Store。

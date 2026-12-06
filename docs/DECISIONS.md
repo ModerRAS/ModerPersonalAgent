@@ -1,0 +1,119 @@
+# 架构决策
+
+这里记录已经落地的决定。后续如果要改，先补一条新记录，不要直接改掉旧行为。
+
+## ADR-001 模块化单体
+
+Cloud Brain 是一个 Rust 进程。模块通过 Rust 接口和数据库通信，不拆微服务，不引入 Redis、PostgreSQL、NATS、Kafka、Temporal 或 Kubernetes。
+
+## ADR-002 状态机采用第一份规格
+
+Agent 只有 `active`、`disabled`、`archived`。没有 `draft`。Run 使用 `pending`、`running`、`waiting`、`succeeded`、`failed`、`cancelled`、`unknown`。`unknown` 不是终态，也不能直接改成 `cancelled`。等待原因放在 `wait_reason`，不拆成 `waiting_model` 之类的状态。
+
+## ADR-003 标识和时间
+
+主键是 UUIDv7，数据库里存 TEXT。业务时间是 UTC Unix 毫秒。JSON 字段用 TEXT，并用 `json_valid()` 约束。
+
+## ADR-004 迁移顺序
+
+`model_profiles` 放在 `0001_core.sql`，因为 Agent Version 要引用它。`messages` 放在 `0002_execution.sql`，因为它要引用 Agent Run。版本表使用 sqlx 的 `_sqlx_migrations`，不再自建 `schema_migrations`。
+
+## ADR-005 不建立循环外键
+
+`agent_runs` 用可延迟外键指向 `task_steps`。`task_steps.agent_run_id` 不反向声明外键，由应用保证。复合外键要求被引用列按同样顺序具有 UNIQUE。
+
+## ADR-006 记忆归属
+
+`memories.owner_type` 只有 `user` 和 `agent`。共享通过 `memory_grants`，不因为协作关系自动共享私有记忆。
+
+## ADR-007 单写入器
+
+所有写操作进入一个有界队列和一条 SQLite 连接。读使用连接池。`batch_size` 被解析，但不把无关业务事务合并到同一个 SQLite 事务。事务里不能等待模型、Worker 或 HTTP。
+
+## ADR-008 费用零值
+
+费用和 Token 上限小于或等于 0 表示不启用。判断是 `projected > limit`。没有内置供应商价目表。Mock 费用是 0。
+
+## ADR-009 模型副作用
+
+连接失败是可重试的 `Unavailable`。请求发出后超时或响应丢失是 `ResponseLost`，Run 进入 `unknown`，不自动再调用一次。供应商返回了 HTTP 错误体，则视为已确认失败。
+
+## ADR-010 启动恢复
+
+`running` 且存在 `started` 模型请求：模型请求和 Run 都标为 `unknown`。`running` 且存在 `running` 工具调用：工具调用和 Run 都标为 `unknown`，不自动再执行。`running` 但模型请求和工具都没有处于未确认状态：Run 标为 `failed`，原因是执行被中断，不重新排队。`pending` 保持 `pending`，并出现在恢复报告里。`waiting` 保持等待。
+
+## ADR-011 工具调用只经过 Tool Gateway
+
+模型返回工具调用后，模型请求记为 `succeeded`，然后进入 Tool Gateway。`auto` 且执行位置为 `cloud` 的工具在 Schema 通过后执行，结果写回对话并进入下一轮模型调用。`deny`、参数不合法、未注册、没有执行器，以及 `worker` / `external` 工具都不会调用处理函数。`approval` 写入待审批记录并把 Run 改为 `waiting`。超时或执行中断记为 `unknown`，不自动重试。幂等工具的成功结果按参数复用。
+
+## ADR-012 并发
+
+Agent Run 硬限制和单 Agent 上限会拒绝超出的请求。软限制只记录警告。单 Agent 配置项名字沿用 `per_agent_soft_limit`，执行时按硬上限处理。模型请求并发和 Worker Job 并发尚未执行。
+
+## ADR-013 实时通道
+
+用户流式输出使用 SSE。Worker 以后使用 gRPC 双向流。本轮不引入 WebSocket。`GET /runs/{id}/events` 只回放已落库的文本。
+
+## ADR-014 认证后置
+
+V1 是单用户，但认证留到 Phase 9。在此之前 API 默认绑定 `127.0.0.1`。不要把未认证的服务暴露到公网。
+
+## ADR-015 密钥
+
+配置和数据库只保存 `secret_ref`。OpenAI 兼容客户端从该环境变量读取密钥。`Debug` 输出固定写成 `<redacted>`。错误信息不包含响应正文，避免把密钥打进日志。
+
+## ADR-016 全文检索
+
+Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内容表使用底层 INTEGER rowid。FTS 是派生索引。搜索结果即使以后暴露，也必须再做权限过滤。
+
+## ADR-017 审批消费
+
+审批状态保持规格中的 `pending`、`approved`、`rejected`、`expired`、`cancelled`。消费使用 `consumed_at`，不新增 `consumed` 状态。执行前比较调用方提交的 hash、库存 hash 和当前参数的 SHA-256。三者不一致就不改状态、不调用处理函数。批准和执行开始放在同一个写入事务里，避免两次批准都执行。
+
+## ADR-018 Worker 队列
+
+尚未分派的 Worker Job 允许 `worker_id` 为空。Worker 表不保存长期明文凭据。
+
+## ADR-019 测试同步级别
+
+生产默认 `synchronous = NORMAL`。会关闭再打开数据库的测试使用 `FULL`，并在重新打开前做 checkpoint。
+
+## ADR-020 许可
+
+仓库根目录的 LICENSE 是 GPL-3，因此 crate 使用 `GPL-3.0-only`。
+
+## ADR-021 查询方式
+
+数据库访问使用 sqlx 运行时查询，而不是编译期 `query!` 宏。这样不要求构建机预先准备离线数据库。迁移文件仍然是 schema 的事实来源。
+
+## ADR-022 上下文预算
+
+第一版 Context Builder 按字符数除以 4 估算 Token。历史从最旧的一条开始丢弃，但始终保留最后一条用户消息。装不下最后一条时，Run 失败，不静默截断。当时记忆检索还没有接入，引用是空数组。ADR-025 之后，实际注入的记忆写入 `memory_refs`；预算不足时先丢掉重要性较低的记忆。
+
+## ADR-023 任务执行
+
+每个步骤是任务私有 Thread 上的一次 Agent Run，这样历史、工具和取消都复用现有执行器。调度一次只取一个依赖已满足的步骤，不并行。`unknown` 表示副作用可能已经发生，任务停住，不重试，也不启动新步骤。`retry_then_fail` 只重试已确认失败的步骤。`manual_recovery` 的 resume 不恢复仍在 waiting 的审批。启动时先恢复 Run，再恢复任务；步骤已经是 unknown 时不继续调用模型。
+
+## ADR-024 委派不共享对话
+
+委派只传递一条指令。目标 Agent 在新的私有 Thread 上执行，上下文里没有调用方或其他 Thread 的历史。调用方只保存目标的助手回复。Router 和专业 Agent 可以发起；临时 Agent 不能。目标必须是唯一的启用中专业或临时 Agent，不能是自己，也不能是 Router。已经处于委派中的 Run 不能再委派。幂等键命中时返回已有记录，不创建第二次执行。目标 Run 为 unknown 时，调用方也记为 unknown，不自动重试。
+
+## ADR-025 记忆可见性
+
+记忆的拥有者是 user 或 agent。Agent 执行时只能注入三类 active 记忆：自己拥有的、当前 Thread 用户拥有的，以及 `memory_grants` 授给该 Agent 或该用户的。没有授权时，看不到其他 Agent 的私有记忆。`read` 不能追加版本，`write` 可以。版本表拒绝更新和删除。内容不变时不新增版本。归档和 tombstone 退出上下文和检索。上下文快照的 `memory_refs` 记录实际注入的记忆 ID。全文检索复用同一条可见性条件。
+
+## ADR-026 反思不改主 Run
+
+反思创建新的私有 Thread 和 `fork_type=reflection` 的 Run，并记下当时的快照修订。它不迁移主 Run 的状态，不改主 Run 的结果，也不改主 Thread 里已经存在的消息。模型如果在反思中请求工具，这次 Run 失败，处理函数不会被调用。主 Run 的执行修订或更新的快照超过基础修订时，反思记为 stale，不能接受。只有 `accept` 才追加一条 `context_injection`。这条消息不属于主 Run。反思不能再发起反思。次数和同时进行的条数分别受 `max_reflection_runs` 和 `max_parallel_runs` 限制。
+
+## ADR-027 事件先落库，调度走同一入口
+
+事件在返回成功之前先提交。带外部 ID 时按来源名和外部 ID 返回已有记录，不另开 Run。没有外部 ID 时，在配置的时间窗内按来源名和载荷哈希去重。Webhook 只保存 `secret_ref`。签名是正文的 HMAC-SHA256，比对失败或环境变量缺失时返回 403，并且不插入事件。日志和错误信息不包含密钥。触发器 `approval_policy=required` 只记录 skipped。事件 Run 的 `trigger_type` 是 `event`，因此不会按用户消息的风险策略自动反思。Outbox 保证同一投递最多启动一次 Run；结果 unknown 时不重试。调度不直接调用模型，而是写入 `source_type=scheduler` 的事件。漏执行的 `skip` 不触发，`fire_once` 只补最近一个槽，`fire_all` 按槽补齐并限制单次数量。cron 使用五段表达式和显式时区偏移。日和星期都受限制时按或关系计算。Outbox 的 `http.delivery` 发到外部 HTTP：连接失败可重试，发出后无法确认则标为 unknown 并不再重试。
+
+## ADR-028 Worker 凭据和已开始任务
+
+配对码和长期凭据只保存 SHA-256，明文不进 `workers` 表，也不写日志。配对码消费和 Worker 登记放在调用方顺序完成；码过期、已用或不存在时返回同一句“无效”，不回显原文。没有同时配置证书和私钥时，gRPC 拒绝非环回绑定。能力声明不是授权，云端仍不执行 `execution_location=worker` 的工具。写入、shell 和浏览器先走审批，批准后才派发。文件路径限制在 Worker 工作目录内。shell 使用参数数组，不经过 shell 解释器。幂等工具只在上一次调用已经 succeeded 时复用结果。未开始的 Job 在断线后回到队列。已经写入 `started_at` 的 Job 标为 unknown，Run 先从 waiting 回到 running，再进入 unknown，不自动派发第二次。等待中的 Run 不能直接改成 unknown。
+
+## ADR-029 单用户会话
+
+操作者密码只放在 `auth.password_env` 指向的环境变量里，不写入配置文件或数据库。会话令牌和 CSRF 令牌只保存 SHA-256。Cookie `pa_session` 是 HttpOnly、SameSite=Strict。修改请求必须带 `X-CSRF-Token`，并且和库存哈希一致。错误密码和过多尝试的错误信息不包含提交的密码。启用登录后，审批 `decided_by` 使用配置中的操作者名称。未启用时服务只能绑定环回地址，决定者保持 `local-operator`。Webhook 继续使用 HMAC，不要求会话。
