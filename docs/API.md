@@ -165,7 +165,7 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 - `GET /reflections/{id}`
 - `POST /reflections/{id}/decide` 的 `decision` 只能是 `accept`、`reject`、`defer` 或 `request_more`。
 
-反思使用新的私有 Thread。响应里的 `parent_run` 仍是原来的状态和结果。`accept` 在主 Thread 追加一条 `context_injection`，不改主 Run。基础修订已经落后时，状态变为 `stale`，接受会返回 409，并且不注入。反思次数用尽返回 429 预算错误，平行条数用尽返回 429 过载。不能对反思再发起反思。
+反思使用新的私有 Thread。响应里的 `parent_run` 仍是原来的状态和结果。`accept` 在主 Thread 追加一条 user 角色的 `context_injection`，不改主 Run。检查器把它视为不可信来源，不放进系统提示。基础修订已经落后时，状态变为 `stale`，接受会返回 409，并且不注入。反思次数用尽返回 429 预算错误，平行条数用尽返回 429 过载。不能对反思再发起反思。
 
 默认策略 `risk_based`：成功的用户 Run 如果执行过工具，响应返回前会再发起一条 final 反思。这条自动反思失败不会改变主 Run。`manual` 不自动发起。`always` 对每次成功的用户 Run 都发起。
 
@@ -201,6 +201,28 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 - `GET /workers` 返回已登记的 Worker，不包含凭据。
 - `POST /workers/{id}/revoke` 吊销 Worker 和仍有效的凭据。
 
-Worker 使用 gRPC `WorkerService.Attach` 主动连接。配置了 `worker.tls_cert` 和 `worker.tls_key` 时这条连接使用 TLS，非环回绑定必须同时给出这两个文件。第一帧必须是 Hello。配对成功后的 RegisterAck 带一次性凭据；重连时凭据为空。`execution_location=worker` 的工具会让 Run 进入 `waiting`，`wait_reason` 为 `worker`。云端不执行这类工具。`local_fs_write`、`local_shell` 和 `local_browser` 先进入审批，批准后才派发。Worker 可以在任务仍处于 dispatched、acknowledged 或 running 时上传产物，服务端回 `ArtifactAck`。
+Worker 使用 gRPC `WorkerService.Attach` 主动连接。配置了 `worker.tls_cert` 和 `worker.tls_key` 时这条连接使用 TLS，非环回绑定必须同时给出这两个文件。第一帧必须是 Hello。配对成功后的 RegisterAck 带一次性凭据；重连时凭据为空。`execution_location=worker` 的工具会让 Run 进入 `waiting`，`wait_reason` 为 `worker`。云端不执行这类工具。`local_fs_write`、`local_shell` 和 `local_browser` 先进入审批，批准后才派发。Worker 可以在任务仍处于 dispatched、acknowledged 或 running 时上传产物，服务端回 `ArtifactAck`。上传成功后，该 Run 的 Agent 得到一条 `produced` 关系。
+
+## Artifact
+
+- `GET /agents/{id}/artifacts` 返回该 Agent 的产物链接。字段是 `id`、`filename`、`mime_type`、`size_bytes`、`content_hash`、`status` 和 `relation_type`。不返回存储路径。
+- `GET /artifacts/{id}` 返回同一份元数据，没有 `relation_type`，也没有存储路径。
+- `POST /artifacts/{id}/shares` 接收 `{ "grantee_agent_id": "..." }`。产物必须是 `ready`。新共享返回 201，关系是 `share`，`replayed` 为 false。目标 Agent 已经有这条产物的任意 Agent 链接时返回 200，`replayed` 为 true，并带回原关系。两种情况都不复制文件。共享不会自动传给其他 Agent。
+
+## Secret
+
+- `GET /secrets` 返回已登记的环境变量名。
+- `GET /secrets/{name}` 返回一条引用。
+- `POST /secrets` 接收 `{ "name": "OPENAI_API_KEY", "purpose": "model" }`。`name` 必须是环境变量名。`purpose` 是 `model`、`webhook`、`http`、`operator`、`master` 或 `other`。新建返回 201，相同名字和用途再次登记返回 200。请求体若包含 `value`、`secret`、`password`、`api_key`、`token`、`credential` 或 `master_key`，返回 400，消息是“不能提交密钥明文”，不回显提交的值。响应和数据库都没有密钥。
+
+`[secrets] master_key_env` 为空表示不启用。非空时，进程在连接数据库前读取该变量，要求至少 16 个字符，然后丢掉明文。
+
+## Audit
+
+- `GET /audit-logs` 可按 `resource_type`、`resource_id` 和 `action` 过滤。`limit` 默认 50，限制在 1 到 100。`offset` 默认 0。结果按时间升序。没有创建、修改或删除审计的客户端接口。表触发器拒绝更新和删除。
+
+## Reconciliation
+
+- `POST /reconciliation` 立即执行一次核对，返回 `events_recovered`、`outbox_claimed`、`schedules_fired`、`deliveries_repaired` 和 `unknown_left_alone`。已经是 unknown 的 Run、工具、Worker 任务和不再重试的 Outbox 保持原状。进程内每秒也会执行一次。只有真的补上投递、领走 Outbox、恢复事件或触发调度时才写 `reconciliation.run` 审计。
 
 Mock 模型在用户消息以 `/tool ` 开头时返回工具调用，供没有 API Key 的测试使用。`/tool echo 文本` 调用内置只读 echo，`/tool clock` 返回当前 UTC 毫秒，`/tool local_echo 文本`、`/tool local_fs 操作 路径`、`/tool local_fs_write 路径 内容`、`/tool local_shell 参数...` 和 `/tool local_browser 地址` 交给声明了同名能力的 Worker。`/tool delegate 名字 指令` 调用委派，`/tool remember 标题 内容` 写入当前 Agent 的记忆。其他名称会记为未注册工具并失败。这不是面向用户的正式命令协议。步骤内容可以使用同样的测试写法。测试进程可以设置 `PA_TEST_TOOL_APPROVAL=echo`，让内置 echo 在新数据库里要求审批。这只用于测试。

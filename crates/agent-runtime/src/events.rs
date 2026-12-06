@@ -336,11 +336,12 @@ impl AgentRuntime {
     }
 
     pub async fn dispatch_outbox(&self) -> Result<(), AppError> {
-        self.drain_outbox().await
+        self.drain_outbox().await.map(|_| ())
     }
 
-    async fn drain_outbox(&self) -> Result<(), AppError> {
+    pub(crate) async fn drain_outbox(&self) -> Result<usize, AppError> {
         let claimed = claim_outbox(&self.db, self.now_ms(), OUTBOX_LEASE_MS, 16).await?;
+        let count = claimed.len();
         for item in claimed {
             match item.event_type.as_str() {
                 "trigger.dispatched" => self.deliver_outbox(item).await?,
@@ -358,7 +359,7 @@ impl AgentRuntime {
                 }
             }
         }
-        Ok(())
+        Ok(count)
     }
 
     async fn deliver_outbox(&self, item: OutboxRecord) -> Result<(), AppError> {
@@ -710,8 +711,10 @@ fn verify_signature(
         .strip_prefix("sha256=")
         .unwrap_or(provided)
         .to_ascii_lowercase();
-    let secret = std::env::var(secret_ref).map_err(|_| AppError::Permission {
-        message: format!("环境变量 {secret_ref} 未设置"),
+    let secret = personal_agent_database::repo::read_secret_value(secret_ref).map_err(|_| {
+        AppError::Permission {
+            message: format!("环境变量 {secret_ref} 未设置"),
+        }
     })?;
     let actual = hmac_sha256_hex(secret.as_bytes(), body);
     if hex_value.len() != actual.len() || !hex_signatures_match(&actual, &hex_value) {

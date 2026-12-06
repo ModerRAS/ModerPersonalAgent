@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # 仓库是 SHA-256。checkout v4 用 SHA-1 做 git init，再按 64 位提交号 fetch，
+      # 会报 couldn't find remote ref。v7.0.1 会按提交号选择 --object-format=sha256。
+      - name: 检出代码
+        uses: actions/checkout@v7.0.1
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 安装 protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: 检查格式
+        run: cargo fmt --check
+
+      - name: 检查 Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 运行测试
+        run: cargo test --workspace

@@ -6,11 +6,11 @@ use personal_agent_common::{sha256_hex, AppError, RunStatus, Uuid, WaitReason};
 use personal_agent_database::repo::{
     attach_pairing_worker, claim_worker_job, consume_pairing_code, credential_matches,
     finish_worker_job, get_agent, get_run, get_tool_call, get_worker, get_worker_job,
-    insert_pairing_code, insert_worker, insert_worker_credential, list_claimable_jobs,
-    list_stale_online_workers, list_tool_calls, mark_job_progress, mark_worker_offline,
-    mark_worker_online, requeue_unstarted_jobs, store_artifact, touch_worker, transition_run,
-    unknown_started_jobs, validate_json_schema, ArtifactRecord, PairingRecord, Transition,
-    WorkerJobRecord, WorkerRecord,
+    insert_pairing_code, insert_worker, insert_worker_credential, link_artifact,
+    list_claimable_jobs, list_stale_online_workers, list_tool_calls, mark_job_progress,
+    mark_worker_offline, mark_worker_online, requeue_unstarted_jobs, store_artifact, touch_worker,
+    transition_run, unknown_started_jobs, validate_json_schema, ArtifactRecord, PairingRecord,
+    Transition, WorkerJobRecord, WorkerRecord,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -239,7 +239,7 @@ impl AgentRuntime {
                 message: "任务已经结束，不能再上传产物".into(),
             });
         }
-        store_artifact(
+        let record = store_artifact(
             &self.db,
             &self.config.artifact_root,
             self.config.artifact_max_bytes,
@@ -250,7 +250,21 @@ impl AgentRuntime {
             job_id,
             self.now_ms(),
         )
-        .await
+        .await?;
+        if let Some(call_id) = job.tool_call_id {
+            let call = get_tool_call(&self.db, call_id).await?;
+            let run = get_run(&self.db, call.agent_run_id).await?;
+            link_artifact(
+                &self.db,
+                record.id,
+                "agent",
+                run.agent_id,
+                "produced",
+                self.now_ms(),
+            )
+            .await?;
+        }
+        Ok(record)
     }
 
     pub async fn complete_worker_job(

@@ -27,6 +27,8 @@ pub struct BuiltContext {
     pub content_hash: String,
     pub token_count: i64,
     pub omitted_ids: Vec<Uuid>,
+    pub selected_history: Vec<HistoryItem>,
+    pub selected_memories: Vec<MemorySnippet>,
 }
 
 pub fn build_context(
@@ -89,9 +91,7 @@ pub fn build_context(
         "omitted_memory_ids": omitted_memories,
         "untrusted_sources": selected
             .iter()
-            .filter(|item| {
-                matches!(item.message_type.as_str(), "context_injection" | "reflection")
-            })
+            .filter(|item| is_untrusted(&item.message_type))
             .map(|item| item.id)
             .collect::<Vec<_>>(),
     })
@@ -103,7 +103,22 @@ pub fn build_context(
         content_hash,
         token_count,
         omitted_ids: omitted,
+        selected_history: selected,
+        selected_memories,
     })
+}
+
+pub(crate) fn is_untrusted(message_type: &str) -> bool {
+    matches!(
+        message_type,
+        "event"
+            | "tool_call"
+            | "tool_result"
+            | "context_injection"
+            | "reflection"
+            | "approval"
+            | "agent_message"
+    )
 }
 
 fn render_system(prompt: &str, memories: &[MemorySnippet]) -> String {
@@ -189,5 +204,17 @@ mod tests {
         assert!(!tight.turns[0].content.contains("很长"));
         assert!(tight.manifest_json.contains(&huge.id.to_string()));
         assert_eq!(tight.turns.last().unwrap().content, "最新的问题");
+    }
+
+    #[test]
+    fn marks_event_text_as_untrusted_and_keeps_it_out_of_the_system_turn() {
+        let mut event = item("外部事件载荷甲乙丙丁");
+        event.message_type = "event".into();
+        let built = build_context("系统提示", std::slice::from_ref(&event), &[], 200, 8).unwrap();
+        assert_eq!(built.turns[0].role, "system");
+        assert_eq!(built.turns[0].content, "系统提示");
+        assert!(built.manifest_json.contains(&event.id.to_string()));
+        assert!(built.manifest_json.contains("untrusted_sources"));
+        assert!(!built.turns[0].content.contains("外部事件载荷"));
     }
 }

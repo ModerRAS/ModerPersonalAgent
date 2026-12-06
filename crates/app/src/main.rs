@@ -1,3 +1,4 @@
+use anyhow::Context;
 use personal_agent::bootstrap;
 use personal_agent_config::Config;
 
@@ -12,6 +13,22 @@ async fn main() -> anyhow::Result<()> {
         let config = Config::load()?;
         config.validate()?;
         println!("配置有效，监听 {}", config.server.bind);
+        return Ok(());
+    }
+    if args.iter().any(|arg| arg == "backup") {
+        let config = Config::load()?;
+        personal_agent::init_tracing(&config);
+        let dest = flag(&args, "--dest").context("backup 需要 --dest 目录")?;
+        personal_agent::backup_data(&config, std::path::Path::new(dest)).await?;
+        println!("已备份到 {dest}");
+        return Ok(());
+    }
+    if args.iter().any(|arg| arg == "restore") {
+        let config = Config::load()?;
+        personal_agent::init_tracing(&config);
+        let source = flag(&args, "--from").context("restore 需要 --from 目录")?;
+        personal_agent::restore_data(&config, std::path::Path::new(source))?;
+        println!("已从 {source} 恢复");
         return Ok(());
     }
     let config = Config::load()?;
@@ -34,10 +51,10 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            match scheduler.tick_schedules().await {
+            match scheduler.reconcile().await {
                 Ok(_) => {}
                 Err(err) if err.to_string().contains("写入器已关闭") => break,
-                Err(err) => tracing::warn!(error = %err, "调度检查失败"),
+                Err(err) => tracing::warn!(error = %err, "Reconciliation 失败"),
             }
         }
     });
@@ -51,6 +68,14 @@ async fn main() -> anyhow::Result<()> {
         .await;
     result?;
     Ok(())
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|arg| arg == name)
+        .and_then(|index| args.get(index + 1))
+        .map(String::as_str)
+        .filter(|value| !value.is_empty() && !value.starts_with('-'))
 }
 
 async fn shutdown_signal() {

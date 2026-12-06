@@ -17,23 +17,24 @@ use axum::{Json, Router};
 use futures::stream::{self, Stream};
 use personal_agent_common::{now_ms, parse_id, AgentStatus, AppError, RunStatus, Uuid};
 use personal_agent_database::repo::{
-    append_memory, append_memory_for_viewer, archive_thread, get_agent, get_approval, get_memory,
-    get_model_profile, get_model_profile_by_name, get_reflection, get_run, get_thread,
-    grant_memory, insert_agent, insert_agent_version, insert_thread, latest_snapshot,
-    list_agent_messages, list_agent_versions, list_agents, list_approvals, list_messages,
-    list_model_profiles, list_reflections, list_runs, list_threads, list_tool_calls,
-    list_visible_memories, revoke_memory_grant, save_memory, search_visible_memories,
-    set_agent_status, set_memory_status, transition_run, update_agent_profile, AgentMessageRecord,
-    AgentProfilePatch, AgentRecord, AgentVersionRecord, ApprovalRecord, MemoryGrantRecord,
-    MemoryView, MemoryViewer, MemoryWrite, MessageRecord, ModelProfileRecord, NewAgent,
-    NewAgentVersion, NewMemory, NewThread, ReflectionRecord, RunRecord, SnapshotRecord,
-    ThreadRecord, ToolCallRecord, Transition,
+    append_memory, append_memory_for_viewer, archive_thread, get_agent, get_approval, get_artifact,
+    get_memory, get_model_profile, get_model_profile_by_name, get_reflection, get_run,
+    get_secret_ref, get_thread, grant_memory, insert_agent, insert_agent_version, insert_thread,
+    latest_snapshot, list_agent_artifacts, list_agent_messages, list_agent_versions, list_agents,
+    list_approvals, list_audits, list_messages, list_model_profiles, list_reflections, list_runs,
+    list_secret_refs, list_threads, list_tool_calls, list_visible_memories, register_secret_ref,
+    revoke_memory_grant, save_memory, search_visible_memories, set_agent_status, set_memory_status,
+    share_artifact, transition_run, update_agent_profile, AgentMessageRecord, AgentProfilePatch,
+    AgentRecord, AgentVersionRecord, ApprovalRecord, AuditQuery, MemoryGrantRecord, MemoryView,
+    MemoryViewer, MemoryWrite, MessageRecord, ModelProfileRecord, NewAgent, NewAgentVersion,
+    NewMemory, NewThread, ReflectionRecord, RunRecord, SnapshotRecord, ThreadRecord,
+    ToolCallRecord, Transition,
 };
 use personal_agent_database::Database;
 use personal_agent_runtime::{
     AgentRuntime, DelegationSpec, DelegationView, EventIngestView, EventSpec, HandleMessage,
-    PairingView, ReflectionView, RunOutcome, ScheduleSpec, ScheduleView, SubscriptionSpec,
-    TaskSpec, TaskStepSpec, TaskView, TriggerSpec, WebhookRequest,
+    PairingView, ReconciliationReport, ReflectionView, RunOutcome, ScheduleSpec, ScheduleView,
+    SubscriptionSpec, TaskSpec, TaskStepSpec, TaskView, TriggerSpec, WebhookRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -74,6 +75,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/:id/delegations", post(delegate_agent))
         .route("/api/v1/agents/:id/messages", get(list_agent_message_route))
         .route("/api/v1/agents/:id/memories", get(list_agent_memory_route))
+        .route(
+            "/api/v1/agents/:id/artifacts",
+            get(list_agent_artifact_route),
+        )
         .route(
             "/api/v1/agents/:id/memories/:memory_id/versions",
             post(append_agent_memory_route),
@@ -147,6 +152,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/worker-pairings", post(create_pairing_route))
         .route("/api/v1/workers", get(list_worker_route))
         .route("/api/v1/workers/:id/revoke", post(revoke_worker_route))
+        .route("/api/v1/artifacts/:id", get(get_artifact_route))
+        .route("/api/v1/artifacts/:id/shares", post(share_artifact_route))
+        .route(
+            "/api/v1/secrets",
+            get(list_secret_route).post(register_secret_route),
+        )
+        .route("/api/v1/secrets/:name", get(get_secret_route))
+        .route("/api/v1/audit-logs", get(list_audit_route))
+        .route("/api/v1/reconciliation", post(reconcile_route))
         .fallback(unknown_route)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
@@ -1428,6 +1442,156 @@ async fn revoke_worker_route(
 ) -> Result<Json<Value>, ApiError> {
     let worker = state.runtime.revoke_worker(parse_id(&id)?).await?;
     Ok(Json(json!(worker)))
+}
+
+async fn list_agent_artifact_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<personal_agent_database::repo::AgentArtifact>>, ApiError> {
+    let agent_id = parse_id(&id)?;
+    get_agent(&state.db, agent_id).await?;
+    Ok(Json(list_agent_artifacts(&state.db, agent_id).await?))
+}
+
+async fn get_artifact_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let record = get_artifact(&state.db, parse_id(&id)?).await?;
+    Ok(Json(json!({
+        "id": record.id,
+        "filename": record.filename,
+        "mime_type": record.mime_type,
+        "size_bytes": record.size_bytes,
+        "content_hash": record.content_hash,
+        "status": record.status,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ShareArtifactBody {
+    grantee_agent_id: String,
+}
+
+async fn share_artifact_route(
+    State(state): State<AppState>,
+    Extension(operator): Extension<Operator>,
+    Path(id): Path<String>,
+    Json(body): Json<ShareArtifactBody>,
+) -> Result<
+    (
+        StatusCode,
+        Json<personal_agent_database::repo::ArtifactShare>,
+    ),
+    ApiError,
+> {
+    let share = share_artifact(
+        &state.db,
+        parse_id(&id)?,
+        parse_id(&body.grantee_agent_id)?,
+        &operator.name,
+        now_ms(),
+    )
+    .await?;
+    let status = if share.replayed {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(share)))
+}
+
+async fn list_secret_route(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<personal_agent_database::repo::SecretRefRecord>>, ApiError> {
+    Ok(Json(list_secret_refs(&state.db).await?))
+}
+
+async fn register_secret_route(
+    State(state): State<AppState>,
+    Extension(operator): Extension<Operator>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    reject_secret_material(&body)?;
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let purpose = body.get("purpose").and_then(Value::as_str).unwrap_or("");
+    let registration =
+        register_secret_ref(&state.db, name, purpose, &operator.name, now_ms()).await?;
+    let status = if registration.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(json!({
+            "id": registration.record.id,
+            "name": registration.record.name,
+            "purpose": registration.record.purpose,
+            "created_at": registration.record.created_at,
+            "created": registration.created,
+        })),
+    ))
+}
+
+async fn get_secret_route(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<personal_agent_database::repo::SecretRefRecord>, ApiError> {
+    Ok(Json(get_secret_ref(&state.db, &name).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditListQuery {
+    resource_type: Option<String>,
+    resource_id: Option<String>,
+    action: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+async fn list_audit_route(
+    State(state): State<AppState>,
+    Query(query): Query<AuditListQuery>,
+) -> Result<Json<Vec<personal_agent_database::repo::AuditRecord>>, ApiError> {
+    Ok(Json(
+        list_audits(
+            &state.db,
+            AuditQuery {
+                resource_type: query.resource_type,
+                resource_id: query.resource_id,
+                action: query.action,
+                limit: query.limit.unwrap_or(50),
+                offset: query.offset.unwrap_or(0),
+            },
+        )
+        .await?,
+    ))
+}
+
+async fn reconcile_route(
+    State(state): State<AppState>,
+) -> Result<Json<ReconciliationReport>, ApiError> {
+    Ok(Json(state.runtime.reconcile().await?))
+}
+
+fn reject_secret_material(body: &Value) -> Result<(), AppError> {
+    let Some(object) = body.as_object() else {
+        return Err(AppError::Validation {
+            message: "请求必须是 JSON 对象".into(),
+        });
+    };
+    if object.keys().any(|key| {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "value" | "secret" | "password" | "api_key" | "token" | "credential" | "master_key"
+        )
+    }) {
+        return Err(AppError::Validation {
+            message: "不能提交密钥明文".into(),
+        });
+    }
+    Ok(())
 }
 
 async fn attach_request_id(request: Request<axum::body::Body>, next: Next) -> Response {

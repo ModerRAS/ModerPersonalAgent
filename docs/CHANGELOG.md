@@ -1,5 +1,16 @@
 # 变更记录
 
+## 未发布
+
+- 产物按内容哈希显式共享给指定 Agent，不复制文件。
+- 独立上下文检查器在调用模型前拒绝把外部正文升成系统提示。
+- Reconciliation 每秒补上漏掉的投递，不重试 unknown。
+- Secret Store 只登记环境变量名。主密钥在连接数据库前读取并丢弃。审计可以查询，表仍然只追加。
+- `personal-agent backup` 和 `restore` 一起处理数据库与产物。
+- `deploy/install.sh` 支持安装和升级。升级不覆盖配置、数据库和产物。
+- 模型请求并发上限生效，默认 8。16 个 Run 的压力测试确认峰值是 8，且 VmRSS 低于 1 GiB。
+- GitHub Actions 在 push 和 pull_request 上运行格式检查、Clippy 和 `cargo test --workspace`，不需要模型 API Key。
+
 ## 0.1.0 - 2026-12-05
 
 第一轮工程基线。
@@ -25,5 +36,3 @@
 - 调度接受标准五段 cron。Outbox 可以发到外部 HTTP，连接失败可重试，发出后无法确认则不再重试，并拒绝私网目标。
 - Worker 可以启用 TLS，上传按内容哈希保存的产物，并在本机执行文件、shell 和浏览器。写入、shell 和浏览器需要审批。
 - 管理界面改为 React，构建结果由进程直接提供。
-
-还没有产物在 Agent 之间共享、Reconciliation、审计查询和 Secret Store。

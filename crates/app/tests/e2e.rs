@@ -2437,6 +2437,23 @@ fn worker_bin() -> &'static str {
         .expect("集成测试应能找到 personal-agent-worker")
 }
 
+/// GitHub 托管的 Ubuntu 把 Chrome 放在 `/usr/bin/google-chrome`。
+/// `/usr/local/bin/google-chrome` 只存在于部分开发机，不能当唯一路径。
+fn browser_bin() -> &'static str {
+    const CANDIDATES: &[&str] = &[
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/local/bin/google-chrome",
+    ];
+    CANDIDATES
+        .iter()
+        .copied()
+        .find(|path| Path::new(path).is_file())
+        .unwrap_or_else(|| panic!("找不到无头浏览器。已检查 {}", CANDIDATES.join(", ")))
+}
+
 fn test_cert(dir: &Path) -> (PathBuf, PathBuf) {
     let key = rcgen::KeyPair::generate().unwrap();
     let params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
@@ -2489,6 +2506,36 @@ async fn wait_for_message(server: &Server, thread_id: &str, needle: &str) -> Val
             panic!("等待消息 {needle} 超时\n{}", server.logs());
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}
+
+/// 工具结果会先于本轮 Run 结束出现。下一条用户消息必须等这条线程空闲，
+/// 否则会插进同一次模型续写，Mock 不再返回新的工具调用。
+async fn wait_until_thread_idle(server: &Server, thread_id: &str) {
+    let client = http_client();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let runs = client
+            .get(format!("{}/runs?thread_id={thread_id}", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json::<Vec<Value>>()
+            .await
+            .unwrap();
+        let busy = runs.iter().any(|run| {
+            matches!(
+                run["status"].as_str(),
+                Some("running" | "pending" | "waiting")
+            )
+        });
+        if !busy && !runs.is_empty() {
+            return;
+        }
+        if Instant::now() > deadline {
+            panic!("线程仍有未结束的 Run\n{}", server.logs());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
     }
 }
 
@@ -2645,7 +2692,7 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
             "echo",
             "--allow-loopback",
             "--browser-bin",
-            "/usr/local/bin/google-chrome",
+            browser_bin(),
         ],
         &worker_log,
     );
@@ -2676,6 +2723,7 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
         .unwrap();
     assert_eq!(sent.status(), StatusCode::OK, "{}", server.logs());
     wait_for_message(&server, &thread_id, "hello-file").await;
+    wait_until_thread_idle(&server, &thread_id).await;
     let db = open_db(&server.db_path()).await;
     let artifact: Option<(String, String)> =
         sqlx::query_as("SELECT filename, content_hash FROM artifacts LIMIT 1")
@@ -2696,6 +2744,7 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
     assert_eq!(shell.status(), StatusCode::OK, "{}", server.logs());
     approve_pending(&server).await;
     wait_for_message(&server, &thread_id, "hello-shell").await;
+    wait_until_thread_idle(&server, &thread_id).await;
 
     let page = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let page_port = page.local_addr().unwrap().port();
@@ -2721,4 +2770,198 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
     assert_eq!(browse.status(), StatusCode::OK, "{}", server.logs());
     approve_pending(&server).await;
     wait_for_message(&server, &thread_id, "page-marker").await;
+}
+
+#[test]
+fn install_script_upgrades_the_binary_without_replacing_data() {
+    let root = std::env::temp_dir().join(format!("pa-install-{}", new_id()));
+    fs::create_dir_all(&root).unwrap();
+    let prefix = root.join("prefix");
+    let binary_v1 = root.join("bin-v1");
+    let binary_v2 = root.join("bin-v2");
+    fs::write(&binary_v1, b"binary-v1").unwrap();
+    fs::write(&binary_v2, b"binary-v2").unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/install.sh");
+    let install = Command::new("sh")
+        .arg(&script)
+        .env("PREFIX", &prefix)
+        .env("BINARY", &binary_v1)
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let config = prefix.join("etc/personal-agent/config.toml");
+    let database = prefix.join("var/lib/personal-agent/agent.db");
+    let marker = prefix.join("var/lib/personal-agent/artifacts/keep.txt");
+    fs::write(&config, "custom-config").unwrap();
+    fs::write(&database, b"db-marker").unwrap();
+    fs::write(&marker, b"keep-artifact").unwrap();
+    let upgrade = Command::new("sh")
+        .arg(&script)
+        .arg("--upgrade")
+        .env("PREFIX", &prefix)
+        .env("BINARY", &binary_v2)
+        .output()
+        .unwrap();
+    assert!(
+        upgrade.status.success(),
+        "{}",
+        String::from_utf8_lossy(&upgrade.stderr)
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), "custom-config");
+    assert_eq!(fs::read(&database).unwrap(), b"db-marker");
+    assert_eq!(fs::read(&marker).unwrap(), b"keep-artifact");
+    assert_eq!(
+        fs::read(prefix.join("opt/personal-agent/personal-agent")).unwrap(),
+        b"binary-v2"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn backup_and_restore_commands_keep_the_agent_and_artifact() {
+    let dir = std::env::temp_dir().join(format!("pa-e2e-backup-{}", new_id()));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent.db");
+    let artifacts = dir.join("artifacts");
+    fs::create_dir_all(&artifacts).unwrap();
+    let config_path = dir.join("config.toml");
+    let port = free_port();
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[server]
+bind = "127.0.0.1:{port}"
+
+[database]
+path = "{db}"
+journal_mode = "WAL"
+synchronous = "FULL"
+
+[logging]
+level = "error"
+json = false
+
+[model]
+provider = "mock"
+
+[agent]
+seed_router = false
+
+[artifacts]
+root = "{artifacts}"
+
+[worker]
+grpc_bind = "127.0.0.1:0"
+"#,
+            db = db_path.display(),
+            artifacts = artifacts.display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin_path())
+        .env("PA_CONFIG", &config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let client = http_client();
+    let base = format!("http://127.0.0.1:{port}/api/v1");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if client.get(format!("{base}/health")).send().await.is_ok() {
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("备份测试里的进程没有启动");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let created = client
+        .post(format!("{base}/agents"))
+        .json(&json!({
+            "name": "备份甲",
+            "system_prompt": "只回答用户。",
+            "agent_type": "specialist"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    fs::write(artifacts.join("marker.txt"), b"artifact-marker").unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let backup = dir.join("backup");
+    let backed = Command::new(bin_path())
+        .arg("backup")
+        .arg("--dest")
+        .arg(&backup)
+        .env("PA_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(
+        backed.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&backed.stdout),
+        String::from_utf8_lossy(&backed.stderr)
+    );
+    let _ = fs::remove_file(&db_path);
+    let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+    let _ = fs::remove_dir_all(&artifacts);
+    let restored = Command::new(bin_path())
+        .arg("restore")
+        .arg("--from")
+        .arg(&backup)
+        .env("PA_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(
+        restored.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&restored.stdout),
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert_eq!(
+        fs::read(artifacts.join("marker.txt")).unwrap(),
+        b"artifact-marker"
+    );
+    let mut restarted = Command::new(bin_path())
+        .env("PA_CONFIG", &config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if client.get(format!("{base}/health")).send().await.is_ok() {
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = restarted.kill();
+            panic!("恢复后的进程没有启动");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let agents = client
+        .get(format!("{base}/agents"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|agent| agent["name"] == "备份甲"));
+    let _ = restarted.kill();
+    let _ = restarted.wait();
+    let _ = fs::remove_dir_all(dir);
 }

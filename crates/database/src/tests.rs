@@ -72,7 +72,7 @@ fn sample_agent(name: &str, now: i64) -> NewAgent {
 }
 
 #[tokio::test]
-async fn migrations_enable_wal_foreign_keys_and_ten_versions() {
+async fn migrations_enable_wal_foreign_keys_and_the_current_versions() {
     let (db, path) = setup().await;
     let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
         .fetch_one(db.read_pool())
@@ -88,7 +88,7 @@ async fn migrations_enable_wal_foreign_keys_and_ten_versions() {
         .unwrap();
     assert_eq!(journal.to_ascii_lowercase(), "wal");
     assert_eq!(foreign_keys, 1);
-    assert_eq!(versions, 10);
+    assert_eq!(versions, 11);
     shutdown(db, path).await;
 }
 

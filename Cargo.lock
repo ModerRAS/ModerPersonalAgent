@@ -1278,6 +1278,7 @@ dependencies = [
 name = "personal-agent-config"
 version = "0.1.0"
 dependencies = [
+ "personal-agent-common",
  "personal-agent-database",
  "serde",
  "thiserror 1.0.69",
