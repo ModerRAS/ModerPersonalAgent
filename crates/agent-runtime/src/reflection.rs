@@ -270,7 +270,7 @@ impl AgentRuntime {
                 thread_id: parent.thread_id,
                 agent_id: parent.agent_id,
                 agent_run_id: None,
-                role: "system".into(),
+                role: "user".into(),
                 message_type: "context_injection".into(),
                 content: injection_text(&current.findings_json),
                 content_json: Some(current.findings_json.clone()),

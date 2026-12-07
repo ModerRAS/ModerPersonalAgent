@@ -88,9 +88,9 @@ impl AgentRuntime {
             .header("content-type", "application/json")
             .body(bytes.clone());
         if !secret_ref.is_empty() {
-            let secret = match std::env::var(secret_ref) {
-                Ok(value) if !value.is_empty() => value,
-                _ => {
+            let secret = match personal_agent_database::repo::read_secret_value(secret_ref) {
+                Ok(value) => value,
+                Err(_) => {
                     finish_outbox(
                         &self.db,
                         item.id,

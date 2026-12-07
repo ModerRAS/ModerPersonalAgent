@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use personal_agent_common::is_env_var_name;
 use personal_agent_database::DatabaseSettings;
 use serde::Deserialize;
 use thiserror::Error;
@@ -32,6 +33,7 @@ pub struct Config {
     pub http: HttpConfig,
     pub reflection: ReflectionConfig,
     pub artifacts: ArtifactConfig,
+    pub secrets: SecretConfig,
     pub logging: LoggingConfig,
     pub model: ModelConfig,
     pub auth: AuthConfig,
@@ -140,6 +142,13 @@ pub struct ReflectionConfig {
 pub struct ArtifactConfig {
     pub root: String,
     pub max_upload_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SecretConfig {
+    /// 主密钥所在的环境变量名。空字符串表示不启用。值不进入配置或数据库。
+    pub master_key_env: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -380,6 +389,11 @@ impl Config {
                 "agent_runs_hard_limit 不能小于 agent_runs_soft_limit".into(),
             ));
         }
+        if self.concurrency.model_requests_limit == 0 || self.concurrency.worker_jobs_limit == 0 {
+            return Err(ConfigError::Invalid(
+                "模型请求和 Worker 任务的并发限制必须大于 0".into(),
+            ));
+        }
         if self.agent.max_message_chars == 0 || self.agent.default_timeout_seconds == 0 {
             return Err(ConfigError::Invalid(
                 "Agent 超时和消息长度必须大于 0".into(),
@@ -440,6 +454,20 @@ impl Config {
         if self.auth.operator_name.trim().is_empty() || self.auth.operator_name.len() > 64 {
             return Err(ConfigError::Invalid(
                 "操作者名称不能为空，并且不能超过 64 个字符".into(),
+            ));
+        }
+        if !self.model.secret_ref.trim().is_empty()
+            && !is_env_var_name(self.model.secret_ref.trim())
+        {
+            return Err(ConfigError::Invalid(
+                "model.secret_ref 必须是环境变量名，不能是密钥本身".into(),
+            ));
+        }
+        if !self.secrets.master_key_env.trim().is_empty()
+            && !is_env_var_name(self.secrets.master_key_env.trim())
+        {
+            return Err(ConfigError::Invalid(
+                "secrets.master_key_env 必须是环境变量名，不能是密钥本身".into(),
             ));
         }
         let password_env = self.auth.password_env.trim();
@@ -547,6 +575,32 @@ mod tests {
             grpc_bind = "0.0.0.0:50051"
             tls_cert = "cert.pem"
             tls_key = "key.pem"
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn secret_ref_must_be_an_environment_variable_name() {
+        let error = Config::parse(
+            r#"
+            [model]
+            provider = "openai_compatible"
+            endpoint = "https://example.test/v1"
+            model = "gpt"
+            secret_ref = "sk-live-secret"
+            "#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("secret_ref"));
+        assert!(!error.to_string().contains("sk-live-secret"));
+        Config::parse(
+            r#"
+            [model]
+            provider = "openai_compatible"
+            endpoint = "https://example.test/v1"
+            model = "gpt"
+            secret_ref = "OPENAI_API_KEY"
             "#,
         )
         .unwrap();

@@ -29,6 +29,7 @@ pub async fn bootstrap(config: &Config) -> anyhow::Result<Server> {
     config
         .validate()
         .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    ensure_master_key(config)?;
     let db = Database::connect(&config.database_settings())
         .await
         .context("初始化数据库失败")?;
@@ -185,7 +186,62 @@ fn runtime_config(config: &Config) -> RuntimeConfig {
         http_timeout_ms: config.http.timeout_ms,
         artifact_root: std::path::PathBuf::from(&config.artifacts.root),
         artifact_max_bytes: config.artifacts.max_upload_bytes,
+        model_requests_limit: config.concurrency.model_requests_limit,
     }
+}
+
+pub async fn backup_data(config: &Config, destination: &std::path::Path) -> anyhow::Result<()> {
+    config
+        .validate()
+        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    let db = Database::connect(&config.database_settings())
+        .await
+        .context("打开数据库失败")?;
+    let manifest = personal_agent_database::create_backup(
+        &db,
+        std::path::Path::new(&config.artifacts.root),
+        destination,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.to_string()))
+    .context("备份失败")?;
+    db.close().await;
+    tracing::info!(
+        files = manifest.artifact_files,
+        destination = %destination.display(),
+        "数据库和产物已备份"
+    );
+    Ok(())
+}
+
+pub fn restore_data(config: &Config, source: &std::path::Path) -> anyhow::Result<()> {
+    config
+        .validate()
+        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    personal_agent_database::restore_backup(
+        source,
+        std::path::Path::new(&config.database.path),
+        std::path::Path::new(&config.artifacts.root),
+    )
+    .map_err(|err| anyhow::anyhow!(err.to_string()))
+    .context("恢复失败")?;
+    tracing::info!(source = %source.display(), "数据库和产物已恢复");
+    Ok(())
+}
+
+fn ensure_master_key(config: &Config) -> anyhow::Result<()> {
+    let name = config.secrets.master_key_env.trim();
+    if name.is_empty() {
+        return Ok(());
+    }
+    let key = personal_agent_database::repo::read_secret_value(name)
+        .map_err(|err| anyhow::anyhow!("主密钥环境变量 {name} 不可用：{}", err))?;
+    let length = key.chars().count();
+    drop(key);
+    if length < 16 {
+        anyhow::bail!("主密钥环境变量 {name} 至少要有 16 个字符");
+    }
+    Ok(())
 }
 
 fn build_provider(config: &Config) -> anyhow::Result<Arc<dyn ModelProvider>> {
@@ -200,15 +256,17 @@ fn build_provider(config: &Config) -> anyhow::Result<Arc<dyn ModelProvider>> {
             )))
         }
         "openai_compatible" => {
-            let key = std::env::var(&config.model.secret_ref).with_context(|| {
-                format!(
-                    "环境变量 {} 未设置。配置里只保存变量名，不保存 API Key",
-                    config.model.secret_ref
-                )
-            })?;
-            if key.trim().is_empty() {
-                anyhow::bail!("环境变量 {} 是空的", config.model.secret_ref);
-            }
+            let key =
+                match personal_agent_database::repo::read_secret_value(&config.model.secret_ref) {
+                    Ok(value) => value,
+                    Err(err) if err.to_string().contains("是空的") => {
+                        anyhow::bail!("环境变量 {} 是空的", config.model.secret_ref);
+                    }
+                    Err(_) => anyhow::bail!(
+                        "环境变量 {} 未设置。配置里只保存变量名，不保存 API Key",
+                        config.model.secret_ref
+                    ),
+                };
             let provider = OpenAiCompatibleProvider::new(&config.model.endpoint, key)
                 .context("创建 OpenAI 兼容客户端失败")?;
             Ok(Arc::new(provider))
@@ -386,5 +444,52 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{text}-wal"));
         let _ = std::fs::remove_file(format!("{text}-shm"));
+    }
+
+    #[tokio::test]
+    async fn master_key_stays_out_of_the_database() {
+        let path = std::env::temp_dir().join(format!(
+            "pa-master-{}-{}.db",
+            std::process::id(),
+            personal_agent_common::new_id()
+        ));
+        let name = format!("PA_MASTER_{}", personal_agent_common::new_id().simple());
+        let short_secret = "short-secret";
+        unsafe { std::env::set_var(&name, short_secret) };
+        let config = Config::parse(&format!(
+            r#"
+            [database]
+            path = "{}"
+            synchronous = "FULL"
+
+            [secrets]
+            master_key_env = "{name}"
+            "#,
+            path.display()
+        ))
+        .unwrap();
+        let rejected = match bootstrap(&config).await {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("过短的主密钥不应该通过启动"),
+        };
+        assert!(rejected.contains("16"));
+        assert!(!rejected.contains(short_secret));
+        let secret = "master-key-value-0123456789";
+        unsafe { std::env::set_var(&name, secret) };
+        let server = bootstrap(&config).await.unwrap();
+        server.db.checkpoint().await.unwrap();
+        server.db.close().await;
+        let mut blob = std::fs::read(&path).unwrap_or_default();
+        let wal = format!("{}-wal", path.display());
+        if let Ok(extra) = std::fs::read(&wal) {
+            blob.extend(extra);
+        }
+        let text = String::from_utf8_lossy(&blob);
+        assert!(!text.contains(secret), "主密钥写进了数据库");
+        assert!(!text.contains(short_secret));
+        unsafe { std::env::remove_var(&name) };
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(wal);
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

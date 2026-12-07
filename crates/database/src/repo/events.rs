@@ -417,6 +417,43 @@ pub async fn list_deliveries(
         .map_err(AppError::from)
 }
 
+pub async fn list_deliveries_missing_outbox(
+    db: &Database,
+) -> Result<Vec<DeliveryRecord>, AppError> {
+    let rows = sqlx::query(
+        "SELECT d.id, d.event_id, d.trigger_id, d.status, d.matched_at, d.task_id, d.error_json
+         FROM trigger_deliveries d
+         WHERE d.status IN ('matched', 'dispatched')
+           AND NOT EXISTS (
+               SELECT 1 FROM outbox o WHERE o.aggregate_id = d.id
+           )
+         ORDER BY d.matched_at ASC",
+    )
+    .fetch_all(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    rows.iter()
+        .map(map_delivery)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(AppError::from)
+}
+
+pub async fn count_unknown_side_effects(db: &Database) -> Result<i64, AppError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT
+            (SELECT COUNT(*) FROM agent_runs WHERE status = 'unknown')
+          + (SELECT COUNT(*) FROM tool_calls WHERE status = 'unknown')
+          + (SELECT COUNT(*) FROM worker_jobs WHERE status = 'unknown')
+          + (SELECT COUNT(*) FROM outbox
+             WHERE status = 'failed'
+               AND (last_error LIKE 'unknown:%' OR last_error LIKE '%不自动重试%'))",
+    )
+    .fetch_one(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    Ok(count)
+}
+
 pub async fn set_delivery_status(
     db: &Database,
     id: Uuid,

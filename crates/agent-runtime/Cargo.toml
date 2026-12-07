@@ -21,4 +21,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+personal-agent-common.workspace = true
+personal-agent-database.workspace = true
+personal-agent-model.workspace = true
 sqlx.workspace = true
+tokio.workspace = true

@@ -42,9 +42,20 @@ personal-agent --version
 
 `provider = "mock"` 不访问网络。`openai_compatible` 要求 `endpoint`、`model` 和 `secret_ref`。密钥放在同名环境变量里，例如 systemd 的 `Environment=OPENAI_API_KEY=...`，或者由管理员使用的密钥文件注入。不要写进 `config.toml`。
 
+## 安装和升级
+
+`deploy/install.sh` 把二进制装到 `$PREFIX/opt/personal-agent`，示例配置装到 `$PREFIX/etc/personal-agent`，数据目录是 `$PREFIX/var/lib/personal-agent`。`PREFIX` 为空时使用系统路径。已有 `config.toml` 不会被覆盖。`--upgrade` 只替换二进制，不覆盖数据库和产物。`BINARY` 可指向要安装的文件。`SKIP_SYSTEMCTL=1` 或设置了 `PREFIX` 时不调用 systemctl。
+
 ## 备份
 
-本轮没有备份命令。手工备份至少要包含 SQLite 文件和 `artifacts/`。只复制数据库会丢掉以后写入的文件。在线备份应使用 SQLite backup API，而不是在写入时直接拷贝 WAL。恢复演练属于 Phase 10。
+备份和恢复不启动 HTTP 服务：
+
+```bash
+personal-agent backup --dest /var/backups/personal-agent/2026-12-06
+personal-agent restore --from /var/backups/personal-agent/2026-12-06
+```
+
+备份使用 `VACUUM INTO` 写出 `agent.db`，复制 `artifacts/`，并写 `manifest.json`。不复制 WAL。目标目录不能放在产物目录里面，也不接受符号链接。恢复要求目标数据库、WAL 和 SHM 都不存在，且产物目录为空或不存在。只复制数据库会丢掉产物，所以两条命令一起处理。没有 HTTP 备份接口。
 
 ## Docker
 

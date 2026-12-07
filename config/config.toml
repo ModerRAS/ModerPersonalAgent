@@ -68,6 +68,10 @@ default_policy = "risk_based"
 root = "data/artifacts"
 max_upload_bytes = 104857600
 
+[secrets]
+# 主密钥的环境变量名。值不写入这个文件或数据库。空字符串表示不启用。
+master_key_env = ""
+
 [auth]
 password_env = ""
 operator_name = "operator"

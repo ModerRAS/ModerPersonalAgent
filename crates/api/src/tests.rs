@@ -471,3 +471,153 @@ async fn login_requires_csrf_and_does_not_echo_the_password() {
     assert!(!limited.to_string().contains("another-wrong-password"));
     shutdown(state, path).await;
 }
+
+#[tokio::test]
+async fn artifact_share_secret_refs_and_audit_queries_do_not_store_secrets() {
+    let (state, path) = state().await;
+    let secret = "super-secret-value-should-not-leak";
+    let (status, owner, _) = send(
+        &state,
+        json_request(
+            "POST",
+            "/api/v1/agents",
+            json!({"name": "甲", "system_prompt": "只回答用户。", "agent_type": "specialist"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{owner}");
+    let (status, other, _) = send(
+        &state,
+        json_request(
+            "POST",
+            "/api/v1/agents",
+            json!({"name": "乙", "system_prompt": "只回答用户。", "agent_type": "specialist"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+    let owner_id = owner["id"].as_str().unwrap();
+    let other_id = other["id"].as_str().unwrap();
+    let root = std::env::temp_dir().join(format!("pa-api-art-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&root).unwrap();
+    let stored = personal_agent_database::repo::store_artifact(
+        &state.db,
+        &root,
+        1_048_576,
+        "note.txt",
+        "text/plain",
+        b"artifact-body",
+        "agent",
+        Uuid::parse_str(owner_id).unwrap(),
+        10,
+    )
+    .await
+    .unwrap();
+    let (status, hidden, _) = send(
+        &state,
+        Request::builder()
+            .uri(format!("/api/v1/agents/{other_id}/artifacts"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{hidden}");
+    assert!(hidden.as_array().unwrap().is_empty());
+    let (status, share, _) = send(
+        &state,
+        json_request(
+            "POST",
+            &format!("/api/v1/artifacts/{}/shares", stored.id),
+            json!({"grantee_agent_id": other_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{share}");
+    assert_eq!(share["replayed"], false);
+    let (status, visible, _) = send(
+        &state,
+        Request::builder()
+            .uri(format!("/api/v1/agents/{other_id}/artifacts"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{visible}");
+    assert_eq!(visible.as_array().unwrap().len(), 1);
+    assert_eq!(visible[0]["relation_type"], "share");
+    let (status, replay, _) = send(
+        &state,
+        json_request(
+            "POST",
+            &format!("/api/v1/artifacts/{}/shares", stored.id),
+            json!({"grantee_agent_id": other_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["replayed"], true);
+
+    let (status, rejected, _) = send(
+        &state,
+        json_request(
+            "POST",
+            "/api/v1/secrets",
+            json!({"name": "OPENAI_API_KEY", "purpose": "model", "value": secret}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert!(!rejected.to_string().contains(secret));
+    let (status, created, _) = send(
+        &state,
+        json_request(
+            "POST",
+            "/api/v1/secrets",
+            json!({"name": "OPENAI_API_KEY", "purpose": "model"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(created.get("value").is_none());
+    assert!(!created.to_string().contains(secret));
+    let (status, listed, _) = send(
+        &state,
+        Request::builder()
+            .uri("/api/v1/secrets")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(!listed.to_string().contains(secret));
+    let (status, audits, _) = send(
+        &state,
+        Request::builder()
+            .uri("/api/v1/audit-logs?limit=20")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{audits}");
+    let actions = audits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["action"].as_str().unwrap_or(""))
+        .collect::<Vec<_>>();
+    assert!(actions.contains(&"artifact.share"));
+    assert!(actions.contains(&"secret.register"));
+    assert!(!audits.to_string().contains(secret));
+    let (status, report, _) = send(
+        &state,
+        json_request("POST", "/api/v1/reconciliation", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert!(report.get("unknown_left_alone").is_some());
+    state.db.checkpoint().await.unwrap();
+    let blob = std::fs::read(&path).unwrap();
+    assert!(!String::from_utf8_lossy(&blob).contains(secret));
+    let _ = std::fs::remove_dir_all(root);
+    shutdown(state, path).await;
+}

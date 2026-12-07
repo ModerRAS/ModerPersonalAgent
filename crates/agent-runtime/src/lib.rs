@@ -3,11 +3,13 @@
 //! 反思是平行 Run，不改主 Run。Worker 工具在本机执行，云端只排队和记录结果。
 
 mod context;
+mod context_check;
 mod delegation;
 mod events;
 mod gate;
 mod http_outbox;
 mod memory;
+mod reconcile;
 mod reflection;
 mod schedule;
 mod tasks;
@@ -39,11 +41,12 @@ use personal_agent_model::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 pub use context::{build_context, HistoryItem, MemorySnippet, BUILDER_VERSION};
 pub use delegation::{DelegationSpec, DelegationView};
 pub use events::{EventIngestView, EventSpec, SubscriptionSpec, TriggerSpec, WebhookRequest};
+pub use reconcile::ReconciliationReport;
 pub use reflection::ReflectionView;
 pub use schedule::{ScheduleSpec, ScheduleView};
 pub use tasks::{TaskSpec, TaskStepSpec, TaskView};
@@ -57,6 +60,7 @@ pub struct RuntimeConfig {
     pub soft_limit: usize,
     pub hard_limit: usize,
     pub per_agent_limit: usize,
+    pub model_requests_limit: usize,
     pub max_run_tokens: i64,
     pub max_run_cost_microunits: i64,
     pub max_run_duration_ms: i64,
@@ -88,6 +92,7 @@ impl Default for RuntimeConfig {
             soft_limit: 16,
             hard_limit: 32,
             per_agent_limit: 4,
+            model_requests_limit: 8,
             max_run_tokens: 100_000,
             max_run_cost_microunits: 0,
             max_run_duration_ms: 1_800_000,
@@ -142,6 +147,7 @@ pub struct AgentRuntime {
     clock: Arc<dyn Clock>,
     config: RuntimeConfig,
     gate: Arc<Gate>,
+    model_limit: Arc<Semaphore>,
     tools: ToolGateway,
     job_notify: Arc<tokio::sync::Notify>,
 }
@@ -160,12 +166,14 @@ impl AgentRuntime {
         ));
         let job_notify = Arc::new(tokio::sync::Notify::new());
         let tools = ToolGateway::new(db.clone(), clock.clone(), Arc::clone(&job_notify));
+        let model_limit = Arc::new(Semaphore::new(config.model_requests_limit.max(1)));
         Self {
             db,
             provider,
             clock,
             config,
             gate,
+            model_limit,
             tools,
             job_notify,
         }
@@ -523,6 +531,18 @@ impl AgentRuntime {
                         .await;
                 }
             };
+            if let Err(err) = context_check::check_context(&agent.system_prompt, &memories, &built)
+            {
+                return self
+                    .fail_before_model(
+                        &user_message,
+                        run.id,
+                        checked_at,
+                        err.code(),
+                        &err.to_string(),
+                    )
+                    .await;
+            }
             if exceeds_limit(
                 spent_tokens + built.token_count + self.config.output_reserve_tokens,
                 budget.max_run_tokens,
@@ -584,6 +604,20 @@ impl AgentRuntime {
             let started = Instant::now();
             let parameters: Value =
                 serde_json::from_str(&profile.parameters_json).unwrap_or_else(|_| json!({}));
+            let _model_permit = match self.model_limit.clone().acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return self
+                        .fail_before_model(
+                            &user_message,
+                            run.id,
+                            checked_at,
+                            "INTERNAL_ERROR",
+                            "模型并发限制已关闭",
+                        )
+                        .await;
+                }
+            };
             let model_result = self
                 .provider
                 .stream(ModelRequest {
@@ -647,6 +681,7 @@ impl AgentRuntime {
                 }
             }
             let latency_ms = started.elapsed().as_millis() as i64;
+            drop(_model_permit);
             if !tool_calls.is_empty() {
                 let names: Vec<String> = tool_calls.iter().map(|call| call.name.clone()).collect();
                 settle_model_request(
