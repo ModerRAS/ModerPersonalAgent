@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use personal_agent_common::{sha256_hex, AppError, RunStatus, Uuid, WaitReason};
 use personal_agent_database::repo::{
-    attach_pairing_worker, claim_worker_job, consume_pairing_code, credential_matches,
-    finish_worker_job, get_agent, get_run, get_tool_call, get_worker, get_worker_job,
-    insert_pairing_code, insert_worker, insert_worker_credential, link_artifact,
-    list_claimable_jobs, list_stale_online_workers, list_tool_calls, mark_job_progress,
-    mark_worker_offline, mark_worker_online, requeue_unstarted_jobs, store_artifact, touch_worker,
-    transition_run, unknown_started_jobs, validate_json_schema, ArtifactRecord, PairingRecord,
-    Transition, WorkerJobRecord, WorkerRecord,
+    append_audit, attach_pairing_worker, claim_worker_jobs_limited, consume_pairing_code,
+    credential_matches, finish_worker_job, get_agent, get_run, get_tool_call, get_worker,
+    get_worker_job, insert_pairing_code, insert_worker, insert_worker_credential, link_artifact,
+    list_stale_online_workers, list_tool_calls, mark_job_progress, mark_worker_offline,
+    mark_worker_online, replace_worker_credential, requeue_unstarted_jobs, store_artifact,
+    touch_worker, transition_run, unknown_started_jobs, validate_json_schema, ArtifactRecord,
+    NewAudit, PairingRecord, Transition, WorkerJobRecord, WorkerRecord,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -35,6 +35,9 @@ pub struct WorkerSession {
     pub worker_id: Uuid,
     /// 只在首次配对时返回一次。重连时为空。
     pub credential: String,
+    /// 服务端用来确认这条连接仍持有当前凭据。不返回给客户端。
+    #[serde(skip)]
+    pub credential_hash: String,
     pub name: String,
 }
 
@@ -111,12 +114,13 @@ impl AgentRuntime {
             .await?;
             attach_pairing_worker(&self.db, pairing.id, worker.id).await?;
             let credential = random_secret();
-            insert_worker_credential(&self.db, worker.id, &sha256_hex(credential.as_bytes()), now)
-                .await?;
+            let credential_hash = sha256_hex(credential.as_bytes());
+            insert_worker_credential(&self.db, worker.id, &credential_hash, now).await?;
             self.job_notify.notify_one();
             return Ok(WorkerSession {
                 worker_id: worker.id,
                 credential,
+                credential_hash,
                 name: worker.name,
             });
         }
@@ -124,13 +128,9 @@ impl AgentRuntime {
             Uuid::parse_str(hello.worker_id.trim()).map_err(|_| AppError::Permission {
                 message: "Worker 身份无效".into(),
             })?;
+        let credential_hash = sha256_hex(hello.credential.trim().as_bytes());
         if hello.credential.trim().is_empty()
-            || !credential_matches(
-                &self.db,
-                worker_id,
-                &sha256_hex(hello.credential.trim().as_bytes()),
-            )
-            .await?
+            || !credential_matches(&self.db, worker_id, &credential_hash).await?
         {
             return Err(AppError::Permission {
                 message: "Worker 凭据无效".into(),
@@ -155,8 +155,51 @@ impl AgentRuntime {
         Ok(WorkerSession {
             worker_id: worker.id,
             credential: String::new(),
+            credential_hash,
             name: worker.name,
         })
+    }
+
+    pub async fn credential_still_active(
+        &self,
+        worker_id: Uuid,
+        token_hash: &str,
+    ) -> Result<bool, AppError> {
+        credential_matches(&self.db, worker_id, token_hash).await
+    }
+
+    /// 吊销当前凭据并颁发新的。明文只在返回值里出现一次，数据库和审计只保存哈希或环境无关的说明。
+    /// 已经开始的任务不会在这里重试；连接方下一次心跳或任务通知时应断开。
+    pub async fn rotate_worker_credential(
+        &self,
+        worker_id: Uuid,
+        actor: &str,
+    ) -> Result<String, AppError> {
+        let worker = get_worker(&self.db, worker_id).await?;
+        if matches!(worker.status.as_str(), "revoked" | "disabled") {
+            return Err(AppError::Conflict {
+                message: "Worker 已停用，不能轮换凭据".into(),
+            });
+        }
+        let credential = random_secret();
+        let hash = sha256_hex(credential.as_bytes());
+        let now = self.now_ms();
+        replace_worker_credential(&self.db, worker_id, &hash, now).await?;
+        append_audit(
+            &self.db,
+            NewAudit {
+                actor_type: "operator".into(),
+                actor_id: actor.to_string(),
+                action: "worker.credential_rotated".into(),
+                resource_type: "worker".into(),
+                resource_id: worker_id.to_string(),
+                details_json: r#"{"effect":"previous credential revoked"}"#.into(),
+                created_at: now,
+            },
+        )
+        .await?;
+        self.job_notify.notify_waiters();
+        Ok(credential)
     }
 
     pub async fn worker_heartbeat(&self, worker_id: Uuid) -> Result<(), AppError> {
@@ -177,28 +220,16 @@ impl AgentRuntime {
         let capabilities = capability_set(&worker.capabilities_json);
         let now = self.now_ms();
         let lease_until = now.saturating_add(self.config.worker_job_lease_ms);
-        let mut claimed = Vec::new();
-        for job in list_claimable_jobs(&self.db).await? {
-            let request: Value = serde_json::from_str(&job.request_json).unwrap_or(Value::Null);
-            let capability = request
-                .get("capability")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !capabilities.iter().any(|item| item == capability) {
-                continue;
-            }
-            if let Some(job) =
-                claim_worker_job(&self.db, job.id, worker_id, now, lease_until).await?
-            {
-                if let Some(view) = job_view(&job) {
-                    claimed.push(view);
-                }
-            }
-            if claimed.len() >= 4 {
-                break;
-            }
-        }
-        Ok(claimed)
+        let jobs = claim_worker_jobs_limited(
+            &self.db,
+            worker_id,
+            capabilities,
+            self.config.worker_jobs_limit.max(1),
+            now,
+            lease_until,
+        )
+        .await?;
+        Ok(jobs.iter().filter_map(job_view).collect())
     }
 
     pub async fn note_worker_job(

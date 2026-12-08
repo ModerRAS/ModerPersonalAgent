@@ -50,7 +50,7 @@ P2-03 把每个步骤实现成任务私有 Thread 上的一次 Agent Run，按�
 | P3-02 | Agent Message Bus 与 Delegation | P3-01, P0-04 | DONE |
 | P3-03 | 并发池与产物共享边界 | P3-02 | DONE |
 
-P3-01 和 P3-02 允许 Router 与专业 Agent 把一条指令委派给一个启用中的专业或临时 Agent。临时 Agent 不能发起。不能委派给自己或 Router。同名 Agent 多于一个时拒绝。目标在新的私有 Thread 上运行，只看到指令，调用方只收到回复文本。委派中的 Run 不能再委派。相同幂等键直接返回原结果。目标结果为 unknown 时不自动重试。Run 的全局和单 Agent 并发上限已经在运行。模型请求使用 `model_requests_limit`，默认 8。产物共享不复制文件：操作者把 ready 产物显式链接给目标 Agent，关系是 `share`。目标已经有任意 Agent 链接时返回原关系，不新增。共享不会自动再传给其他 Agent。Worker 上传时会给该 Run 的 Agent 记一条 `produced`。`worker_jobs_limit` 只校验大于 0，还没有用来限制 Worker 队列。
+P3-01 和 P3-02 允许 Router 与专业 Agent 把一条指令委派给一个启用中的专业或临时 Agent。临时 Agent 不能发起。不能委派给自己或 Router。同名 Agent 多于一个时拒绝。目标在新的私有 Thread 上运行，只看到指令，调用方只收到回复文本。委派中的 Run 不能再委派。相同幂等键直接返回原结果。目标结果为 unknown 时不自动重试。Run 的全局和单 Agent 并发上限已经在运行。模型请求使用 `model_requests_limit`，默认 8。产物共享不复制文件：操作者把 ready 产物显式链接给目标 Agent，关系是 `share`。目标已经有任意 Agent 链接时返回原关系，不新增。共享不会自动再传给其他 Agent。Worker 上传时会给该 Run 的 Agent 记一条 `produced`。`worker_jobs_limit` 限制同时进行的 Worker 任务。超出的任务留在队列里。
 
 ## Phase 4：记忆与上下文
 
@@ -112,7 +112,7 @@ P4-01 和 P4-02 把当前版本写入上下文。Agent 只能看到自己的记�
 | P9-04 | Audit 查询接口 | P0-03 | DONE |
 | P9-05 | 管理界面 | P9-01, P1-07 | DONE |
 
-配置 `auth.password_env` 后，除健康检查、登录和 Webhook 外，API 需要会话和 CSRF。密码只存在该环境变量里。未配置时只允许绑定环回地址，审批决定者记为 `local-operator`。管理界面在 `/`，由同一进程提供。P9-03 在批准前复核 payload hash，通过后写 `consumed_at`，重复决定不再次执行。P9-02 的 `secret_refs` 只有名字、用途和创建时间，没有密钥列，也不能更新。用途是 `model`、`webhook`、`http`、`operator`、`master` 或 `other`。请求体若带 `value`、`secret`、`password`、`api_key`、`token`、`credential` 或 `master_key`，返回 400，且错误不回显该值。`[secrets] master_key_env` 为空则不启用；非空时必须是环境变量名，启动时读取并要求至少 16 个字符，然后丢掉明文，再连接数据库。模型、Webhook 和外部 HTTP 在使用时才读环境变量。P9-04 只有 `GET /audit-logs`。审计详情拒绝密钥字段名。表上的触发器继续拒绝更新和删除。主密钥轮换还没有单独命令。
+配置 `auth.password_env` 后，除健康检查、登录和 Webhook 外，API 需要会话和 CSRF。密码只存在该环境变量里。未配置时只允许绑定环回地址，审批决定者记为 `local-operator`。管理界面在 `/`，由同一进程提供。P9-03 在批准前复核 payload hash，通过后写 `consumed_at`，重复决定不再次执行。P9-02 的 `secret_refs` 只有名字、用途和创建时间，没有密钥列，也不能更新。用途是 `model`、`webhook`、`http`、`operator`、`master` 或 `other`。请求体若带 `value`、`secret`、`password`、`api_key`、`token`、`credential` 或 `master_key`，返回 400，且错误不回显该值。`[secrets] master_key_env` 为空则不启用；非空时必须是环境变量名，启动时读取并要求至少 16 个字符，然后丢掉明文，再连接数据库。模型、Webhook 和外部 HTTP 在使用时才读环境变量。P9-04 只有 `GET /audit-logs`。审计详情拒绝密钥字段名。表上的触发器继续拒绝更新和删除。`personal-agent rotate-master-key --env 新变量名` 只替换环境变量名。`POST /workers/{id}/rotate-credential` 轮换凭据哈希。Worker 可以用目录、主机和操作列表再收窄权限。管理界面可以登记密钥引用、查询审计，并把产物共享给另一个 Agent。
 
 ## Phase 10：可靠性与发布
 

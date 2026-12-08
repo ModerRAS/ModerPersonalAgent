@@ -27,6 +27,8 @@ async fn setup() -> (Database, std::path::PathBuf) {
         wal_autocheckpoint_pages: 1_000,
         writer_queue_capacity: 64,
         read_pool_size: 2,
+        batch_size: 32,
+        batch_interval_ms: 0,
     })
     .await
     .unwrap();
@@ -585,6 +587,8 @@ async fn full_text_search_finds_chinese_and_survives_reopen() {
         wal_autocheckpoint_pages: 1_000,
         writer_queue_capacity: 64,
         read_pool_size: 2,
+        batch_size: 32,
+        batch_interval_ms: 0,
     })
     .await
     .unwrap();
@@ -1100,4 +1104,196 @@ async fn memory_versions_are_immutable_and_private_until_granted() {
         .is_empty());
     let _ = read;
     shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn writer_drains_queued_jobs_in_one_cycle_without_merging_them() {
+    let path = std::env::temp_dir().join(format!(
+        "pa-batch-{}-{}.db",
+        std::process::id(),
+        Uuid::now_v7()
+    ));
+    let db = Database::connect(&DatabaseSettings {
+        path: path.clone(),
+        synchronous: "FULL".into(),
+        busy_timeout_ms: 5_000,
+        wal_autocheckpoint_pages: 1_000,
+        writer_queue_capacity: 64,
+        read_pool_size: 2,
+        batch_size: 8,
+        batch_interval_ms: 0,
+    })
+    .await
+    .unwrap();
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let hold_db = db.clone();
+    let hold_started = std::sync::Arc::clone(&started);
+    let hold_release = std::sync::Arc::clone(&release);
+    let hold = tokio::spawn(async move {
+        hold_db
+            .write(move |conn| async move {
+                hold_started.notify_one();
+                hold_release.notified().await;
+                (conn, Ok::<(), DbError>(()))
+            })
+            .await
+            .unwrap();
+    });
+    started.notified().await;
+    let mut joins = Vec::new();
+    for n in 0..3 {
+        let job_db = db.clone();
+        joins.push(tokio::spawn(async move {
+            job_db
+                .write(move |mut conn| async move {
+                    let result = async {
+                        sqlx::query(
+                            "CREATE TABLE IF NOT EXISTS batch_probe (n INTEGER PRIMARY KEY)",
+                        )
+                        .execute(&mut conn)
+                        .await?;
+                        sqlx::query("INSERT INTO batch_probe (n) VALUES (?1)")
+                            .bind(n)
+                            .execute(&mut conn)
+                            .await?;
+                        Ok::<(), sqlx::Error>(())
+                    }
+                    .await
+                    .map_err(DbError::from);
+                    (conn, result)
+                })
+                .await
+        }));
+    }
+    let fail_db = db.clone();
+    let fail = tokio::spawn(async move {
+        fail_db
+            .write(|mut conn| async move {
+                let result = sqlx::query("INSERT INTO missing_batch_table (n) VALUES (1)")
+                    .execute(&mut conn)
+                    .await
+                    .map(|_| ())
+                    .map_err(DbError::from);
+                (conn, result)
+            })
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while db.writer_queue_depth() < 4 {
+        if tokio::time::Instant::now() > deadline {
+            panic!("写入没有进入队列：{}", db.writer_queue_depth());
+        }
+        tokio::task::yield_now().await;
+    }
+    release.notify_one();
+    hold.await.unwrap();
+    for join in joins {
+        join.await.unwrap().unwrap();
+    }
+    let failed = fail.await.unwrap().unwrap_err();
+    assert!(failed.to_string().contains("missing_batch_table"));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM batch_probe")
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(db.writer_cycles(), 1);
+
+    let limited = std::env::temp_dir().join(format!(
+        "pa-batch-one-{}-{}.db",
+        std::process::id(),
+        Uuid::now_v7()
+    ));
+    let one = Database::connect(&DatabaseSettings {
+        path: limited.clone(),
+        synchronous: "FULL".into(),
+        busy_timeout_ms: 5_000,
+        wal_autocheckpoint_pages: 1_000,
+        writer_queue_capacity: 64,
+        read_pool_size: 2,
+        batch_size: 1,
+        batch_interval_ms: 0,
+    })
+    .await
+    .unwrap();
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let hold_db = one.clone();
+    let hold_started = std::sync::Arc::clone(&started);
+    let hold_release = std::sync::Arc::clone(&release);
+    let hold = tokio::spawn(async move {
+        hold_db
+            .write(move |conn| async move {
+                hold_started.notify_one();
+                hold_release.notified().await;
+                (conn, Ok::<(), DbError>(()))
+            })
+            .await
+            .unwrap();
+    });
+    started.notified().await;
+    let mut joins = Vec::new();
+    for _ in 0..3 {
+        let job_db = one.clone();
+        joins.push(tokio::spawn(async move {
+            job_db
+                .write(|mut conn| async move {
+                    let result = sqlx::query("SELECT 1")
+                        .execute(&mut conn)
+                        .await
+                        .map(|_| ())
+                        .map_err(DbError::from);
+                    (conn, result)
+                })
+                .await
+        }));
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while one.writer_queue_depth() < 3 {
+        if tokio::time::Instant::now() > deadline {
+            panic!("单条批次没有进入队列：{}", one.writer_queue_depth());
+        }
+        tokio::task::yield_now().await;
+    }
+    release.notify_one();
+    hold.await.unwrap();
+    for join in joins {
+        join.await.unwrap().unwrap();
+    }
+    one.write(|mut conn| async move {
+        let result = sqlx::query("SELECT 1")
+            .execute(&mut conn)
+            .await
+            .map(|_| ())
+            .map_err(DbError::from);
+        (conn, result)
+    })
+    .await
+    .unwrap();
+    assert_eq!(one.writer_cycles(), 5);
+    let rejected = match Database::connect(&DatabaseSettings {
+        path: std::env::temp_dir().join(format!("pa-batch-zero-{}.db", Uuid::now_v7())),
+        synchronous: "FULL".into(),
+        busy_timeout_ms: 5_000,
+        wal_autocheckpoint_pages: 1_000,
+        writer_queue_capacity: 8,
+        read_pool_size: 1,
+        batch_size: 0,
+        batch_interval_ms: 0,
+    })
+    .await
+    {
+        Err(err) => err,
+        Ok(_) => panic!("batch_size 为 0 不应该打开数据库"),
+    };
+    assert!(rejected.to_string().contains("batch_size"));
+    db.close().await;
+    one.close().await;
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    let _ = std::fs::remove_file(&limited);
+    let _ = std::fs::remove_file(format!("{}-wal", limited.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", limited.display()));
 }

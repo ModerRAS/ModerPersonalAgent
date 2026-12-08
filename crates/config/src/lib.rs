@@ -375,6 +375,11 @@ impl Config {
                 "数据库超时和写入队列容量必须大于 0".into(),
             ));
         }
+        if self.database.writer.batch_size == 0 {
+            return Err(ConfigError::Invalid(
+                "database.writer.batch_size 必须大于 0".into(),
+            ));
+        }
         if self.database.writer.read_pool_size == 0 {
             return Err(ConfigError::Invalid("read_pool_size 必须大于 0".into()));
         }
@@ -493,6 +498,38 @@ impl Config {
         Ok(())
     }
 
+    pub fn rewrite_master_key_env(text: &str, new_name: &str) -> Result<String, ConfigError> {
+        if !is_env_var_name(new_name) {
+            return Err(ConfigError::Invalid("新的主密钥环境变量名无效".into()));
+        }
+        let mut hits = 0usize;
+        let mut out = String::new();
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            let body = trimmed.trim_end_matches(['\r', '\n']);
+            if let Some(after) = body.strip_prefix("master_key_env") {
+                if after.trim_start().starts_with('=') {
+                    hits += 1;
+                    let indent = &line[..line.len() - trimmed.len()];
+                    let newline = if line.ends_with('\n') { "\n" } else { "" };
+                    out.push_str(indent);
+                    out.push_str("master_key_env = \"");
+                    out.push_str(new_name);
+                    out.push('"');
+                    out.push_str(newline);
+                    continue;
+                }
+            }
+            out.push_str(line);
+        }
+        if hits != 1 {
+            return Err(ConfigError::Invalid(
+                "配置里必须恰好有一行 master_key_env".into(),
+            ));
+        }
+        Ok(out)
+    }
+
     pub fn database_settings(&self) -> DatabaseSettings {
         DatabaseSettings {
             path: PathBuf::from(&self.database.path),
@@ -501,6 +538,8 @@ impl Config {
             wal_autocheckpoint_pages: self.database.wal_autocheckpoint_pages,
             writer_queue_capacity: self.database.writer.queue_capacity,
             read_pool_size: self.database.writer.read_pool_size,
+            batch_size: self.database.writer.batch_size,
+            batch_interval_ms: self.database.writer.batch_interval_ms,
         }
     }
 }
@@ -515,9 +554,34 @@ mod tests {
         assert_eq!(config.server.bind, "127.0.0.1:8080");
         assert_eq!(config.concurrency.agent_runs_soft_limit, 16);
         assert_eq!(config.concurrency.agent_runs_hard_limit, 32);
+        assert_eq!(config.database.writer.batch_size, 64);
+        assert_eq!(config.database.writer.batch_interval_ms, 10);
+        assert_eq!(config.concurrency.worker_jobs_limit, 16);
         assert_eq!(config.budgets.default_agent.max_run_tokens, 100_000);
         assert_eq!(config.budgets.global_daily_cost_limit, 0);
         assert_eq!(config.model.provider, "mock");
+    }
+
+    #[test]
+    fn rewrite_master_key_env_changes_only_the_name() {
+        let text = "[secrets]\nmaster_key_env = \"OLD_KEY\"\n";
+        let rewritten = Config::rewrite_master_key_env(text, "NEW_MASTER_KEY").unwrap();
+        assert!(rewritten.contains("master_key_env = \"NEW_MASTER_KEY\""));
+        assert!(!rewritten.contains("OLD_KEY"));
+        let invalid = Config::rewrite_master_key_env(text, "not a name").unwrap_err();
+        assert!(invalid.to_string().contains("环境变量名"));
+    }
+
+    #[test]
+    fn rejects_a_zero_writer_batch_size() {
+        let error = Config::parse(
+            r#"
+            [database.writer]
+            batch_size = 0
+            "#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("batch_size"));
     }
 
     #[test]

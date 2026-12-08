@@ -290,6 +290,8 @@ async fn open_db(path: &Path) -> Database {
         wal_autocheckpoint_pages: 1_000,
         writer_queue_capacity: 64,
         read_pool_size: 2,
+        batch_size: 32,
+        batch_interval_ms: 0,
     })
     .await
     .unwrap()

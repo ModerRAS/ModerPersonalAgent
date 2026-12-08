@@ -21,6 +21,8 @@ async fn setup() -> (Database, PathBuf) {
         wal_autocheckpoint_pages: 1_000,
         writer_queue_capacity: 64,
         read_pool_size: 2,
+        batch_size: 32,
+        batch_interval_ms: 0,
     })
     .await
     .unwrap();
@@ -223,6 +225,8 @@ async fn backup_restores_database_and_artifacts_together() {
         wal_autocheckpoint_pages: 1_000,
         writer_queue_capacity: 32,
         read_pool_size: 1,
+        batch_size: 32,
+        batch_interval_ms: 0,
     })
     .await
     .unwrap();

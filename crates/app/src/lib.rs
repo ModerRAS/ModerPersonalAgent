@@ -187,7 +187,65 @@ fn runtime_config(config: &Config) -> RuntimeConfig {
         artifact_root: std::path::PathBuf::from(&config.artifacts.root),
         artifact_max_bytes: config.artifacts.max_upload_bytes,
         model_requests_limit: config.concurrency.model_requests_limit,
+        worker_jobs_limit: config.concurrency.worker_jobs_limit,
     }
+}
+
+pub async fn rotate_master_key(config_path: &std::path::Path, new_env: &str) -> anyhow::Result<()> {
+    use personal_agent_common::is_env_var_name;
+    use personal_agent_database::repo::{append_audit, NewAudit};
+
+    let text = std::fs::read_to_string(config_path)
+        .with_context(|| format!("无法读取 {}", config_path.display()))?;
+    let config = Config::parse(&text).map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    let old = config.secrets.master_key_env.trim().to_string();
+    if old.is_empty() {
+        anyhow::bail!("当前没有启用主密钥，不能轮换");
+    }
+    if old == new_env {
+        anyhow::bail!("新的环境变量名必须和当前不同");
+    }
+    if !is_env_var_name(new_env) {
+        anyhow::bail!("新的主密钥环境变量名无效");
+    }
+    require_master_key(&old)?;
+    require_master_key(new_env)?;
+    let rewritten = Config::rewrite_master_key_env(&text, new_env)
+        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    let db = Database::connect(&config.database_settings())
+        .await
+        .context("打开数据库失败")?;
+    append_audit(
+        &db,
+        NewAudit {
+            actor_type: "operator".into(),
+            actor_id: config.auth.operator_name.clone(),
+            action: "secret.master_rotated".into(),
+            resource_type: "secret_ref".into(),
+            resource_id: new_env.to_string(),
+            details_json: format!(r#"{{"previous_env":"{old}","next_env":"{new_env}"}}"#),
+            created_at: now_ms(),
+        },
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    db.checkpoint().await.ok();
+    db.close().await;
+    let temporary = config_path.with_extension("toml.rotating");
+    std::fs::write(&temporary, rewritten).context("写入新配置失败")?;
+    std::fs::rename(&temporary, config_path).context("替换配置失败")?;
+    Ok(())
+}
+
+fn require_master_key(name: &str) -> anyhow::Result<()> {
+    let key = personal_agent_database::repo::read_secret_value(name)
+        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    let length = key.chars().count();
+    drop(key);
+    if length < 16 {
+        anyhow::bail!("主密钥环境变量 {name} 至少要有 16 个字符");
+    }
+    Ok(())
 }
 
 pub async fn backup_data(config: &Config, destination: &std::path::Path) -> anyhow::Result<()> {
@@ -491,5 +549,64 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(wal);
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn rotate_master_key_rewrites_only_the_env_name() {
+        let dir =
+            std::env::temp_dir().join(format!("pa-rotate-{}", personal_agent_common::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("agent.db");
+        let config_path = dir.join("config.toml");
+        let old = format!("PA_OLD_{}", personal_agent_common::new_id().simple());
+        let new_name = format!("PA_NEW_{}", personal_agent_common::new_id().simple());
+        let old_secret = "old-master-key-0123456789";
+        let new_secret = "new-master-key-0123456789";
+        unsafe {
+            std::env::set_var(&old, old_secret);
+            std::env::set_var(&new_name, "short");
+        }
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+                [database]
+                path = "{}"
+                synchronous = "FULL"
+
+                [secrets]
+                master_key_env = "{old}"
+                "#,
+                db_path.display()
+            ),
+        )
+        .unwrap();
+        let rejected = rotate_master_key(&config_path, &new_name)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(rejected.contains("16"));
+        assert!(!rejected.contains("short"));
+        assert!(!rejected.contains(old_secret));
+        unsafe { std::env::set_var(&new_name, new_secret) };
+        rotate_master_key(&config_path, &new_name).await.unwrap();
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        assert!(text.contains(&format!("master_key_env = \"{new_name}\"")));
+        assert!(!text.contains(old_secret));
+        assert!(!text.contains(new_secret));
+        let mut blob = std::fs::read(&db_path).unwrap_or_default();
+        if let Ok(extra) = std::fs::read(format!("{}-wal", db_path.display())) {
+            blob.extend(extra);
+        }
+        let stored = String::from_utf8_lossy(&blob);
+        assert!(stored.contains("secret.master_rotated"));
+        assert!(stored.contains(&new_name));
+        assert!(!stored.contains(old_secret));
+        assert!(!stored.contains(new_secret));
+        unsafe {
+            std::env::remove_var(&old);
+            std::env::remove_var(&new_name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

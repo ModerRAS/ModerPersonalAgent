@@ -18,6 +18,12 @@ pub struct Limits {
     pub shell_allow: Vec<String>,
     pub allow_loopback: bool,
     pub browser_bin: String,
+    /// 相对工作目录的前缀。空列表表示整个工作目录。
+    pub dir_allow: Vec<String>,
+    /// 浏览器主机名。空列表表示任何通过网络检查的主机。
+    pub host_allow: Vec<String>,
+    /// `echo`、`read`、`list`、`write`、`shell`、`browser`。空列表表示全部允许。
+    pub op_allow: Vec<String>,
 }
 
 impl Limits {
@@ -27,6 +33,9 @@ impl Limits {
             shell_allow: Vec::new(),
             allow_loopback: false,
             browser_bin: "google-chrome".into(),
+            dir_allow: Vec::new(),
+            host_allow: Vec::new(),
+            op_allow: Vec::new(),
         }
     }
 }
@@ -36,6 +45,7 @@ pub async fn execute(tool: &str, arguments_json: &str, limits: &Limits) -> Resul
         serde_json::from_str(arguments_json).map_err(|_| "参数必须是 JSON".to_string())?;
     match tool {
         "local_echo" => {
+            allow_op(limits, "echo")?;
             let text = arguments
                 .get("text")
                 .and_then(Value::as_str)
@@ -53,6 +63,8 @@ pub async fn execute(tool: &str, arguments_json: &str, limits: &Limits) -> Resul
 async fn filesystem(arguments: Value, limits: &Limits) -> Result<Value, String> {
     let op = required_str(&arguments, "op")?;
     let path = required_str(&arguments, "path")?;
+    allow_op(limits, op)?;
+    allow_dir(limits, path)?;
     let target = resolve_inside(&limits.root, path)?;
     match op {
         "read" => {
@@ -95,6 +107,8 @@ async fn filesystem(arguments: Value, limits: &Limits) -> Result<Value, String> 
 async fn filesystem_write(arguments: Value, limits: &Limits) -> Result<Value, String> {
     let path = required_str(&arguments, "path")?;
     let content = required_str(&arguments, "content")?;
+    allow_op(limits, "write")?;
+    allow_dir(limits, path)?;
     let target = resolve_inside(&limits.root, path)?;
     if let Ok(meta) = std::fs::symlink_metadata(&target) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -108,6 +122,7 @@ async fn filesystem_write(arguments: Value, limits: &Limits) -> Result<Value, St
 }
 
 async fn shell(arguments: Value, limits: &Limits) -> Result<Value, String> {
+    allow_op(limits, "shell")?;
     let argv = arguments
         .get("argv")
         .and_then(Value::as_array)
@@ -148,8 +163,9 @@ async fn shell(arguments: Value, limits: &Limits) -> Result<Value, String> {
 }
 
 async fn browser(arguments: Value, limits: &Limits) -> Result<Value, String> {
+    allow_op(limits, "browser")?;
     let url = required_str(&arguments, "url")?;
-    check_browser_url(url, limits.allow_loopback).await?;
+    check_browser_url(url, limits).await?;
     let mut child = tokio::process::Command::new(&limits.browser_bin)
         .args([
             "--headless=new",
@@ -239,12 +255,47 @@ pub fn resolve_inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(parent_real.join(name))
 }
 
-async fn check_browser_url(url: &str, allow_loopback: bool) -> Result<(), String> {
+fn allow_op(limits: &Limits, op: &str) -> Result<(), String> {
+    if limits.op_allow.is_empty() || limits.op_allow.iter().any(|item| item == op) {
+        Ok(())
+    } else {
+        Err(format!("操作 {op} 不在允许列表里"))
+    }
+}
+
+fn allow_dir(limits: &Limits, relative: &str) -> Result<(), String> {
+    if limits.dir_allow.is_empty() {
+        return Ok(());
+    }
+    let relative = relative.trim_matches('/');
+    let allowed = limits.dir_allow.iter().any(|prefix| {
+        let prefix = prefix.trim().trim_matches('/');
+        !prefix.is_empty() && (relative == prefix || relative.starts_with(&format!("{prefix}/")))
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err("路径不在允许的目录里".into())
+    }
+}
+
+fn host_allowed(limits: &Limits, host: &str) -> bool {
+    limits.host_allow.is_empty()
+        || limits
+            .host_allow
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(host))
+}
+
+async fn check_browser_url(url: &str, limits: &Limits) -> Result<(), String> {
     let parsed = reqwest_free_parse(url)?;
     let host = parsed.0;
     let port = parsed.1;
+    if !host_allowed(limits, &host) {
+        return Err("主机不在允许列表里".into());
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if blocked(ip, allow_loopback) {
+        if blocked(ip, limits.allow_loopback) {
             return Err("地址指向不允许的网络".into());
         }
     }
@@ -254,7 +305,7 @@ async fn check_browser_url(url: &str, allow_loopback: bool) -> Result<(), String
         .map_err(|_| "地址无法解析".to_string())?
     {
         saw = true;
-        if blocked(address.ip(), allow_loopback) {
+        if blocked(address.ip(), limits.allow_loopback) {
             return Err("地址指向不允许的网络".into());
         }
     }
@@ -339,6 +390,15 @@ fn link_local_v6(ip: Ipv6Addr) -> bool {
     matches!(ip.segments()[0] & 0xffc0, 0xfe80)
 }
 
+fn split_csv(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value
         .get(key)
@@ -371,6 +431,9 @@ pub async fn run() -> anyhow::Result<()> {
     let mut pairing = String::new();
     let mut root = PathBuf::new();
     let mut shell_allow = Vec::new();
+    let mut dir_allow = Vec::new();
+    let mut host_allow = Vec::new();
+    let mut op_allow = Vec::new();
     let mut allow_loopback = false;
     let mut tls_ca = None;
     let mut browser_bin = "google-chrome".to_string();
@@ -383,12 +446,16 @@ pub async fn run() -> anyhow::Result<()> {
             "--pairing" => pairing = value.ok_or_else(|| anyhow::anyhow!("缺少 --pairing"))?,
             "--root" => root = PathBuf::from(value.ok_or_else(|| anyhow::anyhow!("缺少 --root"))?),
             "--shell-allow" => {
-                shell_allow = value
-                    .unwrap_or_default()
-                    .split(',')
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_string)
-                    .collect();
+                shell_allow = split_csv(&value.unwrap_or_default());
+            }
+            "--dir-allow" => {
+                dir_allow = split_csv(&value.unwrap_or_default());
+            }
+            "--host-allow" => {
+                host_allow = split_csv(&value.unwrap_or_default());
+            }
+            "--op-allow" => {
+                op_allow = split_csv(&value.unwrap_or_default());
             }
             "--allow-loopback" => {
                 allow_loopback = true;
@@ -412,6 +479,9 @@ pub async fn run() -> anyhow::Result<()> {
         shell_allow,
         allow_loopback,
         browser_bin,
+        dir_allow,
+        host_allow,
+        op_allow,
     };
     let scheme = if tls_ca.is_some() { "https" } else { "http" };
     let mut endpoint = tonic::transport::Endpoint::from_shared(format!("{scheme}://{brain}"))?;
@@ -567,6 +637,66 @@ mod tests {
         .await
         .unwrap_err();
         assert!(private_url.contains("不允许"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn directory_host_and_operation_limits_are_enforced() {
+        let root = std::env::temp_dir().join(format!("pa-worker-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        std::fs::write(root.join("notes/a.txt"), "visible").unwrap();
+        std::fs::write(root.join("secret/b.txt"), "hidden").unwrap();
+        let limits = Limits {
+            dir_allow: vec!["notes".into()],
+            host_allow: vec!["example.com".into()],
+            op_allow: vec!["read".into(), "browser".into()],
+            ..Limits::new(root.clone())
+        };
+        let read = execute("local_fs", r#"{"op":"read","path":"notes/a.txt"}"#, &limits)
+            .await
+            .unwrap();
+        assert_eq!(read["content"], "visible");
+        let hidden = execute(
+            "local_fs",
+            r#"{"op":"read","path":"secret/b.txt"}"#,
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(hidden.contains("允许的目录"));
+        let write = execute(
+            "local_fs_write",
+            r#"{"path":"notes/a.txt","content":"no"}"#,
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(write.contains("write"));
+        let shell = execute("local_shell", r#"{"argv":["echo","x"]}"#, &limits)
+            .await
+            .unwrap_err();
+        assert!(shell.contains("shell"));
+        let host = execute(
+            "local_browser",
+            r#"{"url":"https://evil.test/page"}"#,
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(host.contains("主机"));
+        let private_host = execute(
+            "local_browser",
+            r#"{"url":"http://127.0.0.1/"}"#,
+            &Limits {
+                host_allow: vec!["127.0.0.1".into()],
+                ..limits.clone()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(private_host.contains("不允许的网络"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
