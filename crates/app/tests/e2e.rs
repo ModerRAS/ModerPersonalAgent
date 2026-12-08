@@ -2488,7 +2488,7 @@ fn spawn_worker(args: &[&str], log_path: &Path) -> StopProcess {
 }
 
 async fn wait_for_message(server: &Server, thread_id: &str, needle: &str) -> Value {
-    wait_for_message_detail(server, thread_id, needle, None).await
+    wait_for_message_detail(server, thread_id, needle, None, Duration::from_secs(20)).await
 }
 
 async fn wait_for_message_detail(
@@ -2496,9 +2496,10 @@ async fn wait_for_message_detail(
     thread_id: &str,
     needle: &str,
     worker_log: Option<&Path>,
+    timeout: Duration,
 ) -> Value {
     let client = http_client();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + timeout;
     loop {
         let messages = client
             .get(format!("{}/threads/{thread_id}/messages", server.base))
@@ -2792,7 +2793,14 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
         .unwrap();
     assert_eq!(browse.status(), StatusCode::OK, "{}", server.logs());
     approve_pending(&server).await;
-    wait_for_message_detail(&server, &thread_id, "page-marker", Some(&worker_log)).await;
+    wait_for_message_detail(
+        &server,
+        &thread_id,
+        "page-marker",
+        Some(&worker_log),
+        Duration::from_secs(40),
+    )
+    .await;
 }
 
 #[test]

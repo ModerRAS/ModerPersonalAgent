@@ -192,12 +192,26 @@ async fn browser(arguments: Value, limits: &Limits) -> Result<Value, String> {
     Ok(json!({ "title": title, "text": text }))
 }
 
-const BROWSER_DEADLINE: Duration = Duration::from_secs(8);
+const BROWSER_DEADLINE: Duration = Duration::from_secs(20);
+
+/// 包装脚本会把标准输出接到 `cat`。页面很小的时候，数据可能一直停在那里。
+/// 能找到旁边的 `chrome` 程序时，直接运行它。
+fn browser_executable(path: &str) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    if let Some(dir) = canonical.parent() {
+        let direct = dir.join("chrome");
+        if direct.is_file() {
+            return direct;
+        }
+    }
+    canonical
+}
 
 /// 启动浏览器并把 DOM 读回来。读到 `</html>` 或超过时限就返回，不等进程自己退出。
 fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, String> {
+    let program = browser_executable(bin);
     let user_data = format!("--user-data-dir={}", profile.display());
-    let mut command = std::process::Command::new(bin);
+    let mut command = std::process::Command::new(&program);
     command
         .args([
             "--headless=new",
@@ -213,7 +227,8 @@ fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, Strin
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
     // 新会话里，后面可以把整组进程一起杀掉。包装脚本拉起的 cat 和 Chrome 不能留下来占着管道。
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -278,9 +293,9 @@ fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, Strin
             .map(|text| text.trim().to_string())
             .unwrap_or_default();
         if !detail.is_empty() {
-            eprintln!("浏览器没有输出页面: {detail}");
+            eprintln!("浏览器没有输出页面，已读 {} 字节: {detail}", bytes.len());
         } else {
-            eprintln!("浏览器没有输出页面");
+            eprintln!("浏览器没有输出页面，已读 {} 字节", bytes.len());
         }
         return Err("浏览器没有打开页面".into());
     }
