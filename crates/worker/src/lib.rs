@@ -164,8 +164,8 @@ async fn shell(arguments: Value, limits: &Limits) -> Result<Value, String> {
 
 async fn browser(arguments: Value, limits: &Limits) -> Result<Value, String> {
     allow_op(limits, "browser")?;
-    let url = required_str(&arguments, "url")?;
-    check_browser_url(url, limits).await?;
+    let url = required_str(&arguments, "url")?.to_string();
+    check_browser_url(&url, limits).await?;
     let profile = std::env::temp_dir().join(format!(
         "pa-chrome-{}-{}",
         std::process::id(),
@@ -175,60 +175,13 @@ async fn browser(arguments: Value, limits: &Limits) -> Result<Value, String> {
             .unwrap_or(0)
     ));
     std::fs::create_dir_all(&profile).map_err(|_| "无法创建浏览器目录".to_string())?;
-    let user_data = format!("--user-data-dir={}", profile.display());
-    let mut command = tokio::process::Command::new(&limits.browser_bin);
-    command
-        .args([
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--no-first-run",
-            "--no-default-browser-check",
-            user_data.as_str(),
-            "--timeout=8000",
-            "--virtual-time-budget=3000",
-            "--dump-dom",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|_| "无法启动浏览器".to_string())?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法读取浏览器输出".to_string())?;
-    let mut bytes = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(12), async {
-        use tokio::io::AsyncReadExt;
-        let mut tmp = [0_u8; 8192];
-        loop {
-            let read = stdout.read(&mut tmp).await.unwrap_or(0);
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&tmp[..read]);
-            if bytes.windows(7).any(|window| window == b"</html>") || bytes.len() > 200_000 {
-                break;
-            }
-        }
-    })
-    .await;
-    // `Child::kill` 会等到进程退出。Chrome 打完 DOM 后经常不退出，不能在这里一直等。
-    stop_child(&mut child).await;
-    {
-        use tokio::io::AsyncReadExt;
-        let mut rest = Vec::new();
-        let _ =
-            tokio::time::timeout(Duration::from_millis(300), stdout.read_to_end(&mut rest)).await;
-        bytes.extend(rest);
-    }
-    let _ = std::fs::remove_dir_all(&profile);
-    if !bytes.windows(7).any(|window| window == b"</html>") {
-        return Err("浏览器没有打开页面".into());
-    }
+    let browser_bin = limits.browser_bin.clone();
+    // 读页面和杀掉进程都在普通线程里计时。不能用 `Child::wait`：
+    // Chrome 打完 DOM 后经常不退出，而 `kill().await` 会一直等到它退出。
+    let bytes = tokio::task::spawn_blocking(move || launch_browser(&browser_bin, &url, &profile))
+        .await
+        .map_err(|_| "浏览器任务中断".to_string())?;
+    let bytes = bytes?;
     let html = String::from_utf8_lossy(&bytes);
     let title = html
         .split_once("<title>")
@@ -237,6 +190,129 @@ async fn browser(arguments: Value, limits: &Limits) -> Result<Value, String> {
         .unwrap_or_default();
     let text = clip(&strip_tags(&html));
     Ok(json!({ "title": title, "text": text }))
+}
+
+const BROWSER_DEADLINE: Duration = Duration::from_secs(8);
+
+/// 启动浏览器并把 DOM 读回来。读到 `</html>` 或超过时限就返回，不等进程自己退出。
+fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, String> {
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut command = std::process::Command::new(bin);
+    command
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            user_data.as_str(),
+            "--dump-dom",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // 新会话里，后面可以把整组进程一起杀掉。包装脚本拉起的 cat 和 Chrome 不能留下来占着管道。
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            if raw_unix::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = command.spawn().map_err(|_| "无法启动浏览器".to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取浏览器输出".to_string())?;
+    let stderr = child.stderr.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let mut buf = [0_u8; 8192];
+        loop {
+            let read = stdout.read(&mut buf).unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..read]);
+            if bytes.windows(7).any(|window| window == b"</html>") || bytes.len() > 200_000 {
+                break;
+            }
+        }
+        let _ = tx.send(bytes);
+    });
+    let stderr_text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(mut stderr) = stderr {
+        let slot = std::sync::Arc::clone(&stderr_text);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0_u8; 1024];
+            let mut all = Vec::new();
+            while let Ok(read) = stderr.read(&mut buf) {
+                if read == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..read]);
+                if all.len() > 4_000 {
+                    all.drain(..all.len() - 2_000);
+                }
+            }
+            if let Ok(mut guard) = slot.lock() {
+                *guard = String::from_utf8_lossy(&all).to_string();
+            }
+        });
+    }
+    let bytes = rx.recv_timeout(BROWSER_DEADLINE).unwrap_or_default();
+    release_child(child, profile.to_path_buf());
+    if !bytes.windows(7).any(|window| window == b"</html>") {
+        std::thread::sleep(Duration::from_millis(100));
+        let detail = stderr_text
+            .lock()
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default();
+        if !detail.is_empty() {
+            eprintln!("浏览器没有输出页面: {detail}");
+        } else {
+            eprintln!("浏览器没有输出页面");
+        }
+        return Err("浏览器没有打开页面".into());
+    }
+    Ok(bytes)
+}
+
+/// 结束浏览器进程组，但调用方不用等它退出。临时目录在后台删。
+fn release_child(mut child: std::process::Child, profile: PathBuf) {
+    let pid = child.id() as i32;
+    unsafe {
+        let _ = raw_unix::kill(-pid, raw_unix::SIGKILL);
+        let _ = raw_unix::kill(pid, raw_unix::SIGKILL);
+    }
+    let _ = child.kill();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            }
+        }
+        let _ = std::fs::remove_dir_all(profile);
+    });
+}
+
+mod raw_unix {
+    extern "C" {
+        pub fn setsid() -> i32;
+        pub fn kill(pid: i32, sig: i32) -> i32;
+    }
+    pub const SIGKILL: i32 = 9;
 }
 
 pub fn resolve_inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -311,12 +387,18 @@ async fn check_browser_url(url: &str, limits: &Limits) -> Result<(), String> {
         if blocked(ip, limits.allow_loopback) {
             return Err("地址指向不允许的网络".into());
         }
+        // 字面地址不必再走解析。解析器卡住时，任务会一直停在这里。
+        return Ok(());
     }
     let mut saw = false;
-    for address in tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| "地址无法解析".to_string())?
-    {
+    let lookup = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| "地址解析超时".to_string())?
+    .map_err(|_| "地址无法解析".to_string())?;
+    for address in lookup {
         saw = true;
         if blocked(address.ip(), limits.allow_loopback) {
             return Err("地址指向不允许的网络".into());
@@ -422,12 +504,6 @@ fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
 
 fn clip(value: &str) -> String {
     value.chars().take(8_000).collect()
-}
-
-/// 结束子进程，但最多再等两秒。调用方已经拿到需要的输出时，不能被不退出的浏览器拖住。
-async fn stop_child(child: &mut tokio::process::Child) {
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 }
 
 fn strip_tags(html: &str) -> String {
@@ -565,8 +641,12 @@ pub async fn run() -> anyhow::Result<()> {
             })),
         })
         .await?;
-        match execute(&job.tool_name, &job.arguments_json, &limits).await {
-            Ok(result) => {
+        let limit = Duration::from_millis(u64::try_from(job.timeout_ms).unwrap_or(20_000).max(1));
+        let executed =
+            tokio::time::timeout(limit, execute(&job.tool_name, &job.arguments_json, &limits))
+                .await;
+        match executed {
+            Ok(Ok(result)) => {
                 if job.tool_name == "local_fs" {
                     if let Some(content) = result.get("content").and_then(Value::as_str) {
                         tx.send(WorkerFrame {
@@ -588,11 +668,20 @@ pub async fn run() -> anyhow::Result<()> {
                 })
                 .await?;
             }
-            Err(message) => {
+            Ok(Err(message)) => {
                 tx.send(WorkerFrame {
                     body: Some(Body::JobFailed(pb::JobFailed {
                         job_id: job.job_id,
                         message,
+                    })),
+                })
+                .await?;
+            }
+            Err(_) => {
+                tx.send(WorkerFrame {
+                    body: Some(Body::JobFailed(pb::JobFailed {
+                        job_id: job.job_id,
+                        message: "工具超时".into(),
                     })),
                 })
                 .await?;
@@ -718,15 +807,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_child_returns_when_the_process_ignores_exit() {
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("30")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+    async fn browser_returns_the_page_without_waiting_for_the_process_to_exit() {
+        let root = std::env::temp_dir().join(format!("pa-browser-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("browser.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '<html><body>page-marker</body></html>'\nsleep 30\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&script, permissions).unwrap();
+        }
+        let limits = Limits {
+            allow_loopback: true,
+            browser_bin: script.display().to_string(),
+            ..Limits::new(root.clone())
+        };
         let started = std::time::Instant::now();
-        stop_child(&mut child).await;
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let page = execute("local_browser", r#"{"url":"http://127.0.0.1:9/"}"#, &limits)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(page["text"].as_str().unwrap().contains("page-marker"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

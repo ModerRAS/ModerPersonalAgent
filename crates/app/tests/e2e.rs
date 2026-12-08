@@ -2768,15 +2768,18 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
     std::thread::spawn(move || {
         for stream in page.incoming() {
             let Ok(mut stream) = stream else { continue };
-            // 先读请求再写响应。不读的话，请求大于套接字缓冲时两边都会堵住。
-            let mut request = [0_u8; 4096];
-            let _ = std::io::Read::read(&mut stream, &mut request);
-            let body = "<html><body>page-marker</body></html>";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            // 每个连接单独处理。Chrome 会先开一个不发请求的连接，堵在那一个读上就没有页面了。
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                let mut request = [0_u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut request);
+                let body = "<html><body>page-marker</body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            });
         }
     });
     let browse = client

@@ -112,6 +112,8 @@ impl WorkerService for WorkerGrpc {
                 return;
             }
             let notify = runtime.job_notify();
+            // 通知未来要留着。循环里每次重新 `notified()` 再丢掉，会把已经到来的许可清掉。
+            let mut job_notice = std::pin::pin!(notify.notified());
             if let Err(err) = push_jobs(&runtime, worker_id, &credential_hash, &tx).await {
                 if fatal_worker_error(&err) {
                     let _ = tx
@@ -124,18 +126,8 @@ impl WorkerService for WorkerGrpc {
             }
             loop {
                 tokio::select! {
-                    // 优先处理任务通知。两个分支同时就绪时，不能丢掉这一次通知，
-                    // 否则刚入队的任务会一直停在 queued。
+                    // 先读 Worker 的结果。通知一直处于就绪时，不能把回传的页面堵在半路上。
                     biased;
-                    _ = notify.notified() => {
-                        if let Err(err) = push_jobs(&runtime, worker_id, &credential_hash, &tx).await {
-                            if fatal_worker_error(&err) {
-                                let _ = tx.send(Ok(error_frame(&err.to_string()))).await;
-                                break;
-                            }
-                            tracing::warn!(error = %err, "领取 Worker 任务失败");
-                        }
-                    }
                     incoming = inbound.message() => {
                         match incoming {
                             Ok(Some(frame)) => {
@@ -145,6 +137,16 @@ impl WorkerService for WorkerGrpc {
                                 }
                             }
                             _ => break,
+                        }
+                    }
+                    _ = &mut job_notice => {
+                        job_notice.set(notify.notified());
+                        if let Err(err) = push_jobs(&runtime, worker_id, &credential_hash, &tx).await {
+                            if fatal_worker_error(&err) {
+                                let _ = tx.send(Ok(error_frame(&err.to_string()))).await;
+                                break;
+                            }
+                            tracing::warn!(error = %err, "领取 Worker 任务失败");
                         }
                     }
                 }
