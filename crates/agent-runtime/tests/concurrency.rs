@@ -27,6 +27,8 @@ async fn sixteen_runs_stay_within_eight_model_requests_and_one_gibibyte() {
         wal_autocheckpoint_pages: 1_000,
         writer_queue_capacity: 256,
         read_pool_size: 4,
+        batch_size: 32,
+        batch_interval_ms: 0,
     })
     .await
     .unwrap();

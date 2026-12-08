@@ -117,3 +117,19 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 ## ADR-029 单用户会话
 
 操作者密码只放在 `auth.password_env` 指向的环境变量里，不写入配置文件或数据库。会话令牌和 CSRF 令牌只保存 SHA-256。Cookie `pa_session` 是 HttpOnly、SameSite=Strict。修改请求必须带 `X-CSRF-Token`，并且和库存哈希一致。错误密码和过多尝试的错误信息不包含提交的密码。启用登录后，审批 `decided_by` 使用配置中的操作者名称。未启用时服务只能绑定环回地址，决定者保持 `local-operator`。Webhook 继续使用 HMAC，不要求会话。
+
+## ADR-030 写入批次不合并事务
+
+`batch_size` 和 `batch_interval_ms` 让写入器在处理完一条任务后，继续取走已经在队列里的任务，最多 `batch_size` 条。间隔大于 0 时，队列暂时为空可以再等一小段时间。每一条任务仍然单独提交。一条失败不会回滚同一批里已经提交的另一条。事务里仍然不能等待模型、Worker 或 HTTP。
+
+## ADR-031 Worker 任务并发
+
+`worker_jobs_limit` 是全局上限。状态为 dispatched、acknowledged 或 running 的任务占用名额。领取和计数在同一个写入事务里完成。超出的任务保持 queued，不失败，也不标成 unknown。名额空出来后，下一次领取才继续派发。
+
+## ADR-032 凭据和主密钥轮换
+
+轮换 Worker 凭据时，旧的 active 哈希改为 revoked，并插入新哈希。明文只在这一次响应里返回。审计不记录明文或哈希。已经开始的任务不会因为轮换被自动重做；连接在下一次心跳或任务通知时断开，已开始的任务按断线进入 unknown。主密钥轮换只替换配置里的环境变量名。两个变量都要在轮换时读到至少 16 个字符，然后立刻丢掉。
+
+## ADR-033 Worker 本地权限
+
+目录、主机和操作类型的额外限制由 Worker 进程执行。`--dir-allow` 是工作目录内的相对前缀，`--host-allow` 是浏览器主机，`--op-allow` 是 echo、read、list、write、shell、browser。留空表示不在原有工作目录、命令允许列表和网络检查之外再收窄。这些限制不是云端授权，云端仍不代跑 Worker 工具。

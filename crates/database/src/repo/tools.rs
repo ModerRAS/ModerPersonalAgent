@@ -384,7 +384,7 @@ pub async fn ensure_builtin_tools(
             input_schema_json: browser_input.into(),
             output_schema_json: browser_output.into(),
             permission_policy: "approval".into(),
-            timeout_ms: 20_000,
+            timeout_ms: 45_000,
             idempotency: "non_idempotent".into(),
             now_ms,
         },

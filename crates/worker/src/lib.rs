@@ -18,6 +18,12 @@ pub struct Limits {
     pub shell_allow: Vec<String>,
     pub allow_loopback: bool,
     pub browser_bin: String,
+    /// 相对工作目录的前缀。空列表表示整个工作目录。
+    pub dir_allow: Vec<String>,
+    /// 浏览器主机名。空列表表示任何通过网络检查的主机。
+    pub host_allow: Vec<String>,
+    /// `echo`、`read`、`list`、`write`、`shell`、`browser`。空列表表示全部允许。
+    pub op_allow: Vec<String>,
 }
 
 impl Limits {
@@ -27,6 +33,9 @@ impl Limits {
             shell_allow: Vec::new(),
             allow_loopback: false,
             browser_bin: "google-chrome".into(),
+            dir_allow: Vec::new(),
+            host_allow: Vec::new(),
+            op_allow: Vec::new(),
         }
     }
 }
@@ -36,6 +45,7 @@ pub async fn execute(tool: &str, arguments_json: &str, limits: &Limits) -> Resul
         serde_json::from_str(arguments_json).map_err(|_| "参数必须是 JSON".to_string())?;
     match tool {
         "local_echo" => {
+            allow_op(limits, "echo")?;
             let text = arguments
                 .get("text")
                 .and_then(Value::as_str)
@@ -53,6 +63,8 @@ pub async fn execute(tool: &str, arguments_json: &str, limits: &Limits) -> Resul
 async fn filesystem(arguments: Value, limits: &Limits) -> Result<Value, String> {
     let op = required_str(&arguments, "op")?;
     let path = required_str(&arguments, "path")?;
+    allow_op(limits, op)?;
+    allow_dir(limits, path)?;
     let target = resolve_inside(&limits.root, path)?;
     match op {
         "read" => {
@@ -95,6 +107,8 @@ async fn filesystem(arguments: Value, limits: &Limits) -> Result<Value, String> 
 async fn filesystem_write(arguments: Value, limits: &Limits) -> Result<Value, String> {
     let path = required_str(&arguments, "path")?;
     let content = required_str(&arguments, "content")?;
+    allow_op(limits, "write")?;
+    allow_dir(limits, path)?;
     let target = resolve_inside(&limits.root, path)?;
     if let Ok(meta) = std::fs::symlink_metadata(&target) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -108,6 +122,7 @@ async fn filesystem_write(arguments: Value, limits: &Limits) -> Result<Value, St
 }
 
 async fn shell(arguments: Value, limits: &Limits) -> Result<Value, String> {
+    allow_op(limits, "shell")?;
     let argv = arguments
         .get("argv")
         .and_then(Value::as_array)
@@ -148,58 +163,25 @@ async fn shell(arguments: Value, limits: &Limits) -> Result<Value, String> {
 }
 
 async fn browser(arguments: Value, limits: &Limits) -> Result<Value, String> {
-    let url = required_str(&arguments, "url")?;
-    check_browser_url(url, limits.allow_loopback).await?;
-    let mut child = tokio::process::Command::new(&limits.browser_bin)
-        .args([
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--timeout=8000",
-            "--virtual-time-budget=3000",
-            "--dump-dom",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "无法启动浏览器".to_string())?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法读取浏览器输出".to_string())?;
-    let mut bytes = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(12), async {
-        use tokio::io::AsyncReadExt;
-        let mut tmp = [0_u8; 8192];
-        loop {
-            let read = stdout.read(&mut tmp).await.unwrap_or(0);
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&tmp[..read]);
-            if bytes.windows(7).any(|window| window == b"</html>") || bytes.len() > 200_000 {
-                break;
-            }
-        }
-    })
-    .await;
-    // 页面已经读到时，浏览器进程仍可能不退出。不能让 wait 把任务一直挂住。
-    let _ = child.kill().await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-    {
-        use tokio::io::AsyncReadExt;
-        let mut rest = Vec::new();
-        let _ =
-            tokio::time::timeout(Duration::from_millis(300), stdout.read_to_end(&mut rest)).await;
-        bytes.extend(rest);
-    }
-    if !bytes.windows(7).any(|window| window == b"</html>") {
-        return Err("浏览器没有打开页面".into());
-    }
+    allow_op(limits, "browser")?;
+    let url = required_str(&arguments, "url")?.to_string();
+    check_browser_url(&url, limits).await?;
+    let profile = std::env::temp_dir().join(format!(
+        "pa-chrome-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&profile).map_err(|_| "无法创建浏览器目录".to_string())?;
+    let browser_bin = limits.browser_bin.clone();
+    // 读页面和杀掉进程都在普通线程里计时。不能用 `Child::wait`：
+    // Chrome 打完 DOM 后经常不退出，而 `kill().await` 会一直等到它退出。
+    let bytes = tokio::task::spawn_blocking(move || launch_browser(&browser_bin, &url, &profile))
+        .await
+        .map_err(|_| "浏览器任务中断".to_string())?;
+    let bytes = bytes?;
     let html = String::from_utf8_lossy(&bytes);
     let title = html
         .split_once("<title>")
@@ -208,6 +190,144 @@ async fn browser(arguments: Value, limits: &Limits) -> Result<Value, String> {
         .unwrap_or_default();
     let text = clip(&strip_tags(&html));
     Ok(json!({ "title": title, "text": text }))
+}
+
+const BROWSER_DEADLINE: Duration = Duration::from_secs(20);
+
+/// 包装脚本会把标准输出接到 `cat`。页面很小的时候，数据可能一直停在那里。
+/// 能找到旁边的 `chrome` 程序时，直接运行它。
+fn browser_executable(path: &str) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    if let Some(dir) = canonical.parent() {
+        let direct = dir.join("chrome");
+        if direct.is_file() {
+            return direct;
+        }
+    }
+    canonical
+}
+
+/// 启动浏览器并把 DOM 读回来。读到 `</html>` 或超过时限就返回，不等进程自己退出。
+fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, String> {
+    let program = browser_executable(bin);
+    let user_data = format!("--user-data-dir={}", profile.display());
+    let mut command = std::process::Command::new(&program);
+    command
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            user_data.as_str(),
+            "--dump-dom",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
+    // 新会话里，后面可以把整组进程一起杀掉。包装脚本拉起的 cat 和 Chrome 不能留下来占着管道。
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            if raw_unix::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = command.spawn().map_err(|_| "无法启动浏览器".to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取浏览器输出".to_string())?;
+    let stderr = child.stderr.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let mut buf = [0_u8; 8192];
+        loop {
+            let read = stdout.read(&mut buf).unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..read]);
+            if bytes.windows(7).any(|window| window == b"</html>") || bytes.len() > 200_000 {
+                break;
+            }
+        }
+        let _ = tx.send(bytes);
+    });
+    let stderr_text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(mut stderr) = stderr {
+        let slot = std::sync::Arc::clone(&stderr_text);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0_u8; 1024];
+            let mut all = Vec::new();
+            while let Ok(read) = stderr.read(&mut buf) {
+                if read == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..read]);
+                if all.len() > 4_000 {
+                    all.drain(..all.len() - 2_000);
+                }
+            }
+            if let Ok(mut guard) = slot.lock() {
+                *guard = String::from_utf8_lossy(&all).to_string();
+            }
+        });
+    }
+    let bytes = rx.recv_timeout(BROWSER_DEADLINE).unwrap_or_default();
+    release_child(child, profile.to_path_buf());
+    if !bytes.windows(7).any(|window| window == b"</html>") {
+        std::thread::sleep(Duration::from_millis(100));
+        let detail = stderr_text
+            .lock()
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default();
+        if !detail.is_empty() {
+            eprintln!("浏览器没有输出页面，已读 {} 字节: {detail}", bytes.len());
+        } else {
+            eprintln!("浏览器没有输出页面，已读 {} 字节", bytes.len());
+        }
+        return Err("浏览器没有打开页面".into());
+    }
+    Ok(bytes)
+}
+
+/// 结束浏览器进程组，但调用方不用等它退出。临时目录在后台删。
+fn release_child(mut child: std::process::Child, profile: PathBuf) {
+    let pid = child.id() as i32;
+    unsafe {
+        let _ = raw_unix::kill(-pid, raw_unix::SIGKILL);
+        let _ = raw_unix::kill(pid, raw_unix::SIGKILL);
+    }
+    let _ = child.kill();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            }
+        }
+        let _ = std::fs::remove_dir_all(profile);
+    });
+}
+
+mod raw_unix {
+    extern "C" {
+        pub fn setsid() -> i32;
+        pub fn kill(pid: i32, sig: i32) -> i32;
+    }
+    pub const SIGKILL: i32 = 9;
 }
 
 pub fn resolve_inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -239,22 +359,63 @@ pub fn resolve_inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(parent_real.join(name))
 }
 
-async fn check_browser_url(url: &str, allow_loopback: bool) -> Result<(), String> {
+fn allow_op(limits: &Limits, op: &str) -> Result<(), String> {
+    if limits.op_allow.is_empty() || limits.op_allow.iter().any(|item| item == op) {
+        Ok(())
+    } else {
+        Err(format!("操作 {op} 不在允许列表里"))
+    }
+}
+
+fn allow_dir(limits: &Limits, relative: &str) -> Result<(), String> {
+    if limits.dir_allow.is_empty() {
+        return Ok(());
+    }
+    let relative = relative.trim_matches('/');
+    let allowed = limits.dir_allow.iter().any(|prefix| {
+        let prefix = prefix.trim().trim_matches('/');
+        !prefix.is_empty() && (relative == prefix || relative.starts_with(&format!("{prefix}/")))
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err("路径不在允许的目录里".into())
+    }
+}
+
+fn host_allowed(limits: &Limits, host: &str) -> bool {
+    limits.host_allow.is_empty()
+        || limits
+            .host_allow
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(host))
+}
+
+async fn check_browser_url(url: &str, limits: &Limits) -> Result<(), String> {
     let parsed = reqwest_free_parse(url)?;
     let host = parsed.0;
     let port = parsed.1;
+    if !host_allowed(limits, &host) {
+        return Err("主机不在允许列表里".into());
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if blocked(ip, allow_loopback) {
+        if blocked(ip, limits.allow_loopback) {
             return Err("地址指向不允许的网络".into());
         }
+        // 字面地址不必再走解析。解析器卡住时，任务会一直停在这里。
+        return Ok(());
     }
     let mut saw = false;
-    for address in tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| "地址无法解析".to_string())?
-    {
+    let lookup = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| "地址解析超时".to_string())?
+    .map_err(|_| "地址无法解析".to_string())?;
+    for address in lookup {
         saw = true;
-        if blocked(address.ip(), allow_loopback) {
+        if blocked(address.ip(), limits.allow_loopback) {
             return Err("地址指向不允许的网络".into());
         }
     }
@@ -339,6 +500,15 @@ fn link_local_v6(ip: Ipv6Addr) -> bool {
     matches!(ip.segments()[0] & 0xffc0, 0xfe80)
 }
 
+fn split_csv(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value
         .get(key)
@@ -371,6 +541,9 @@ pub async fn run() -> anyhow::Result<()> {
     let mut pairing = String::new();
     let mut root = PathBuf::new();
     let mut shell_allow = Vec::new();
+    let mut dir_allow = Vec::new();
+    let mut host_allow = Vec::new();
+    let mut op_allow = Vec::new();
     let mut allow_loopback = false;
     let mut tls_ca = None;
     let mut browser_bin = "google-chrome".to_string();
@@ -383,12 +556,16 @@ pub async fn run() -> anyhow::Result<()> {
             "--pairing" => pairing = value.ok_or_else(|| anyhow::anyhow!("缺少 --pairing"))?,
             "--root" => root = PathBuf::from(value.ok_or_else(|| anyhow::anyhow!("缺少 --root"))?),
             "--shell-allow" => {
-                shell_allow = value
-                    .unwrap_or_default()
-                    .split(',')
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_string)
-                    .collect();
+                shell_allow = split_csv(&value.unwrap_or_default());
+            }
+            "--dir-allow" => {
+                dir_allow = split_csv(&value.unwrap_or_default());
+            }
+            "--host-allow" => {
+                host_allow = split_csv(&value.unwrap_or_default());
+            }
+            "--op-allow" => {
+                op_allow = split_csv(&value.unwrap_or_default());
             }
             "--allow-loopback" => {
                 allow_loopback = true;
@@ -412,6 +589,9 @@ pub async fn run() -> anyhow::Result<()> {
         shell_allow,
         allow_loopback,
         browser_bin,
+        dir_allow,
+        host_allow,
+        op_allow,
     };
     let scheme = if tls_ca.is_some() { "https" } else { "http" };
     let mut endpoint = tonic::transport::Endpoint::from_shared(format!("{scheme}://{brain}"))?;
@@ -476,8 +656,12 @@ pub async fn run() -> anyhow::Result<()> {
             })),
         })
         .await?;
-        match execute(&job.tool_name, &job.arguments_json, &limits).await {
-            Ok(result) => {
+        let limit = Duration::from_millis(u64::try_from(job.timeout_ms).unwrap_or(20_000).max(1));
+        let executed =
+            tokio::time::timeout(limit, execute(&job.tool_name, &job.arguments_json, &limits))
+                .await;
+        match executed {
+            Ok(Ok(result)) => {
                 if job.tool_name == "local_fs" {
                     if let Some(content) = result.get("content").and_then(Value::as_str) {
                         tx.send(WorkerFrame {
@@ -489,8 +673,6 @@ pub async fn run() -> anyhow::Result<()> {
                             })),
                         })
                         .await?;
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(5), inbound.message()).await;
                     }
                 }
                 tx.send(WorkerFrame {
@@ -501,11 +683,20 @@ pub async fn run() -> anyhow::Result<()> {
                 })
                 .await?;
             }
-            Err(message) => {
+            Ok(Err(message)) => {
                 tx.send(WorkerFrame {
                     body: Some(Body::JobFailed(pb::JobFailed {
                         job_id: job.job_id,
                         message,
+                    })),
+                })
+                .await?;
+            }
+            Err(_) => {
+                tx.send(WorkerFrame {
+                    body: Some(Body::JobFailed(pb::JobFailed {
+                        job_id: job.job_id,
+                        message: "工具超时".into(),
                     })),
                 })
                 .await?;
@@ -567,6 +758,102 @@ mod tests {
         .await
         .unwrap_err();
         assert!(private_url.contains("不允许"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn directory_host_and_operation_limits_are_enforced() {
+        let root = std::env::temp_dir().join(format!("pa-worker-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        std::fs::write(root.join("notes/a.txt"), "visible").unwrap();
+        std::fs::write(root.join("secret/b.txt"), "hidden").unwrap();
+        let limits = Limits {
+            dir_allow: vec!["notes".into()],
+            host_allow: vec!["example.com".into()],
+            op_allow: vec!["read".into(), "browser".into()],
+            ..Limits::new(root.clone())
+        };
+        let read = execute("local_fs", r#"{"op":"read","path":"notes/a.txt"}"#, &limits)
+            .await
+            .unwrap();
+        assert_eq!(read["content"], "visible");
+        let hidden = execute(
+            "local_fs",
+            r#"{"op":"read","path":"secret/b.txt"}"#,
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(hidden.contains("允许的目录"));
+        let write = execute(
+            "local_fs_write",
+            r#"{"path":"notes/a.txt","content":"no"}"#,
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(write.contains("write"));
+        let shell = execute("local_shell", r#"{"argv":["echo","x"]}"#, &limits)
+            .await
+            .unwrap_err();
+        assert!(shell.contains("shell"));
+        let host = execute(
+            "local_browser",
+            r#"{"url":"https://evil.test/page"}"#,
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(host.contains("主机"));
+        let private_host = execute(
+            "local_browser",
+            r#"{"url":"http://127.0.0.1/"}"#,
+            &Limits {
+                host_allow: vec!["127.0.0.1".into()],
+                ..limits.clone()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(private_host.contains("不允许的网络"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn browser_returns_the_page_without_waiting_for_the_process_to_exit() {
+        let root = std::env::temp_dir().join(format!("pa-browser-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("browser.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '<html><body>page-marker</body></html>'\nsleep 30\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&script, permissions).unwrap();
+        }
+        let limits = Limits {
+            allow_loopback: true,
+            browser_bin: script.display().to_string(),
+            ..Limits::new(root.clone())
+        };
+        let started = std::time::Instant::now();
+        let page = execute("local_browser", r#"{"url":"http://127.0.0.1:9/"}"#, &limits)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(page["text"].as_str().unwrap().contains("page-marker"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

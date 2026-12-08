@@ -200,6 +200,7 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 - `POST /worker-pairings` 接收 `{ "name": "desk" }`，返回 201 和一次性 `code`。数据库只保存哈希。
 - `GET /workers` 返回已登记的 Worker，不包含凭据。
 - `POST /workers/{id}/revoke` 吊销 Worker 和仍有效的凭据。
+- `POST /workers/{id}/rotate-credential` 吊销当前凭据并返回一次新的明文。数据库只保存新哈希。审计不记录明文。已停用的 Worker 返回 409。已经建立的连接在下一次心跳或任务通知时断开，已经开始的任务进入 unknown，不自动重试。
 
 Worker 使用 gRPC `WorkerService.Attach` 主动连接。配置了 `worker.tls_cert` 和 `worker.tls_key` 时这条连接使用 TLS，非环回绑定必须同时给出这两个文件。第一帧必须是 Hello。配对成功后的 RegisterAck 带一次性凭据；重连时凭据为空。`execution_location=worker` 的工具会让 Run 进入 `waiting`，`wait_reason` 为 `worker`。云端不执行这类工具。`local_fs_write`、`local_shell` 和 `local_browser` 先进入审批，批准后才派发。Worker 可以在任务仍处于 dispatched、acknowledged 或 running 时上传产物，服务端回 `ArtifactAck`。上传成功后，该 Run 的 Agent 得到一条 `produced` 关系。
 

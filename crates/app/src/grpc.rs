@@ -99,6 +99,7 @@ impl WorkerService for WorkerGrpc {
         let runtime = self.runtime.clone();
         let worker_id = session.worker_id;
         let credential = session.credential;
+        let credential_hash = session.credential_hash;
         tokio::spawn(async move {
             let ack = ServerFrame {
                 body: Some(server_frame::Body::RegisterAck(RegisterAck {
@@ -111,17 +112,26 @@ impl WorkerService for WorkerGrpc {
                 return;
             }
             let notify = runtime.job_notify();
-            if let Err(err) = push_jobs(&runtime, worker_id, &tx).await {
-                let _ = tx
-                    .send(Ok(error_frame(status_from_app(err).message())))
-                    .await;
+            // 通知未来要留着。循环里每次重新 `notified()` 再丢掉，会把已经到来的许可清掉。
+            let mut job_notice = std::pin::pin!(notify.notified());
+            if let Err(err) = push_jobs(&runtime, worker_id, &credential_hash, &tx).await {
+                if fatal_worker_error(&err) {
+                    let _ = tx
+                        .send(Ok(error_frame(status_from_app(err).message())))
+                        .await;
+                    let _ = runtime.worker_disconnected(worker_id).await;
+                    return;
+                }
+                tracing::warn!(error = %err, "领取 Worker 任务失败");
             }
             loop {
                 tokio::select! {
+                    // 先读 Worker 的结果。通知一直处于就绪时，不能把回传的页面堵在半路上。
+                    biased;
                     incoming = inbound.message() => {
                         match incoming {
                             Ok(Some(frame)) => {
-                                if let Err(err) = handle_frame(&runtime, worker_id, frame, &tx).await {
+                                if let Err(err) = handle_frame(&runtime, worker_id, &credential_hash, frame, &tx).await {
                                     let _ = tx.send(Ok(error_frame(&err.to_string()))).await;
                                     break;
                                 }
@@ -129,10 +139,14 @@ impl WorkerService for WorkerGrpc {
                             _ => break,
                         }
                     }
-                    _ = notify.notified() => {
-                        if let Err(err) = push_jobs(&runtime, worker_id, &tx).await {
-                            let _ = tx.send(Ok(error_frame(&err.to_string()))).await;
-                            break;
+                    _ = &mut job_notice => {
+                        job_notice.set(notify.notified());
+                        if let Err(err) = push_jobs(&runtime, worker_id, &credential_hash, &tx).await {
+                            if fatal_worker_error(&err) {
+                                let _ = tx.send(Ok(error_frame(&err.to_string()))).await;
+                                break;
+                            }
+                            tracing::warn!(error = %err, "领取 Worker 任务失败");
                         }
                     }
                 }
@@ -146,9 +160,11 @@ impl WorkerService for WorkerGrpc {
 async fn handle_frame(
     runtime: &AgentRuntime,
     worker_id: personal_agent_common::Uuid,
+    credential_hash: &str,
     frame: WorkerFrame,
     tx: &mpsc::Sender<Result<ServerFrame, Status>>,
 ) -> Result<(), personal_agent_common::AppError> {
+    ensure_credential(runtime, worker_id, credential_hash).await?;
     match frame.body {
         Some(worker_frame::Body::Heartbeat(_)) => {
             runtime.worker_heartbeat(worker_id).await?;
@@ -219,8 +235,10 @@ async fn handle_frame(
 async fn push_jobs(
     runtime: &AgentRuntime,
     worker_id: personal_agent_common::Uuid,
+    credential_hash: &str,
     tx: &mpsc::Sender<Result<ServerFrame, Status>>,
 ) -> Result<(), personal_agent_common::AppError> {
+    ensure_credential(runtime, worker_id, credential_hash).await?;
     let jobs = runtime.claim_worker_jobs(worker_id).await?;
     for job in jobs {
         if tx.send(Ok(dispatch_frame(&job))).await.is_err() {
@@ -228,6 +246,27 @@ async fn push_jobs(
         }
     }
     Ok(())
+}
+
+fn fatal_worker_error(err: &personal_agent_common::AppError) -> bool {
+    err.code() == "PERMISSION_ERROR"
+}
+
+async fn ensure_credential(
+    runtime: &AgentRuntime,
+    worker_id: personal_agent_common::Uuid,
+    credential_hash: &str,
+) -> Result<(), personal_agent_common::AppError> {
+    if runtime
+        .credential_still_active(worker_id, credential_hash)
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(personal_agent_common::AppError::Permission {
+            message: "Worker 凭据已经轮换，请用新凭据重连".into(),
+        })
+    }
 }
 
 fn dispatch_frame(job: &WorkerJobView) -> ServerFrame {

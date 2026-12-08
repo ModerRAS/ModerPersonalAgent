@@ -290,6 +290,8 @@ async fn open_db(path: &Path) -> Database {
         wal_autocheckpoint_pages: 1_000,
         writer_queue_capacity: 64,
         read_pool_size: 2,
+        batch_size: 32,
+        batch_interval_ms: 0,
     })
     .await
     .unwrap()
@@ -2486,8 +2488,18 @@ fn spawn_worker(args: &[&str], log_path: &Path) -> StopProcess {
 }
 
 async fn wait_for_message(server: &Server, thread_id: &str, needle: &str) -> Value {
+    wait_for_message_detail(server, thread_id, needle, None, Duration::from_secs(20)).await
+}
+
+async fn wait_for_message_detail(
+    server: &Server,
+    thread_id: &str,
+    needle: &str,
+    worker_log: Option<&Path>,
+    timeout: Duration,
+) -> Value {
     let client = http_client();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + timeout;
     loop {
         let messages = client
             .get(format!("{}/threads/{thread_id}/messages", server.base))
@@ -2503,7 +2515,13 @@ async fn wait_for_message(server: &Server, thread_id: &str, needle: &str) -> Val
             return Value::Array(messages);
         }
         if Instant::now() > deadline {
-            panic!("等待消息 {needle} 超时\n{}", server.logs());
+            let worker = worker_log
+                .map(|path| fs::read_to_string(path).unwrap_or_default())
+                .unwrap_or_default();
+            panic!(
+                "等待消息 {needle} 超时\nworker:\n{worker}\n{}",
+                server.logs()
+            );
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
@@ -2751,12 +2769,18 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
     std::thread::spawn(move || {
         for stream in page.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let body = "<html><body>page-marker</body></html>";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            // 每个连接单独处理。Chrome 会先开一个不发请求的连接，堵在那一个读上就没有页面了。
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                let mut request = [0_u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut request);
+                let body = "<html><body>page-marker</body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            });
         }
     });
     let browse = client
@@ -2769,7 +2793,14 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
         .unwrap();
     assert_eq!(browse.status(), StatusCode::OK, "{}", server.logs());
     approve_pending(&server).await;
-    wait_for_message(&server, &thread_id, "page-marker").await;
+    wait_for_message_detail(
+        &server,
+        &thread_id,
+        "page-marker",
+        Some(&worker_log),
+        Duration::from_secs(40),
+    )
+    .await;
 }
 
 #[test]

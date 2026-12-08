@@ -9,7 +9,7 @@ use personal_agent_database::repo::{
 };
 use personal_agent_database::{Database, DatabaseSettings};
 use personal_agent_model::MockProvider;
-use personal_agent_runtime::{AgentRuntime, RuntimeConfig};
+use personal_agent_runtime::{AgentRuntime, RuntimeConfig, WorkerHello};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -28,6 +28,8 @@ async fn state() -> (AppState, std::path::PathBuf) {
         wal_autocheckpoint_pages: 1_000,
         writer_queue_capacity: 64,
         read_pool_size: 2,
+        batch_size: 32,
+        batch_interval_ms: 0,
     })
     .await
     .unwrap();
@@ -619,5 +621,68 @@ async fn artifact_share_secret_refs_and_audit_queries_do_not_store_secrets() {
     let blob = std::fs::read(&path).unwrap();
     assert!(!String::from_utf8_lossy(&blob).contains(secret));
     let _ = std::fs::remove_dir_all(root);
+    shutdown(state, path).await;
+}
+
+#[tokio::test]
+async fn rotate_worker_credential_route_returns_plaintext_once() {
+    let (state, path) = state().await;
+    let (status, pairing, _) = send(
+        &state,
+        json_request("POST", "/api/v1/worker-pairings", json!({"name": "desk"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pairing}");
+    let code = pairing["code"].as_str().unwrap().to_string();
+    let session = state
+        .runtime
+        .accept_worker_hello(WorkerHello {
+            pairing_code: code.clone(),
+            worker_id: String::new(),
+            credential: String::new(),
+            name: "desk".into(),
+            platform: "test".into(),
+            version: "0".into(),
+            capabilities: vec!["local_echo".into()],
+        })
+        .await
+        .unwrap();
+    let old = session.credential.clone();
+    let (status, rotated, _) = send(
+        &state,
+        json_request(
+            "POST",
+            &format!("/api/v1/workers/{}/rotate-credential", session.worker_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let credential = rotated["credential"].as_str().unwrap().to_string();
+    assert_ne!(credential, old);
+    let rejected = state
+        .runtime
+        .accept_worker_hello(WorkerHello {
+            pairing_code: String::new(),
+            worker_id: session.worker_id.to_string(),
+            credential: old.clone(),
+            name: "desk".into(),
+            platform: "test".into(),
+            version: "0".into(),
+            capabilities: vec!["local_echo".into()],
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(rejected.contains("凭据无效"));
+    assert!(!rejected.contains(&old));
+    assert!(!rejected.contains(&credential));
+    assert!(!rejected.contains(&code));
+    state.db.checkpoint().await.unwrap();
+    let blob = std::fs::read(&path).unwrap_or_default();
+    let stored = String::from_utf8_lossy(&blob);
+    assert!(!stored.contains(&old));
+    assert!(!stored.contains(&credential));
+    assert!(!stored.contains(&code));
     shutdown(state, path).await;
 }
