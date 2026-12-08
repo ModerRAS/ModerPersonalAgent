@@ -113,12 +113,29 @@ impl WorkerService for WorkerGrpc {
             }
             let notify = runtime.job_notify();
             if let Err(err) = push_jobs(&runtime, worker_id, &credential_hash, &tx).await {
-                let _ = tx
-                    .send(Ok(error_frame(status_from_app(err).message())))
-                    .await;
+                if fatal_worker_error(&err) {
+                    let _ = tx
+                        .send(Ok(error_frame(status_from_app(err).message())))
+                        .await;
+                    let _ = runtime.worker_disconnected(worker_id).await;
+                    return;
+                }
+                tracing::warn!(error = %err, "领取 Worker 任务失败");
             }
             loop {
                 tokio::select! {
+                    // 优先处理任务通知。两个分支同时就绪时，不能丢掉这一次通知，
+                    // 否则刚入队的任务会一直停在 queued。
+                    biased;
+                    _ = notify.notified() => {
+                        if let Err(err) = push_jobs(&runtime, worker_id, &credential_hash, &tx).await {
+                            if fatal_worker_error(&err) {
+                                let _ = tx.send(Ok(error_frame(&err.to_string()))).await;
+                                break;
+                            }
+                            tracing::warn!(error = %err, "领取 Worker 任务失败");
+                        }
+                    }
                     incoming = inbound.message() => {
                         match incoming {
                             Ok(Some(frame)) => {
@@ -128,12 +145,6 @@ impl WorkerService for WorkerGrpc {
                                 }
                             }
                             _ => break,
-                        }
-                    }
-                    _ = notify.notified() => {
-                        if let Err(err) = push_jobs(&runtime, worker_id, &credential_hash, &tx).await {
-                            let _ = tx.send(Ok(error_frame(&err.to_string()))).await;
-                            break;
                         }
                     }
                 }
@@ -233,6 +244,10 @@ async fn push_jobs(
         }
     }
     Ok(())
+}
+
+fn fatal_worker_error(err: &personal_agent_common::AppError) -> bool {
+    err.code() == "PERMISSION_ERROR"
 }
 
 async fn ensure_credential(

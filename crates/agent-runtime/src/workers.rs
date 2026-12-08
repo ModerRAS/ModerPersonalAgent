@@ -375,6 +375,8 @@ impl AgentRuntime {
         for worker in stale {
             self.worker_disconnected(worker.id).await?;
         }
+        // 连接循环如果丢掉了一次通知，下一秒还能把仍在队列里的任务派出去。
+        self.job_notify.notify_waiters();
         Ok(count)
     }
 

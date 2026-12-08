@@ -2488,6 +2488,15 @@ fn spawn_worker(args: &[&str], log_path: &Path) -> StopProcess {
 }
 
 async fn wait_for_message(server: &Server, thread_id: &str, needle: &str) -> Value {
+    wait_for_message_detail(server, thread_id, needle, None).await
+}
+
+async fn wait_for_message_detail(
+    server: &Server,
+    thread_id: &str,
+    needle: &str,
+    worker_log: Option<&Path>,
+) -> Value {
     let client = http_client();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -2505,7 +2514,13 @@ async fn wait_for_message(server: &Server, thread_id: &str, needle: &str) -> Val
             return Value::Array(messages);
         }
         if Instant::now() > deadline {
-            panic!("等待消息 {needle} 超时\n{}", server.logs());
+            let worker = worker_log
+                .map(|path| fs::read_to_string(path).unwrap_or_default())
+                .unwrap_or_default();
+            panic!(
+                "等待消息 {needle} 超时\nworker:\n{worker}\n{}",
+                server.logs()
+            );
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
@@ -2753,6 +2768,9 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
     std::thread::spawn(move || {
         for stream in page.incoming() {
             let Ok(mut stream) = stream else { continue };
+            // 先读请求再写响应。不读的话，请求大于套接字缓冲时两边都会堵住。
+            let mut request = [0_u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut request);
             let body = "<html><body>page-marker</body></html>";
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2771,7 +2789,7 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
         .unwrap();
     assert_eq!(browse.status(), StatusCode::OK, "{}", server.logs());
     approve_pending(&server).await;
-    wait_for_message(&server, &thread_id, "page-marker").await;
+    wait_for_message_detail(&server, &thread_id, "page-marker", Some(&worker_log)).await;
 }
 
 #[test]
