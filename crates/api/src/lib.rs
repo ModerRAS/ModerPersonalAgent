@@ -152,6 +152,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/worker-pairings", post(create_pairing_route))
         .route("/api/v1/workers", get(list_worker_route))
         .route("/api/v1/workers/:id/revoke", post(revoke_worker_route))
+        .route(
+            "/api/v1/workers/:id/rotate-credential",
+            post(rotate_worker_credential_route),
+        )
         .route("/api/v1/artifacts/:id", get(get_artifact_route))
         .route("/api/v1/artifacts/:id/shares", post(share_artifact_route))
         .route(
@@ -1442,6 +1446,22 @@ async fn revoke_worker_route(
 ) -> Result<Json<Value>, ApiError> {
     let worker = state.runtime.revoke_worker(parse_id(&id)?).await?;
     Ok(Json(json!(worker)))
+}
+
+async fn rotate_worker_credential_route(
+    State(state): State<AppState>,
+    Extension(operator): Extension<Operator>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let worker_id = parse_id(&id)?;
+    let credential = state
+        .runtime
+        .rotate_worker_credential(worker_id, &operator.name)
+        .await?;
+    Ok(Json(json!({
+        "worker_id": worker_id,
+        "credential": credential,
+    })))
 }
 
 async fn list_agent_artifact_route(

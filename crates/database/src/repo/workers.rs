@@ -217,6 +217,50 @@ pub async fn insert_worker_credential(
     .map_err(AppError::from)
 }
 
+pub async fn replace_worker_credential(
+    db: &Database,
+    worker_id: Uuid,
+    token_hash: &str,
+    now_ms: i64,
+) -> Result<(), AppError> {
+    let token_hash = token_hash.to_string();
+    db.write(move |mut conn| async move {
+        let result = async {
+            let mut tx = conn.begin().await?;
+            let current = load_worker(tx.as_mut(), worker_id).await?;
+            if matches!(current.status.as_str(), "revoked" | "disabled") {
+                return Err(DbError::Conflict("Worker 已停用，不能轮换凭据".into()));
+            }
+            sqlx::query(
+                "UPDATE worker_credentials
+                 SET status = 'revoked', revoked_at = ?1
+                 WHERE worker_id = ?2 AND status = 'active'",
+            )
+            .bind(now_ms)
+            .bind(worker_id.to_string())
+            .execute(tx.as_mut())
+            .await?;
+            sqlx::query(
+                "INSERT INTO worker_credentials (
+                    id, worker_id, token_hash, status, created_at, revoked_at
+                ) VALUES (?1, ?2, ?3, 'active', ?4, NULL)",
+            )
+            .bind(new_id().to_string())
+            .bind(worker_id.to_string())
+            .bind(&token_hash)
+            .bind(now_ms)
+            .execute(tx.as_mut())
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        (conn, result)
+    })
+    .await
+    .map_err(AppError::from)
+}
+
 pub async fn credential_matches(
     db: &Database,
     worker_id: Uuid,
@@ -457,50 +501,119 @@ pub async fn claim_worker_job(
     db.write(move |mut conn| async move {
         let result = async {
             let mut tx = conn.begin().await?;
-            let changed = sqlx::query(
-                "UPDATE worker_jobs
-                 SET status = 'dispatched', worker_id = ?1, dispatched_at = ?2, lease_until = ?3,
-                     updated_at = ?2
-                 WHERE id = ?4 AND status = 'queued' AND worker_id IS NULL",
-            )
-            .bind(worker_id.to_string())
-            .bind(now_ms)
-            .bind(lease_until)
-            .bind(job_id.to_string())
-            .execute(tx.as_mut())
-            .await?;
-            if changed.rows_affected() != 1 {
-                tx.commit().await?;
-                return Ok(None);
-            }
-            let attempt: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM worker_job_attempts WHERE worker_job_id = ?1",
-            )
-            .bind(job_id.to_string())
-            .fetch_one(tx.as_mut())
-            .await?;
-            sqlx::query(
-                "INSERT INTO worker_job_attempts (
-                    id, worker_job_id, attempt_number, worker_id, status, started_at, finished_at,
-                    error_json, created_at
-                ) VALUES (?1, ?2, ?3, ?4, 'dispatched', NULL, NULL, NULL, ?5)",
-            )
-            .bind(new_id().to_string())
-            .bind(job_id.to_string())
-            .bind(attempt)
-            .bind(worker_id.to_string())
-            .bind(now_ms)
-            .execute(tx.as_mut())
-            .await?;
-            let job = load_job(tx.as_mut(), job_id).await?;
+            let job = claim_one(tx.as_mut(), job_id, worker_id, now_ms, lease_until).await?;
             tx.commit().await?;
-            Ok(Some(job))
+            Ok(job)
         }
         .await;
         (conn, result)
     })
     .await
     .map_err(AppError::from)
+}
+
+/// 在同一个写入事务里领取任务。已经处于 dispatched、acknowledged 或 running 的任务占用名额，
+/// 超出 `limit` 的任务保持 queued。
+pub async fn claim_worker_jobs_limited(
+    db: &Database,
+    worker_id: Uuid,
+    capabilities: Vec<String>,
+    limit: usize,
+    now_ms: i64,
+    lease_until: i64,
+) -> Result<Vec<WorkerJobRecord>, AppError> {
+    db.write(move |mut conn| async move {
+        let result = async {
+            let mut tx = conn.begin().await?;
+            let inflight: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM worker_jobs
+                 WHERE status IN ('dispatched', 'acknowledged', 'running')",
+            )
+            .fetch_one(tx.as_mut())
+            .await?;
+            let slots = (limit as i64).saturating_sub(inflight).max(0) as usize;
+            if slots == 0 {
+                tx.commit().await?;
+                return Ok(Vec::new());
+            }
+            let rows = sqlx::query(&format!(
+                "{JOB_SELECT} WHERE status = 'queued' AND worker_id IS NULL ORDER BY created_at ASC"
+            ))
+            .fetch_all(tx.as_mut())
+            .await?;
+            let mut claimed = Vec::new();
+            for row in rows {
+                if claimed.len() >= slots {
+                    break;
+                }
+                let job = map_job(&row)?;
+                let request: serde_json::Value =
+                    serde_json::from_str(&job.request_json).unwrap_or(serde_json::Value::Null);
+                let capability = request
+                    .get("capability")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if !capabilities.iter().any(|item| item == capability) {
+                    continue;
+                }
+                if let Some(job) =
+                    claim_one(tx.as_mut(), job.id, worker_id, now_ms, lease_until).await?
+                {
+                    claimed.push(job);
+                }
+            }
+            tx.commit().await?;
+            Ok(claimed)
+        }
+        .await;
+        (conn, result)
+    })
+    .await
+    .map_err(AppError::from)
+}
+
+async fn claim_one(
+    conn: &mut sqlx::SqliteConnection,
+    job_id: Uuid,
+    worker_id: Uuid,
+    now_ms: i64,
+    lease_until: i64,
+) -> Result<Option<WorkerJobRecord>, DbError> {
+    let changed = sqlx::query(
+        "UPDATE worker_jobs
+         SET status = 'dispatched', worker_id = ?1, dispatched_at = ?2, lease_until = ?3,
+             updated_at = ?2
+         WHERE id = ?4 AND status = 'queued' AND worker_id IS NULL",
+    )
+    .bind(worker_id.to_string())
+    .bind(now_ms)
+    .bind(lease_until)
+    .bind(job_id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Ok(None);
+    }
+    let attempt: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM worker_job_attempts WHERE worker_job_id = ?1",
+    )
+    .bind(job_id.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO worker_job_attempts (
+            id, worker_job_id, attempt_number, worker_id, status, started_at, finished_at,
+            error_json, created_at
+        ) VALUES (?1, ?2, ?3, ?4, 'dispatched', NULL, NULL, NULL, ?5)",
+    )
+    .bind(new_id().to_string())
+    .bind(job_id.to_string())
+    .bind(attempt)
+    .bind(worker_id.to_string())
+    .bind(now_ms)
+    .execute(&mut *conn)
+    .await?;
+    Ok(Some(load_job(conn, job_id).await?))
 }
 
 pub async fn mark_job_progress(

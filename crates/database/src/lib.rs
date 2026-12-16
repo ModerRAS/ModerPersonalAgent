@@ -13,7 +13,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,15 +56,24 @@ struct StopFlag {
     notify: Notify,
 }
 
+struct WriterStats {
+    cycles: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct Database {
     writer: mpsc::Sender<WriterMsg>,
     read_pool: SqlitePool,
     stop: Arc<StopFlag>,
+    #[allow(dead_code)]
+    stats: Arc<WriterStats>,
 }
 
 impl Database {
     pub async fn connect(settings: &DatabaseSettings) -> Result<Self, DbError> {
+        if settings.batch_size == 0 {
+            return Err(DbError::Invalid("batch_size 必须大于 0".into()));
+        }
         if let Some(parent) = settings.path.parent() {
             if !parent.as_os_str().is_empty() {
                 tokio::fs::create_dir_all(parent)
@@ -93,17 +102,24 @@ impl Database {
             stopped: AtomicBool::new(false),
             notify: Notify::new(),
         });
+        let stats = Arc::new(WriterStats {
+            cycles: AtomicU64::new(0),
+        });
         let stop_flag = Arc::clone(&stop);
         let actor_options = options.clone();
+        let batch_size = settings.batch_size;
+        let batch_interval = Duration::from_millis(settings.batch_interval_ms);
+        let actor_stats = Arc::clone(&stats);
         tokio::spawn(async move {
             let _guard = ExitGuard(stop_flag);
-            writer_loop(actor_options, rx).await;
+            writer_loop(actor_options, rx, batch_size, batch_interval, actor_stats).await;
         });
 
         Ok(Self {
             writer: tx,
             read_pool,
             stop,
+            stats,
         })
     }
 
@@ -115,6 +131,11 @@ impl Database {
         self.writer
             .max_capacity()
             .saturating_sub(self.writer.capacity())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_cycles(&self) -> u64 {
+        self.stats.cycles.load(Ordering::Relaxed)
     }
 
     pub async fn write<T, F, Fut>(&self, operation: F) -> Result<T, DbError>
@@ -185,7 +206,13 @@ impl Drop for ExitGuard {
     }
 }
 
-async fn writer_loop(options: SqliteConnectOptions, mut rx: mpsc::Receiver<WriterMsg>) {
+async fn writer_loop(
+    options: SqliteConnectOptions,
+    mut rx: mpsc::Receiver<WriterMsg>,
+    batch_size: usize,
+    batch_interval: Duration,
+    stats: Arc<WriterStats>,
+) {
     let mut conn = match SqliteConnection::connect_with(&options).await {
         Ok(conn) => conn,
         Err(err) => {
@@ -194,26 +221,65 @@ async fn writer_loop(options: SqliteConnectOptions, mut rx: mpsc::Receiver<Write
         }
     };
     while let Some(message) = rx.recv().await {
-        match message {
-            WriterMsg::Shutdown(ack) => {
-                drop(conn);
-                let _ = ack.send(());
-                break;
+        match apply_writer_message(&options, conn, message).await {
+            None => break,
+            Some(next) => conn = next,
+        }
+        stats.cycles.fetch_add(1, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + batch_interval;
+        let mut taken = 1usize;
+        while taken < batch_size {
+            let message = match rx.try_recv() {
+                Ok(message) => message,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    if batch_interval.is_zero() {
+                        break;
+                    }
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(left, rx.recv()).await {
+                        Ok(Some(message)) => message,
+                        _ => break,
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => return,
+            };
+            match apply_writer_message(&options, conn, message).await {
+                None => return,
+                Some(next) => conn = next,
             }
-            WriterMsg::Job(job) => {
-                let run = AssertUnwindSafe(job.run(conn));
-                match run.catch_unwind().await {
-                    Ok(returned) => conn = returned,
-                    Err(payload) => {
-                        let message = panic_message(&payload);
-                        tracing::error!(%message, "数据库写入任务 panic，正在重新打开连接");
-                        conn = match SqliteConnection::connect_with(&options).await {
-                            Ok(conn) => conn,
-                            Err(err) => {
-                                tracing::error!(error = %err, "重新打开数据库失败，写入器退出");
-                                break;
-                            }
-                        };
+            taken += 1;
+        }
+    }
+}
+
+/// 执行一条写入。关闭或无法重新打开连接时返回 `None`。
+async fn apply_writer_message(
+    options: &SqliteConnectOptions,
+    conn: SqliteConnection,
+    message: WriterMsg,
+) -> Option<SqliteConnection> {
+    match message {
+        WriterMsg::Shutdown(ack) => {
+            drop(conn);
+            let _ = ack.send(());
+            None
+        }
+        WriterMsg::Job(job) => {
+            let run = AssertUnwindSafe(job.run(conn));
+            match run.catch_unwind().await {
+                Ok(returned) => Some(returned),
+                Err(payload) => {
+                    let message = panic_message(&payload);
+                    tracing::error!(%message, "数据库写入任务 panic，正在重新打开连接");
+                    match SqliteConnection::connect_with(options).await {
+                        Ok(conn) => Some(conn),
+                        Err(err) => {
+                            tracing::error!(error = %err, "重新打开数据库失败，写入器退出");
+                            None
+                        }
                     }
                 }
             }

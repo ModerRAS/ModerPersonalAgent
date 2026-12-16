@@ -8,6 +8,13 @@ function readCookie(name) {
   return found ? decodeURIComponent(found.slice(name.length + 1)) : "";
 }
 
+const VIEWS = [
+  ["work", "工作台"],
+  ["artifacts", "产物"],
+  ["secrets", "密钥"],
+  ["audit", "审计"],
+];
+
 export function App() {
   const [csrf, setCsrf] = useState(readCookie("pa_csrf"));
   const [session, setSession] = useState(null);
@@ -21,6 +28,16 @@ export function App() {
   const [message, setMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [approvals, setApprovals] = useState([]);
+  const [view, setView] = useState("work");
+  const [artifacts, setArtifacts] = useState([]);
+  const [artifactId, setArtifactId] = useState("");
+  const [granteeId, setGranteeId] = useState("");
+  const [secrets, setSecrets] = useState([]);
+  const [secretName, setSecretName] = useState("");
+  const [secretPurpose, setSecretPurpose] = useState("model");
+  const [audits, setAudits] = useState([]);
+  const [auditAction, setAuditAction] = useState("");
+  const [auditResource, setAuditResource] = useState("");
 
   async function api(method, path, body) {
     const headers = {};
@@ -54,6 +71,28 @@ export function App() {
     return currentCsrf;
   }
 
+  async function loadArtifacts(id = agentId) {
+    if (!id) {
+      setArtifacts([]);
+      return;
+    }
+    const rows = await api("GET", `/api/v1/agents/${id}/artifacts`);
+    setArtifacts(rows);
+    setArtifactId((current) => current || rows[0]?.id || "");
+  }
+
+  async function loadSecrets() {
+    setSecrets(await api("GET", "/api/v1/secrets"));
+  }
+
+  async function loadAudits() {
+    const params = new URLSearchParams();
+    if (auditAction) params.set("action", auditAction);
+    if (auditResource) params.set("resource_type", auditResource);
+    const query = params.toString();
+    setAudits(await api("GET", `/api/v1/audit-logs${query ? `?${query}` : ""}`));
+  }
+
   useEffect(() => {
     api("GET", "/api/v1/session")
       .then(async (value) => {
@@ -69,6 +108,17 @@ export function App() {
       .then(setMessages)
       .catch((err) => setError(err.message));
   }, [threadId]);
+
+  useEffect(() => {
+    if (!session || (session.auth_required && !session.authenticated)) return;
+    if (view === "artifacts") {
+      loadArtifacts().catch((err) => setError(err.message));
+    } else if (view === "secrets") {
+      loadSecrets().catch((err) => setError(err.message));
+    } else if (view === "audit") {
+      loadAudits().catch((err) => setError(err.message));
+    }
+  }, [view, agentId, session]);
 
   async function login(event) {
     event.preventDefault();
@@ -93,16 +143,45 @@ export function App() {
     setSession({ auth_required: true, authenticated: false });
   }
 
+  async function decide(approval, decision) {
+    setError("");
+    try {
+      await api("POST", `/api/v1/approvals/${approval.id}/decide`, {
+        decision,
+        payload_hash: approval.payload_hash,
+        reason: decision === "approve" ? "界面批准" : "界面拒绝",
+      });
+      setApprovals(await api("GET", "/api/v1/approvals?status=pending"));
+      if (threadId) setMessages(await api("GET", `/api/v1/threads/${threadId}/messages`));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
   const signedIn = session && (!session.auth_required || session.authenticated);
 
   return (
     <>
       <header>
         <h1>Personal Agent</h1>
-        {session?.auth_required && signedIn ? (
-          <button className="secondary" type="button" onClick={logout}>
-            退出
-          </button>
+        {signedIn ? (
+          <nav>
+            {VIEWS.map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={view === id ? "" : "secondary"}
+                onClick={() => setView(id)}
+              >
+                {label}
+              </button>
+            ))}
+            {session?.auth_required ? (
+              <button className="secondary" type="button" onClick={logout}>
+                退出
+              </button>
+            ) : null}
+          </nav>
         ) : null}
       </header>
       {!signedIn ? (
@@ -125,120 +204,257 @@ export function App() {
         </section>
       ) : (
         <main>
-          <section className="card">
-            <h2>Agent</h2>
-            <form
-              onSubmit={async (event) => {
-                event.preventDefault();
-                setError("");
-                try {
-                  const created = await api("POST", "/api/v1/agents", {
-                    name,
-                    system_prompt: prompt,
-                  });
-                  setName("");
-                  await refresh();
-                  if (created?.id) setAgentId(created.id);
-                } catch (err) {
-                  setError(err.message);
-                }
-              }}
-            >
-              <label>名称 <input value={name} onChange={(event) => setName(event.target.value)} required /></label>
-              <label>系统提示 <input value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label>
-              <button type="submit">创建</button>
-            </form>
-            <ul>
-              {agents.map((agent) => (
-                <li key={agent.id}>{agent.name} · {agent.status}</li>
-              ))}
-            </ul>
-          </section>
-          <section className="card">
-            <h2>对话</h2>
-            <div className="row">
-              <label>
-                Agent
-                <select value={agentId} onChange={(event) => setAgentId(event.target.value)}>
+          {view === "work" ? (
+            <>
+              <section className="card">
+                <h2>Agent</h2>
+                <form
+                  onSubmit={async (event) => {
+                    event.preventDefault();
+                    setError("");
+                    try {
+                      const created = await api("POST", "/api/v1/agents", {
+                        name,
+                        system_prompt: prompt,
+                      });
+                      setName("");
+                      await refresh();
+                      if (created?.id) setAgentId(created.id);
+                    } catch (err) {
+                      setError(err.message);
+                    }
+                  }}
+                >
+                  <label>名称 <input value={name} onChange={(event) => setName(event.target.value)} required /></label>
+                  <label>系统提示 <input value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label>
+                  <button type="submit">创建</button>
+                </form>
+                <ul>
                   {agents.map((agent) => (
-                    <option key={agent.id} value={agent.id}>{agent.name}</option>
+                    <li key={agent.id}>{agent.name} · {agent.status}</li>
                   ))}
-                </select>
-              </label>
-              <button
-                type="button"
-                onClick={async () => {
+                </ul>
+              </section>
+              <section className="card">
+                <h2>对话</h2>
+                <div className="row">
+                  <label>
+                    Agent
+                    <select value={agentId} onChange={(event) => setAgentId(event.target.value)}>
+                      {agents.map((agent) => (
+                        <option key={agent.id} value={agent.id}>{agent.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setError("");
+                      try {
+                        const thread = await api("POST", "/api/v1/threads", { agent_id: agentId });
+                        setThreadId(thread.id);
+                      } catch (err) {
+                        setError(err.message);
+                      }
+                    }}
+                  >
+                    新对话
+                  </button>
+                </div>
+                <label>
+                  消息
+                  <textarea rows={3} value={message} onChange={(event) => setMessage(event.target.value)} />
+                </label>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setError("");
+                    try {
+                      if (!threadId) throw new Error("先创建对话");
+                      await api("POST", `/api/v1/threads/${threadId}/messages`, { content: message });
+                      setMessage("");
+                      setMessages(await api("GET", `/api/v1/threads/${threadId}/messages`));
+                      setApprovals(await api("GET", "/api/v1/approvals?status=pending"));
+                    } catch (err) {
+                      setError(err.message);
+                    }
+                  }}
+                >
+                  发送
+                </button>
+                <p className="muted">{threadId ? `对话 ${threadId}` : ""}</p>
+                <div>
+                  {messages.map((item) => (
+                    <pre key={item.id}>{item.role}： {item.content}</pre>
+                  ))}
+                </div>
+              </section>
+              <section className="card">
+                <h2>审批</h2>
+                <ul>
+                  {approvals.length === 0 ? <li>没有等待中的审批</li> : null}
+                  {approvals.map((approval) => (
+                    <li key={approval.id}>
+                      {approval.action_description} · {approval.status}{" "}
+                      <button type="button" onClick={() => decide(approval, "approve")}>批准</button>{" "}
+                      <button className="secondary" type="button" onClick={() => decide(approval, "reject")}>拒绝</button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            </>
+          ) : null}
+          {view === "artifacts" ? (
+            <section className="card">
+              <h2>产物</h2>
+              <p className="muted">共享只增加一条归属，不复制文件。</p>
+              <div className="row">
+                <label>
+                  来源 Agent
+                  <select
+                    value={agentId}
+                    onChange={(event) => {
+                      setAgentId(event.target.value);
+                      setArtifactId("");
+                    }}
+                  >
+                    {agents.map((agent) => (
+                      <option key={agent.id} value={agent.id}>{agent.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <button type="button" className="secondary" onClick={() => loadArtifacts().catch((err) => setError(err.message))}>
+                  刷新
+                </button>
+              </div>
+              <ul>
+                {artifacts.length === 0 ? <li>这个 Agent 还没有产物</li> : null}
+                {artifacts.map((item) => (
+                  <li key={`${item.id}-${item.relation_type}`}>
+                    {item.filename} · {item.relation_type} · {item.content_hash.slice(0, 12)}
+                  </li>
+                ))}
+              </ul>
+              <form
+                onSubmit={async (event) => {
+                  event.preventDefault();
                   setError("");
                   try {
-                    const thread = await api("POST", "/api/v1/threads", { agent_id: agentId });
-                    setThreadId(thread.id);
+                    if (!artifactId || !granteeId) throw new Error("选择产物和目标 Agent");
+                    await api("POST", `/api/v1/artifacts/${artifactId}/shares`, {
+                      grantee_agent_id: granteeId,
+                    });
+                    await loadArtifacts(granteeId);
+                    setAgentId(granteeId);
                   } catch (err) {
                     setError(err.message);
                   }
                 }}
               >
-                新对话
-              </button>
-            </div>
-            <label>
-              消息
-              <textarea rows={3} value={message} onChange={(event) => setMessage(event.target.value)} />
-            </label>
-            <button
-              type="button"
-              onClick={async () => {
-                setError("");
-                try {
-                  if (!threadId) throw new Error("先创建对话");
-                  await api("POST", `/api/v1/threads/${threadId}/messages`, { content: message });
-                  setMessage("");
-                  setMessages(await api("GET", `/api/v1/threads/${threadId}/messages`));
-                  setApprovals(await api("GET", "/api/v1/approvals?status=pending"));
-                } catch (err) {
-                  setError(err.message);
-                }
-              }}
-            >
-              发送
-            </button>
-            <p className="muted">{threadId ? `对话 ${threadId}` : ""}</p>
-            <div>
-              {messages.map((item) => (
-                <pre key={item.id}>{item.role}： {item.content}</pre>
-              ))}
-            </div>
-          </section>
-          <section className="card">
-            <h2>审批</h2>
-            <ul>
-              {approvals.length === 0 ? <li>没有等待中的审批</li> : null}
-              {approvals.map((approval) => (
-                <li key={approval.id}>
-                  {approval.action_description} · {approval.status}{" "}
-                  <button type="button" onClick={() => decide(approval, "approve")}>批准</button>{" "}
-                  <button className="secondary" type="button" onClick={() => decide(approval, "reject")}>拒绝</button>
-                </li>
-              ))}
-            </ul>
-          </section>
+                <label>
+                  产物
+                  <select value={artifactId} onChange={(event) => setArtifactId(event.target.value)}>
+                    <option value="">选择</option>
+                    {artifacts.map((item) => (
+                      <option key={item.id} value={item.id}>{item.filename}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  共享给
+                  <select value={granteeId} onChange={(event) => setGranteeId(event.target.value)}>
+                    <option value="">选择</option>
+                    {agents.filter((agent) => agent.id !== agentId).map((agent) => (
+                      <option key={agent.id} value={agent.id}>{agent.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <button type="submit">共享</button>
+              </form>
+            </section>
+          ) : null}
+          {view === "secrets" ? (
+            <section className="card">
+              <h2>密钥引用</h2>
+              <p className="muted">只登记环境变量名。不要在这里填写密钥本身。</p>
+              <form
+                onSubmit={async (event) => {
+                  event.preventDefault();
+                  setError("");
+                  try {
+                    await api("POST", "/api/v1/secrets", {
+                      name: secretName,
+                      purpose: secretPurpose,
+                    });
+                    setSecretName("");
+                    await loadSecrets();
+                  } catch (err) {
+                    setError(err.message);
+                  }
+                }}
+              >
+                <label>
+                  环境变量名
+                  <input
+                    value={secretName}
+                    autoComplete="off"
+                    onChange={(event) => setSecretName(event.target.value)}
+                    required
+                  />
+                </label>
+                <label>
+                  用途
+                  <select value={secretPurpose} onChange={(event) => setSecretPurpose(event.target.value)}>
+                    <option value="model">model</option>
+                    <option value="webhook">webhook</option>
+                    <option value="http">http</option>
+                    <option value="operator">operator</option>
+                    <option value="master">master</option>
+                    <option value="other">other</option>
+                  </select>
+                </label>
+                <button type="submit">登记</button>
+              </form>
+              <ul>
+                {secrets.length === 0 ? <li>还没有登记</li> : null}
+                {secrets.map((item) => (
+                  <li key={item.id}>{item.name} · {item.purpose}</li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          {view === "audit" ? (
+            <section className="card">
+              <h2>审计</h2>
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  loadAudits().catch((err) => setError(err.message));
+                }}
+              >
+                <label>
+                  动作
+                  <input value={auditAction} onChange={(event) => setAuditAction(event.target.value)} />
+                </label>
+                <label>
+                  资源类型
+                  <input value={auditResource} onChange={(event) => setAuditResource(event.target.value)} />
+                </label>
+                <button type="submit">查询</button>
+              </form>
+              <ul>
+                {audits.length === 0 ? <li>没有匹配的审计</li> : null}
+                {audits.map((item) => (
+                  <li key={item.id}>
+                    {item.action} · {item.resource_type} · {item.actor_id}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
           <p className="error" role="alert">{error}</p>
         </main>
       )}
     </>
   );
-
-  async function decide(approval, decision) {
-    setError("");
-    try {
-      await api("POST", `/api/v1/approvals/${approval.id}/decide`, {
-        decision,
-        payload_hash: approval.payload_hash,
-        reason: decision === "approve" ? "界面批准" : "界面拒绝",
-      });
-      setApprovals(await api("GET", "/api/v1/approvals?status=pending"));
-      if (threadId) setMessages(await api("GET", `/api/v1/threads/${threadId}/messages`));
-    } catch (err) {
-      setError(err.message);
-    }
-  }
 }

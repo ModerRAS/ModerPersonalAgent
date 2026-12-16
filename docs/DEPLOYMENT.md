@@ -57,6 +57,14 @@ personal-agent restore --from /var/backups/personal-agent/2026-12-06
 
 备份使用 `VACUUM INTO` 写出 `agent.db`，复制 `artifacts/`，并写 `manifest.json`。不复制 WAL。目标目录不能放在产物目录里面，也不接受符号链接。恢复要求目标数据库、WAL 和 SHM 都不存在，且产物目录为空或不存在。只复制数据库会丢掉产物，所以两条命令一起处理。没有 HTTP 备份接口。
 
+## 主密钥轮换
+
+`personal-agent rotate-master-key --env NEW_MASTER_KEY` 读取 `PA_CONFIG` 指向的配置。当前名和新名对应的环境变量都要已设置，并且至少 16 个字符。命令只改配置里的环境变量名，并写一条审计。明文不进配置和数据库。改完后重启进程。
+
+## Worker
+
+`personal-agent-worker` 用 `--brain`、`--pairing` 和 `--root` 连接。可选 `--shell-allow`、`--dir-allow`、`--host-allow` 和 `--op-allow`，都是逗号分隔。目录前缀相对工作目录。主机列表限制浏览器。操作列表可以是 `echo`、`read`、`list`、`write`、`shell`、`browser`。留空表示沿用原来的工作目录、命令允许列表和网络检查。
+
 ## Docker
 
 可以以后再加。运行不能依赖 Docker。

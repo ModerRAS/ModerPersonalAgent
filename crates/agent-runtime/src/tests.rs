@@ -62,6 +62,8 @@ fn settings(path: &Path) -> DatabaseSettings {
         wal_autocheckpoint_pages: 1_000,
         writer_queue_capacity: 64,
         read_pool_size: 2,
+        batch_size: 32,
+        batch_interval_ms: 0,
     }
 }
 
@@ -3003,6 +3005,136 @@ async fn stale_worker_heartbeat_marks_the_worker_offline() {
         "offline"
     );
     shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn worker_jobs_limit_keeps_extra_jobs_queued_until_a_slot_frees() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, now_ms(), "auto").await.unwrap();
+    let agent_id = seed(&db, 32_000).await;
+    let first = thread(&db, agent_id).await;
+    let second = thread(&db, agent_id).await;
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        RuntimeConfig {
+            worker_jobs_limit: 1,
+            ..config()
+        },
+    );
+    let pairing = engine.create_worker_pairing("desk").await.unwrap();
+    let session = engine
+        .accept_worker_hello(worker_hello(&pairing.code, "", ""))
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .handle_user_message(worker_message(first, "/tool local_echo one"))
+            .await
+            .unwrap()
+            .run
+            .status,
+        RunStatus::Waiting
+    );
+    assert_eq!(
+        engine
+            .handle_user_message(worker_message(second, "/tool local_echo two"))
+            .await
+            .unwrap()
+            .run
+            .status,
+        RunStatus::Waiting
+    );
+    let claimed = engine.claim_worker_jobs(session.worker_id).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert!(engine
+        .claim_worker_jobs(session.worker_id)
+        .await
+        .unwrap()
+        .is_empty());
+    let queued: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM worker_jobs WHERE status = 'queued'")
+            .fetch_one(db.read_pool())
+            .await
+            .unwrap();
+    assert_eq!(queued, 1);
+    engine
+        .complete_worker_job(session.worker_id, claimed[0].id, r#"{"text":"one"}"#)
+        .await
+        .unwrap();
+    let next = engine.claim_worker_jobs(session.worker_id).await.unwrap();
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0].id, claimed[0].id);
+    engine
+        .complete_worker_job(session.worker_id, next[0].id, r#"{"text":"two"}"#)
+        .await
+        .unwrap();
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn rotating_a_worker_credential_revokes_the_old_hash_and_stores_no_plaintext() {
+    let (db, path) = setup().await;
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let pairing = engine.create_worker_pairing("desk").await.unwrap();
+    let session = engine
+        .accept_worker_hello(worker_hello(&pairing.code, "", ""))
+        .await
+        .unwrap();
+    let old = session.credential.clone();
+    let rotated = engine
+        .rotate_worker_credential(session.worker_id, "local-operator")
+        .await
+        .unwrap();
+    assert_ne!(rotated, old);
+    assert!(!engine
+        .credential_still_active(session.worker_id, &sha256_hex(old.as_bytes()))
+        .await
+        .unwrap());
+    assert!(engine
+        .credential_still_active(session.worker_id, &sha256_hex(rotated.as_bytes()))
+        .await
+        .unwrap());
+    let rejected = engine
+        .accept_worker_hello(worker_hello("", &session.worker_id.to_string(), &old))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(rejected.contains("凭据无效"));
+    assert!(!rejected.contains(&old));
+    assert!(!rejected.contains(&rotated));
+    let back = engine
+        .accept_worker_hello(worker_hello("", &session.worker_id.to_string(), &rotated))
+        .await
+        .unwrap();
+    assert!(back.credential.is_empty());
+    engine.revoke_worker(session.worker_id).await.unwrap();
+    let blocked = engine
+        .rotate_worker_credential(session.worker_id, "local-operator")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(blocked.contains("停用"));
+    assert!(!blocked.contains(&rotated));
+    db.checkpoint().await.unwrap();
+    db.close().await;
+    let mut blob = std::fs::read(&path).unwrap_or_default();
+    if let Ok(extra) = std::fs::read(format!("{}-wal", path.display())) {
+        blob.extend(extra);
+    }
+    let text = String::from_utf8_lossy(&blob);
+    assert!(!text.contains(&old));
+    assert!(!text.contains(&rotated));
+    assert!(!text.contains(&pairing.code));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
 }
 
 #[tokio::test]

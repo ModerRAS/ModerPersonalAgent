@@ -23,6 +23,16 @@ async fn main() -> anyhow::Result<()> {
         println!("已备份到 {dest}");
         return Ok(());
     }
+    if args.iter().any(|arg| arg == "rotate-master-key") {
+        let config_path =
+            std::env::var("PA_CONFIG").unwrap_or_else(|_| "config/config.toml".to_string());
+        let new_env = flag(&args, "--env").context("rotate-master-key 需要 --env 新环境变量名")?;
+        personal_agent::rotate_master_key(std::path::Path::new(&config_path), new_env).await?;
+        println!(
+            "主密钥引用已改为 {new_env}。请确认该环境变量已设置，然后重启进程。明文没有写入配置或数据库。"
+        );
+        return Ok(());
+    }
     if args.iter().any(|arg| arg == "restore") {
         let config = Config::load()?;
         personal_agent::init_tracing(&config);

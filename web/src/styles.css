@@ -1,7 +1,9 @@
 :root { color-scheme: light; font-family: "Segoe UI", "Noto Sans SC", sans-serif; }
 body { margin: 0; background: #f4f1ea; color: #1d1a16; }
 header, main, section { padding: 16px 20px; }
-header { display: flex; justify-content: space-between; align-items: center; background: #1d1a16; color: #f4f1ea; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 12px; background: #1d1a16; color: #f4f1ea; }
+nav { display: flex; flex-wrap: wrap; gap: 8px; }
+header button { border-color: transparent; }
 h1 { font-size: 1.2rem; margin: 0; }
 h2 { font-size: 1rem; margin: 0 0 8px; }
 main { display: grid; gap: 16px; max-width: 960px; }
