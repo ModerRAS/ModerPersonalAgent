@@ -196,3 +196,7 @@ Worker ArtifactUpload 改为元数据/分块/完成三段式，大输出、DOM�
 4. `local_browser` 只启动 Worker 配置中明确给出的可执行文件路径，不做 PATH/workspace 自动发现、安装监听或热更新；缺失/不可执行报错。Agent 自行安装浏览器是普通文件安装，若要交给 `local_browser` 使用需部署者配置路径并重启 Worker；外部命令只有 Actor 持久化状态后才对调用方确认。
 5. 空闲 Thread Actor 在没有活跃 Run、staging 和待处理队列时按 LRU/TTL 卸载，从 JSONL 与 SQLite 懒重建，避免每 Thread 常驻任务和内存。
 6. 收到或发送的 Agent 消息都是不可信外部内容，只进入接收方普通上下文并记录 `untrusted_sources`，不能提升为系统提示或携带发送方的权限/记忆/私有 Thread。
+
+## ADR-048 取消浏览器工具抽象
+
+原需求 17 曾点名 `local_browser` 及其审批、环回例外，V1 据此实现了独立浏览器工具和配置。重新从能力模型审视：浏览器不是 Worker 的通用原语，只是 Agent 可以安装并启动的一个程序，单独抽象会把具体软件形态写进协议、配置、审批和权限模型。V2 删除 `local_browser` 工具、`browser_bin`、`host_allow`、浏览器专用环回豁免和 DOM/浏览器解析；Worker 只保留文件读取/列表/写入、shell 和 echo 原语。Agent 通过被允许的 shell 安装 Chromium/Playwright/Node 等到持久化工作目录或 home，写脚本后由 shell 启动，由 JobScope 统一捕获并清理整个进程树，输出按普通产物上传。`local_fs_write` 与 `local_shell`（含通过 shell 启动的浏览器）仍需要云端审批和命令白名单；网络限制由部署者的系统/容器网络策略负责。需求 17 的用户故事、第 5 和第 7 条已同步修订。

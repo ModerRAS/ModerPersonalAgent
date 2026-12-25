@@ -225,7 +225,7 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 
 ### 需求 17 - Worker 传输与本机能力
 
-**用户故事：** 作为操作者，我希望 Worker 用 TLS 连接，并在本机读写文件、运行允许的命令、打开页面，同时把读到的文件作为产物交回云端。
+**用户故事：** 作为操作者，我希望 Worker 用 TLS 连接，并在本机读写文件、运行允许的命令，同时把读到的文件作为产物交回云端。
 
 #### 验收标准
 
@@ -233,9 +233,9 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 2. While 没有同时配置证书和私钥，when Worker gRPC 绑定到非环回地址，Personal Agent shall 拒绝启动。
 3. When Worker 上传产物，Personal Agent shall 按内容哈希保存文件，并把记录关联到对应任务。文件名 shall 不能包含路径分隔符。
 4. While 工具是 local_fs，when Worker 执行读取或列出，Personal Agent shall 只允许工作目录内的相对路径，并且 shall 拒绝跳出该目录的路径。
-5. When 模型请求 local_fs_write、local_shell 或 local_browser，Personal Agent shall 先等待审批，批准后才把任务派给 Worker。
+5. When 模型请求 local_fs_write 或 local_shell（包括通过 shell 启动浏览器等程序），Personal Agent shall 先等待审批，批准后才把任务派给 Worker。
 6. When Worker 执行 shell，Personal Agent shall 只运行允许列表中的命令名，并且 shall 不经过 shell 解释器。
-7. When Worker 打开浏览器，Personal Agent shall 拒绝指向私网的地址，除非该 Worker 明确允许环回。
+7. Personal Agent shall 不抽象独立的 local_browser 工具；浏览器、Playwright 等由 Agent 通过 shell 和文件工具安装、运行，并统一受命令白名单、审批和 JobScope 进程树管理，网络限制由部署者的系统/容器网络策略负责。
 
 ### 需求 18 - React 管理界面
 

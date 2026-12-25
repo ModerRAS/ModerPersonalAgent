@@ -226,7 +226,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 - 每个 Worker 实例有本地配置目录：
   - `worker.toml`：Brain URL、CA 证书路径、Worker 名称、工作目录、权限/白名单、日志级别等非秘密设置。
   - `credentials.json`：`{worker_id, credential}`，长期身份，只在本地保存；Unix 0600/目录 0700，Windows 限制为安装账户/系统 ACL。
-  - `workspace/`：工作目录、浏览器 profile、工具缓存；可放在单独卷/目录。
+  - `workspace/`：工作目录、工具安装与缓存；可放在单独卷/目录。
 
 ### 3.2 注册与配置（GitHub Actions self-hosted runner 模式）
 
@@ -242,7 +242,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 
 - Brain gRPC 绑定非环回地址时必须配置证书和私钥并启用 TLS；未同时配置 cert/key 只能绑定环回。Worker 配置 `brain_url`（`https://` 非环回）和可选自定义 CA 证书；默认使用系统信任库；不提供跳过证书验证开关。
 - Hello 带协议版本、worker 身份/配对码、名称、平台、版本和能力。服务端校验协议版本；不兼容版本返回可识别的错误。
-- 能力声明表示 Worker 支持的工具类别（文件、shell、浏览器、echo 等），不等同于浏览器或某个包此刻已经安装；Agent 之后自行安装浏览器，不需要重新注册或发能力更新。
+- 能力声明表示 Worker 支持的工具类别（文件、shell、echo 等），不包含也不声明浏览器工具；Agent 之后通过 shell 安装/运行任何浏览器或脚本，不需要重新注册或发能力更新。
 - 配对码只在首次 Register/Hello 中使用；后续所有帧带凭据（由 TLS 通道保护）。
 - 心跳间隔由 Brain 配置下发：`RegisterAck` 首次下发，之后 `HeartbeatAck` 可携带更新后的间隔，Worker 立即调整定时器，无需重启或改本地配置。默认 15 秒心跳、45 秒离线超时；Brain 校验离线超时必须大于心跳间隔的安全倍数（默认 3 倍），防止正常网络抖动误判。
 - 大产物/结果不走单条消息内联：Artifact 上传改为开始（上传 ID、元数据、总大小、SHA-256）→ 顺序分块（offset/bytes，服务端拒绝跳号、重复或乱序块）→ 结束并确认；服务端写 Job 专属临时文件，校验大小与 SHA-256 后原子 rename，断线/任务终止/超时清理临时文件。上传重试从头开始且只有完整确认的产物可被结果引用；设置可配置的最大产物大小和磁盘空间检查。JobResult 仅返回受上限约束的内联结果或 artifact 引用。
@@ -264,20 +264,19 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 
 ### 3.6 进程管理与 Windows/Linux
 
-- 每个 Job 建立独立 `JobScope`：Linux/Unix 用新 session/process group，所有启动的 shell、浏览器及孙进程纳入同一组，取消/收尾时递归终止并 kill 进程组，等待根进程退出且确认没有该组的存活进程；Windows 用 Job Object（禁止 breakaway、KILL_ON_JOB_CLOSE），创建子进程即加入 Job，取消用 TerminateJobObject 并等待句柄关闭/进程全部退出。
+- 每个 Job 建立独立 `JobScope`：Linux/Unix 用新 session/process group，所有启动的 shell 及其子进程（包括 Agent 通过 shell 启动的浏览器/Playwright 进程）纳入同一组，取消/收尾时递归终止并 kill 进程组，等待根进程退出且确认没有该组的存活进程；Windows 用 Job Object（禁止 breakaway、KILL_ON_JOB_CLOSE），创建子进程即加入 Job，取消用 TerminateJobObject 并等待句柄关闭/进程全部退出。
 - 平台差异封装在 `worker` 的平台模块中：`ProcessSupervisor`（启动、等待、终止进程树）与 `SecureFile`（0600/Windows ACL）。协议、配置、心跳、重连、工具语义共用跨平台实现。
 - 无法在超时内确认进程全部消失时，Worker 返回取消失败/unknown，不发送成功取消；错误中说明未能确认的对象。
 - Worker 自身崩溃后不能留下孤儿任务进程：Windows Job Object 设置 KILL_ON_JOB_CLOSE；Linux 容器退出由 PID 命名空间清理，原生 systemd 使用 `KillMode=control-group`；同时 Worker 在启动时读取持久化的活跃 Job/PGID 记录，校验启动时间后清理上次崩溃遗留的同组进程，再接受新任务。
 - 调用方中断、连接断开、Worker 收到关闭信号以及正常 Job 结束都执行同样的 JobScope 收尾，不只限 JobCancel。
-- 本地工具统一在 JobScope 中执行：`local_fs`/`local_fs_write` 根目录限制（解析符号链接/Windows junction/重新解析点，拒绝路径逃逸）、`local_shell` 只从配置的命令名白名单选择可执行文件并直接传参数数组，不经过 shell 解释器；支持显式 `*` 白名单满足不限制功能的需求，但默认安全白名单为空或由部署模板明确配置常用安装命令；`local_browser` 不要求镜像预装浏览器，只按 Worker 配置里明确给出的浏览器可执行文件路径启动，文件不存在或不可执行就返回错误。浏览器 profile、下载和工具安装缓存放持久化 workspace/home。
-- `local_browser` 不做 PATH/workspace 自动探测、不监听安装事件、不热更新配置。Agent 自行安装浏览器只是普通文件安装（通过允许的 shell 装进持久目录，或由部署者构建派生镜像）；要让它作为 `local_browser` 执行器，部署者需在 `worker.toml` 配置该路径并重启/重新加载 Worker。Agent 若只是要在已安装浏览器里执行脚本，也可通过被允许的 shell/脚本工具直接操作，不需要专门的浏览器发现机制。
+- Worker 只提供通用原语：`local_fs`（读/列目录）、`local_fs_write`（写文件/落脚本）、`local_shell`（按白名单执行命令，参数数组不经过 shell 解释器）和 `local_echo`。**不设 `local_browser` 工具，不设 `browser_bin`、浏览器 profile/DOM 接口、`host_allow` 或浏览器专用环回豁免。** 浏览器只是 Agent 自行安装并由 shell 启动的普通程序：Agent 用 `local_shell` 安装 Chromium/Playwright/Node 等到持久化 workspace/home，用 `local_fs_write` 写脚本，再用 `local_shell` 启动；输出文件按普通产物上传。持久化位置由 Agent 安装时决定，容器重建保留由卷挂载保证。
+- `local_fs`/`local_fs_write` 根目录限制（解析符号链接/Windows junction/重新解析点，拒绝路径逃逸）；`local_shell` 只从配置的命令名白名单选择可执行文件并直接传参数数组，支持显式 `*` 白名单或列出安装/运行浏览器所需命令；默认白名单为空或由部署模板明确配置。Worker 的 `dir_allow`/`op_allow` 等本地限制仍由 Worker 执行，但没有浏览器专用开关。需要限制网络时用操作系统/容器网络策略，不在工具层假装做浏览器 SSRF 检查。
 - stdout/stderr、DOM、文件读取结果超过内联上限时自动写对象/artifact 并在结果中引用；不得把整个大输出塞进 gRPC 单帧或 SQLite。
 
 ### 3.7 工具与批准
 
-- Worker 工具至少包括文件读取/列表/写入、shell、浏览器、本地 echo；Worker 工具永远只在 Worker 机器执行，Brain 不代跑。
-- 需要审批的写入、shell、浏览器操作必须先由 Brain 通过审批，审批绑定 payload hash，批准后才派发；Worker 权限白名单和路径限制是第二道防线，不能绕过云端批准。
-- 浏览器默认拒绝私有/环回/链路本地/CGNAT/组播地址，除非 Worker 配置显式允许环回；`host_allow`/`dir_allow`/`op_allow` 等配置由 Worker 本地执行，和云端授权独立。
+- Worker 工具只有文件读取/列表/写入、shell、本地 echo；Worker 工具永远只在 Worker 机器执行，Brain 不代跑。浏览器不是工具：它由 Agent 通过 shell/文件能力安装和运行，产生的仍然是 shell/文件调用。
+- 需要审批的 `local_fs_write` 和 `local_shell`（包括通过 shell 启动浏览器/运行 Playwright）必须先由 Brain 通过审批，审批绑定 payload hash，批准后才派发；Worker 权限白名单和路径限制是第二道防线，不能绕过云端批准。不存在单独的浏览器审批项。
 
 ## 4. 部署目标
 
@@ -286,7 +285,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 - 两个独立镜像，分别部署在不同机器：`ghcr.io/moderrras/personal-agent-brain` 和 `ghcr.io/moderrras/personal-agent-worker`，均发布 `linux/amd64`、`linux/arm64`，可直接 `docker pull`。
 - GitHub Actions 用 buildx/QEMU 构建并推送多架构镜像；标签至少包含 `latest` 和提交/版本标签；镜像构建后用静态 Compose 校验并在 runner 上做实际启动/健康检查冒烟；本地无 Docker 不等于可以不验证，必须由 CI 实测通过后才声明可用。
 - Brain 镜像：非 root 运行，包含 ca-certificates/curl/tini 及必要依赖；挂载配置文件目录（可写以支持主密钥轮换）和 `/data`；健康检查 `/api/v1/health`；`restart: unless-stopped`。
-- Worker 镜像：不预装 Chromium；保留包管理器、curl/git/python/node 等让 Agent 自行安装浏览器/工具；以可安装系统包的运行用户运行（容器内默认 root 或由部署者显式配置），`HOME`、包管理器用户目录、Playwright 缓存和 `/workspace` 放持久卷，使重新创建容器后安装内容可复用；`/config` 持久化 worker.toml 与 credentials.json；通过出站 TLS 连接 `https://brain:<grpc-port>`。安装文档明确：写入系统路径的 `apt` 包只随容器层存活到重建，要跨重建保留浏览器应安装到持久目录（用户目录/workspace/Playwright 缓存）或构建派生镜像；基础镜像提供常见浏览器运行库以减少系统依赖。
+- Worker 镜像：不预装 Chromium；保留包管理器、curl/git/python/node 等让 Agent 自行安装浏览器/工具；以可安装系统包的运行用户运行（容器内默认 root 或由部署者显式配置），`HOME`、包管理器用户目录、工具缓存和 `/workspace` 放持久卷，使重新创建容器后安装内容可复用；`/config` 持久化 worker.toml 与 credentials.json；通过出站 TLS 连接 `https://brain:<grpc-port>`。安装文档明确：写入系统路径的 `apt` 包只随容器层存活到重建，要跨重建保留浏览器应安装到持久目录（用户目录/workspace/Playwright 缓存）或构建派生镜像；需要系统库时由 Agent 用允许的 shell 安装或部署者提供派生镜像。
 - Compose 分开：`deploy/docker/brain/compose.yml` 和 `deploy/docker/worker/compose.yml`，绝不共享 network namespace 或同一个 Compose；Brain 发布本机 HTTP 管理端口（默认 127.0.0.1:8080 供反向代理）和 TLS gRPC 端口（如 50051），Worker 只发起出站连接。
 
 ### 4.2 systemd 与 Windows
@@ -316,7 +315,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 - 搜索：中文、1–2 字短词、大小写不敏感、结果限制、权限隔离、无 FTS 表/触发器和 SQL MATCH；授权记忆可见、未授权记忆和私有 Thread 不可见。
 - 对象与备份：对象 SHA-256 去重、原子写入、缺失/损坏报错；备份拒绝非空目标且包含全部 JSONL/objects；恢复校验逐文件哈希、失败清理；孤儿 GC 不删除被引用对象。
 - 数据库约束：三类幂等键按 owner 作用域不互相碰撞、可空键 partial unique；内联列长度 CHECK；所有不可变表/触发器生效。
-- Worker：首次注册、凭据 0600/Windows ACL、失败配对不回显；重启不需要配对码；断网自动退避重连；服务端修改心跳间隔动态生效；凭据撤销停止重试；同凭据单活跃连接；未开始 Job 断线重排、已开始 Job unknown 不重试；取消后 shell 孙进程和浏览器进程全部消失（Linux 与 Windows 各测）；大文件分块上传哈希一致；TLS 非环回强制和证书校验；路径逃逸含 symlink/junction 被拒。
+- Worker：首次注册、凭据 0600/Windows ACL、失败配对不回显；重启不需要配对码；断网自动退避重连；服务端修改心跳间隔动态生效；凭据撤销停止重试；同凭据单活跃连接；未开始 Job 断线重排、已开始 Job unknown 不重试；取消后 shell 孙进程及通过 shell 启动的浏览器进程全部消失（Linux 与 Windows 各测）；大文件分块上传哈希一致；TLS 非环回强制和证书校验；路径逃逸含 symlink/junction 被拒。
 - 部署：CI 在 Linux runner 实际构建 brain/worker 的多架构镜像并做 brain 健康检查、Worker 配对/心跳/退出清理冒烟；两个 systemd unit 和安装脚本语法/升级测试；Windows Worker 原生构建测试；GHCR 镜像实际 pull 验证。
 - API/前端：统一 JSON 错误体覆盖框架级错误、Webhook 前缀校验、React 构建和静态资源、登录/审批流程回归。
 - Actor/Mailbox：同一 Thread 多消息 FIFO、排队 Run 不并发写日志、模型等待期间取消和新投递可处理、流式 token 不经过 Actor mailbox 导致堆积、目标 Agent 并发已满返回 `target_busy` 且不写新 Run、崩溃后 pending Run 与恢复意图重建 mailbox、重复 `DeliverAgentMessage` 不重复追加或触发。
@@ -338,7 +337,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 11. **Worker 注册与配置：** 非秘密运行配置全部来自 `worker.toml`；CLI 只做 `register`/`run`/`reset` 并接收配置文件路径，配对码从标准输入、文件描述符或 `PA_WORKER_PAIRING_CODE` 读取，不作为运行时配置持久化。注册绑定管理员签发的 Worker 名称，重名拒绝；`reset` 只清本地，服务端需管理员撤销/删除。未完成注册（配对码已消费但响应丢失）必须重新签发配对码，不重放旧码。
 12. **心跳动态配置与时钟：** 服务端以自己时钟计算 last_seen/lease；Worker 以收到帧后的本地单调时钟定时。RegisterAck 和 HeartbeatAck 可调整间隔，离线超时至少为心跳间隔 3 倍；TLS 下心跳确认失败超过 3 个间隔即判断连接死亡并清进程，再退避重连。客户端无需与服务端时钟同步。
 13. **同一凭据单会话与重连边界：** 同 Worker 已有活跃流时新连接拒绝，旧流下线/超时后允许新连接；网络错误/服务端重启按 1–60 秒抖动退避无限重试；凭据撤销、协议版本不兼容等永久错误明确报错并停止重试，不自动重新配对；TLS 验证失败不跳过证书检查。
-14. **Worker 工具能力不是安装状态：** 能力声明按工具类别，不由当前是否装了浏览器决定；浏览器缺失在工具调用时返回可操作错误。Agent 可用允许的 shell 安装工具到持久化目录；系统包安装跨容器重建不保留这一限制在部署文档明确，并建议在工作区/用户目录安装或构建派生镜像。
+14. **不抽象浏览器工具：** Worker 能力只有文件、shell、echo；浏览器/Playwright/Node 等都是 Agent 用允许的 shell 安装到持久目录、用文件工具写脚本、再用 shell 启动的普通程序，由 JobScope 统一管理进程树。不存在 `local_browser`、`browser_bin`、`host_allow`、环回豁免或浏览器专用审批；需要网络限制时由部署者的操作系统/容器网络策略负责。
 15. **大输出边界：** API 请求体、Worker 帧、工具内联结果、SSE 单事件都有配置上限；超过内联阈值的 stdout/stderr/DOM/文件内容自动分块上传 artifact 并返回引用/截断预览，不把整个字符串放进数据库或单帧 protobuf。
 16. **退出与关停：** Brain 收到 SIGTERM/Ctrl-C 停止接收新请求，等待短事务和文件 fsync 收尾，流式任务保留暂存；Worker 收到终止信号或服务管理器停止时清理活跃 Job 的全部进程后再退出。崩溃恢复按 §2.6，不依赖优雅退出。
 17. **配置校验：** Brain 启动时拒绝无效 TOML、非环回无认证、非环回 gRPC 缺 cert/key、心跳/离线超时比例不合法、数据目录不可写/被其他进程锁定；Worker 启动时拒绝缺配置、无效 TLS/路径、根目录外白名单、不可写的配置/工作目录；错误不泄露密码/凭据。
