@@ -204,3 +204,11 @@ Worker ArtifactUpload 改为元数据/分块/完成三段式，大输出、DOM�
 ## ADR-049 Actor 单实例、跨 Actor 投递顺序与排队 Run 边界
 
 ActorManager 负责同一 Thread 至多一个活 Actor，懒加载/卸载/重建互斥；Thread Actor 的 SQLite 操作进入全局单写者队列，JSONL 仍由该 Thread Actor 独占追加。Agent 直接消息按目标先落盘、回 delivered、发送方再追加 sent_agent_message/工具结果的顺序完成；target_busy 等拒绝只写工具失败结果；目标 Actor 从自身 JSONL 的 source_tool_call_id 重建幂等回执，不建消息/回执表；跨 Actor 崩溃窗口归入发送方 unknown，不自动重发。停用 Agent 拒绝新请求，已排队 pending Run 在开始前标 failed；归档 Agent/Thread 要求无非终止 Run；取消 pending Run 保留已写用户消息、移出队列、后续 FIFO 继续。搜索和流式正文不把 staging 半成品纳入。
+
+## ADR-050 Agent Loop 以 PI 核心语义用 Rust 重写，Actor 留在 Thread 外层
+
+核对本机 OMP `@oh-my-pi/pi-agent-core`：agent-loop、agent、compaction、proxy、run-collector、telemetry 均为 TypeScript/Bun 源，Rust 只在 pi-natives；不直接引入 Bun/OMP 核心。采用 PI 的小核心画风（AgentMessage→LLM、事件流、AbortSignal、工具循环、convertToLlm、可取消部分文本），在 agent-runtime 内用 Rust 重写为普通异步状态机/事件流；不搬 TUI、内置 coding tools、扩展或 provider 全家桶。Actor/Mailbox 只做 Thread 外层入站串行调度和持久化，Agent Loop 本身不 actor 化，只依赖 ModelClient/ToolExecutor/ContextSource/EventSink/取消令牌；长调用在 Actor 外运行，生命周期事件回 Actor、token 流不进 mailbox。PI 内置工具全部移除，本机工具经 Tool Gateway 去 Worker；delegate/remember/审批/预算等 Brain 控制动作保留为 Brain 内部工具。保留 MIT 版权声明。
+
+## ADR-051 Provider 层：协议族适配器 + 数据驱动预设 + 模块化认证
+
+Provider 接入按 PI pi-ai 的分层实现，而不是每个供应商写一套：Provider 预设是静态数据（provider id、API family、base URL、auth、模型目录/价格/能力），API 协议族是 Rust 适配器（openai-completions、anthropic-messages、openai-responses 含 Azure/Codex、google-generative-ai、google-vertex、bedrock-converse-stream、mistral-conversations，混合 provider 按模型路由），Auth 独立解析/刷新。规范消息包括 text/thinking/toolCall/toolResult/artifactRef/usage/stopReason/provider_meta；同 provider 回放不透明 thinking/Responses 状态，跨 provider 切换丢弃不兼容状态。API key 继续只存环境变量名引用；OAuth/云凭据放 config 目录受保护文件，只存 auth 引用，支持 PKCE/loopback/device-code/手动回退、单飞刷新和撤销错误；密钥/token 不进 DB/JSONL/日志/原始快照。先交付 OpenAI-compatible、Anthropic Messages、Google 等高频协议和 API key，再补 Responses/Vertex/Bedrock/Mistral 与 OAuth；图片生成/分类器/llama.cpp 等非工具聊天能力暂不纳入。错误语义保持：请求发出后丢失→unknown 不重试，明确 provider 错误→failed，取消→cancelled 且保留部分文本。

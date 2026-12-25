@@ -342,17 +342,55 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 8. **Worker 派发两阶段：** 使用 `JobDispatch → JobAccepted → 服务端提交并发 JobStart → Worker 启动`；只有服务端提交 JobStart 后断线才标 unknown，之前可重排；Worker 绝不先启动再等确认。
 9. **Worker 调度与超时：** 只向在线且声明支持该工具类别的空闲 Worker 派发；同 Worker 单任务；Job 带工具超时 deadline，Worker 到时终止进程树并报告超时/失败；全局排队任务按入队顺序领取，不提前发给忙碌 Worker。Worker 配置禁用某工具时在 JobAccepted 阶段拒绝，不留在无限重排。
 10. **Worker 崩溃清理：** Windows 用 Job Object KILL_ON_JOB_CLOSE；容器靠 PID namespace；原生 Linux 由 systemd control-group 或启动时清理持久化 PGID/启动时间记录防止遗留子进程；Worker 异常退出后重启不得与新 Job 并存旧任务进程。
-11. **Worker 注册与配置：** 非秘密运行配置全部来自 `worker.toml`；CLI 只做 `register`/`run`/`reset` 并接收配置文件路径，配对码从标准输入、文件描述符或 `PA_WORKER_PAIRING_CODE` 读取，不作为运行时配置持久化。注册绑定管理员签发的 Worker 名称，重名拒绝；`reset` 只清本地，服务端需管理员撤销/删除。未完成注册（配对码已消费但响应丢失）必须重新签发配对码，不重放旧码。
-12. **心跳动态配置与时钟：** 服务端以自己时钟计算 last_seen/lease；Worker 以收到帧后的本地单调时钟定时。RegisterAck 和 HeartbeatAck 可调整间隔，离线超时至少为心跳间隔 3 倍；TLS 下心跳确认失败超过 3 个间隔即判断连接死亡并清进程，再退避重连。客户端无需与服务端时钟同步。
-13. **同一凭据单会话与重连边界：** 同 Worker 已有活跃流时新连接拒绝，旧流下线/超时后允许新连接；网络错误/服务端重启按 1–60 秒抖动退避无限重试；凭据撤销、协议版本不兼容等永久错误明确报错并停止重试，不自动重新配对；TLS 验证失败不跳过证书检查。
-14. **不抽象浏览器工具：** Worker 能力只有文件、shell、echo；浏览器/Playwright/Node 等都是 Agent 用允许的 shell 安装到持久目录、用文件工具写脚本、再用 shell 启动的普通程序，由 JobScope 统一管理进程树。不存在 `local_browser`、`browser_bin`、`host_allow`、环回豁免或浏览器专用审批；需要网络限制时由部署者的操作系统/容器网络策略负责。
-15. **大输出边界：** API 请求体、Worker 帧、工具内联结果、SSE 单事件都有配置上限；超过内联阈值的 stdout/stderr/DOM/文件内容自动分块上传 artifact 并返回引用/截断预览，不把整个字符串放进数据库或单帧 protobuf。
-16. **退出与关停：** Brain 收到 SIGTERM/Ctrl-C 停止接收新请求，等待短事务和文件 fsync 收尾，流式任务保留暂存；Worker 收到终止信号或服务管理器停止时清理活跃 Job 的全部进程后再退出。崩溃恢复按 §2.6，不依赖优雅退出。
-17. **配置校验：** Brain 启动时拒绝无效 TOML、非环回无认证、非环回 gRPC 缺 cert/key、心跳/离线超时比例不合法、数据目录不可写/被其他进程锁定；Worker 启动时拒绝缺配置、无效 TLS/路径、根目录外白名单、不可写的配置/工作目录；错误不泄露密码/凭据。
-18. **数据保护与保留：** 日志、JSONL、对象、备份按敏感数据设置权限；API 返回/搜索不泄露未授权内容；原始日志不自动清理，摘要/压缩不删原文；备份/归档由用户管理；对话/日志内容中的模型输入输出不会进入 tracing 的明文日志或审计 details。
-19. **数据库生命周期：** 未发布生产版本，V1 数据文件不做迁移兼容；V2 用新的初始迁移重建数据库，启动遇到旧 V1 schema 时明确拒绝并提示删除/重建开发数据，不自动把内联正文搬入新结构。SQLite 保留 WAL、外键、busy timeout、单写者和自动迁移；备份使用一致性快照并包含 WAL 外的完整数据。
-20. **完成定义：** 先落实本设计的 schema/日志/Worker 协议与实现，再同一分支线性提交并 push；每项功能必须有自动化测试或实际 CI 证据，Docker 镜像在 GitHub Actions 实际构建、推送并 pull/启动验证之前不得声称可用；Windows 构建/测试和 systemd 路径同样列为一等验收。
-21. **ActorManager 单实例与数据库单写者：** 同一 Thread 在任意时刻最多只有一个活 Actor；懒加载、卸载、重建由 ActorManager 串行决定，并发到达的消息不能触发两个 Actor 写同一 JSONL。Thread Actor 的 SQLite 操作统一送入进程内单一 DB writer 队列，短事务提交，网络请求不在事务内；文件追加与 SQLite 确认仍按 §2.6 意图协议对账。
-22. **直接消息的失败与崩溃窗口：** 成功投递时目标 Actor 先追加接收条目并持久化 pending Run，再回 `delivered`；发送方收到成功回执后才追加 `sent_agent_message` 和工具结果。`target_busy` 等失败只写工具结果，不伪造发送/接收历史。目标已持久化而发送方尚未收尾时崩溃，发送方 Run/工具调用按 `unknown` 收口不重发；目标 Actor 从自身 JSONL 重建 `source_tool_call_id` 幂等回执索引，重复投递不重复追加或触发，不建额外消息表。
-23. **停用、归档与排队 Run：** 停用 Agent 后拒绝新用户消息、委派和直接消息；之前已创建的 pending Run 不再启动，在开始前以明确错误标记 failed（不调用模型）；正在执行的 Run 按取消/完成状态机收口。归档 Agent/Thread 要求没有非终止 Run，否则拒绝；已归档 Thread 不再接受消息或投递。
-24. **取消排队中的 Run：** 对同一 Thread 的 pending Run 可以显式取消：Run 标 cancelled、从该 Thread 队列移除，不再启动模型；已经写入 JSONL 的用户消息保留为历史，后续 pending 消息继续按 FIFO 执行。`stream: true` 对排队消息等待它开始/结束，客户端断开不取消，取消仍只能通过显式取消接口。
+
+## 8. Agent Loop 内核与 Provider 层（实施基线）
+
+### 8.1 Agent Loop 以 PI 内核为蓝本，用 Rust 重写
+
+- **不直接引入 Bun/Node/TypeScript 运行时。** 本机核对 `@oh-my-pi/pi-agent-core`：agent-loop、agent、compaction、proxy、run-collector、telemetry 都是 TypeScript/Bun 源码，Rust 仅在 pi-natives 加速库；整包带入会违背单 Rust 二进制、跨平台和低内存目标。OMP 只参考 compaction、事件流、工具钩子和上下文管理思路，不搬运行时。
+- **PI 核心内核很小，适合用 Rust 重写成 `agent-runtime` 内的独立 loop 模块。** 主要语义：`AgentMessage` 到 LLM message 的转换边界、流式事件、`AbortSignal` 式取消、工具调用循环、工具结果回灌、turn/agent 结束事件、可取消的部分文本。保留 MIT 版权声明；不搬 PI 的 TUI、内置 coding tools、扩展生态或 provider 全家桶。
+- **Actor 只在 Thread 外层。** Thread Coordinator/Actor 负责入站排队、选 Run、JSONL/SQLite 持久化、提交取消与对外事件；PI 风格 Agent Loop 是普通异步状态机/事件流，不知道 SQLite、JSONL、HTTP、gRPC、Worker 或 Actor 的存在。Agent Loop 不把每次模型回调/工具回调改造成 Actor 消息，只接受取消信号并向事件回调输出事件；长模型调用和 Worker 等待在 Actor 外任务运行，生命周期事件回 Actor。
+- **依赖注入的端口：** loop 只依赖 `ModelClient`（流式事件、abort、usage/error）、`ToolExecutor`（工具 schema 发现/执行/取消/unknown）、`ContextSource`（上下文消息与工具结果）、`EventSink`、取消令牌。Provider 具体实现只出现在 Model Gateway 之后；工具具体实现在 Tool Gateway 之后。
+- **工具边界：** PI 的内置文件/shell/edit 工具全部去除；文件、shell、其它本机/系统工具统一通过 Tool Gateway 路由到 Worker，Brain 不代跑。必须修改 Brain 自身控制面的动作（`delegate`、`remember`、审批/预算/控制任务）保留为 Tool Gateway 的 Brain 内部工具，不发给 Worker 反向控制 Brain。初期工具执行按顺序模式，不启用自动重试；只有明确只读且无副作用的调用才可考虑并行。
+- **适配原需求而不是照抄 PI 默认行为：** 模型请求发出后响应丢失仍为 `unknown` 且不自动重试；明确 provider 错误为 `failed`；工具审批、payload hash、预算、上下文快照、压缩不删原文、跨 Agent 历史隔离均由外层 Gateway/存储保证；取消时保留已生成部分文本。
+- **事件对齐：** loop 输出规范化事件（run/agent 开始、turn 开始、消息开始/增量/完成、工具调用开始/增量/完成、turn 结束、agent 结束、错误/取消、usage），直接映射到内部持久化/SSE。模型流式增量继续绕过 Actor mailbox，按 §1.1 节流写 staging、直接推 SSE。
+
+### 8.2 Provider 层的职责与规范消息
+
+- Provider 不是每个品牌一份大代码，而是三层：**Provider 预设（数据）→ API 协议族（代码适配器）→ Auth/Credential（解析/刷新）**。PI 的 pi-ai 就是按这个结构组织：Anthropic/OpenAI/Google/Vertex/Bedrock/Mistral 等少数协议实现，被几十个 provider preset 复用；混合 API 的 provider（如 GitHub Copilot/OpenCode Zen）按 model 选择协议。
+- **规范消息类型** 固定在 loop 一侧（可参考 PI 的 `AgentMessage`/`Message` 语义）：text、thinking/reasoning、toolCall、toolResult、image/artifact reference、usage、stopReason，以及 provider 专用的不透明 `provider_meta`。每次请求由当前 model profile 的适配器转成 provider wire format；解析响应后转回规范消息，再交给 loop/JSONL/SSE。
+- **协议族适配器**（按优先级）覆盖：
+  1. `openai-completions`（现有兼容面，覆盖多数 OpenAI-compatible 服务、DeepSeek、Groq、Cerebras、OpenRouter、xAI、本地 Ollama/vLLM 等）；
+  2. `anthropic-messages`（Anthropic 与兼容端点）；
+  3. `openai-responses`（含 Azure Responses 变体）；
+  4. `google-generative-ai` 与 `google-vertex`；
+  5. `bedrock-converse-stream`；
+  6. `mistral-conversations`；
+  7. 混合/特殊 provider（Copilot、OpenCode Zen、Codex/ChatGPT 订阅路线等）复用上述协议加专门 auth/header 策略。
+- 不至少为每个品牌写单独 HTTP 客户端；provider 预设以静态数据（内置 JSON 资源）加配置覆盖存在：`provider_id`、API 协议、默认 base URL、认证策略、模型目录（context window、max output、工具/推理/图片能力、价格）。模型目录可随代码内置并允许 `model_profiles`/配置覆盖；不依赖运行时拉取供应商目录。
+- 自定义/私有 OpenAI-compatible 或 Anthropic-compatible 端点保留为自定义 provider 配置，可填 base URL、API family、认证引用和模型能力；不在仓库里捆绑供应商 SDK，HTTP/SSE 解析由统一适配层用 Rust 实现。PI/OMP 的图片生成、分类器、llama.cpp、Pi 私有协议不在本轮核心范围；若未来需要，作为新协议适配器接入同一 trait。
+
+### 8.3 Provider 模型状态与跨 provider 切换
+
+- 有状态字段必须原样保留在 assistant 消息的 JSONL 条目中：thinking block/signature、Google thought signature、OpenAI Responses 的 reasoning item/encrypted content、provider request/cache 标识等；作为不透明 `provider_meta`，不进入用户可见正文，不参与跨 provider 解释。
+- 同 provider/模型继续对话时把不透明字段回放给适配器；切换到其他 provider/模型时只保留规范文本/工具调用/工具结果，丢弃不兼容的 reasoning/provider 状态，并在快照 manifest 记录 provider/model 与转换结果；不能让旧 provider 的签名导致新 provider 报错，也不能把隐藏 reasoning 泄露进可见文本。
+- 工具 schema 与结果：统一 JSON Schema/参数校验；适配器负责 provider 的严格 schema、tool call ID、并行调用、工具结果角色映射；流式 tool-call 参数先累积并校验，非法/截断参数按规范错误处理。
+- 用量与费用：适配器把 provider usage 归一为 input/output/cached/reasoning tokens；模型目录提供单价换算为微单位，拿不到 usage 时用估算并标注来源；请求前预算闸门仍用估算，响应后账本记实际值；`unknown` 不记成功费用但保留未确认请求记录。
+
+### 8.4 认证、凭据与 OAuth
+
+- **API key（第一优先）：** 沿用 `secret_ref` 只存环境变量名的规则；provider 定义声明认证 header/查询方式；不把明文密钥写入配置/DB/日志/JSONL/原始请求快照。
+- **OAuth/订阅账号与云认证（后续同层接入）：** 凭据存本机受保护文件（config 目录、0600/Windows ACL、原子写），DB/模型配置只存 auth 引用；实现 PKCE + loopback 回调、device code/手动粘贴 fallback，支持 refresh token 单飞刷新、撤销/失效状态。`personal-agent auth login/logout/status` 作为管理入口；Docker 将认证目录挂持久卷；退出/失效必须明确报错，不静默回退到另一账号重发请求。
+- **OAuth 实现清单参考 PI：** Anthropic Claude 账号、OpenAI/ChatGPT/Codex、GitHub Copilot、OpenRouter、xAI、Kimi 等模块化 OAuth；先完整落地 API key 和 OpenAI-compatible + Anthropic + Google 等高频 provider，随后补 Responses/Vertex/Bedrock/Mistral 和 OAuth。具体 client id/endpoint 作为 provider 目录数据，适配器不把 token 写入数据库或日志。
+- **数据保护：** 所有 raw 请求/响应落对象前移除 Authorization、Cookie、API key、OAuth token；错误消息过滤供应商返回中的敏感头；OAuth credential 文件不进入 Brain 数据备份，登出清除。
+
+### 8.5 错误、超时与取消语义
+
+- 请求未发出前失败（配置/构建请求/认证解析失败）→ Run failed，无模型请求生效；请求一旦发出后连接中断/流在终止事件前断开/结果不可确认 → Run `unknown`，绝不自动重试；供应商明确返回 HTTP 错误或终止 error 事件 → `failed`；用户取消 → `cancelled`，保存已收到的部分文本。
+- provider 流解析器必须区分：正常 stop、tool_use、max tokens、content filter、明确 provider error、连接丢失、协议损坏；未知事件忽略但记录诊断，不能把缺 final 事件当成功。
+- 取消令牌贯穿 DNS/连接/读取/流式解析；超时包括连接、首字节、空闲间隔与总时长（由模型配置/默认值决定）；取消/超时后释放连接；错误不回显 API key/OAuth token。
+
+### 8.6 Provider 验收测试
+
+- 使用本地 Mock HTTP/SSE 服务录制的协议夹具测试各协议族，不需要真实 API Key：流式文本、thinking、工具调用分片/并行、usage/费用、stopReason、错误响应、流中断、超时、取消。
+- 覆盖规范消息双向转换、跨 provider 切换时丢弃不兼容的不透明状态、同 provider 回放签名、模型目录定价/上下文窗口、custom endpoint；OAuth 登录/PKCE state 校验/refresh 单飞/失效错误/凭据权限与脱敏；tracing、DB、JSONL、原始请求快照均不含密钥/token。
