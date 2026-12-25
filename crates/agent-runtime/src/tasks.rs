@@ -110,20 +110,22 @@ impl AgentRuntime {
             if matches!(
                 run.status,
                 RunStatus::Pending | RunStatus::Running | RunStatus::Waiting
-            ) {
-                let _ = transition_run(
-                    self.db(),
-                    run.id,
-                    Transition {
-                        to: RunStatus::Cancelled,
-                        reason: "任务被取消".into(),
-                        now_ms: now,
-                        wait_reason: None,
-                        error_json: None,
-                        result_json: None,
-                    },
-                )
-                .await;
+            ) && transition_run(
+                self.db(),
+                run.id,
+                Transition {
+                    to: RunStatus::Cancelled,
+                    reason: "任务被取消".into(),
+                    now_ms: now,
+                    wait_reason: None,
+                    error_json: None,
+                    result_json: None,
+                },
+            )
+            .await
+            .is_ok()
+            {
+                let _ = self.cancel_worker_jobs_for_run(run.id).await;
             }
         }
         for step in list_steps(self.db(), task_id).await? {
@@ -265,7 +267,14 @@ impl AgentRuntime {
                 self.finalize(&task, &steps).await?;
                 break;
             };
-            self.run_step(&task, &step).await?;
+            if let Err(err) = self.run_step(&task, &step).await {
+                // 任务可能在这个 await 期间被用户取消：此时步骤状态冲突是预期竞态，
+                // 不应让最初创建任务的 HTTP 请求得到 409。
+                if get_task(self.db(), task_id).await?.status == RunStatus::Cancelled {
+                    break;
+                }
+                return Err(err);
+            }
         }
         let task = get_task(self.db(), task_id).await?;
         if task.status == RunStatus::Running || task.status == RunStatus::Pending {

@@ -1,0 +1,71 @@
+# 默认监听宿主机 127.0.0.1:8080；公网访问请放在带 TLS 的反向代理后面。
+# 使用前：cp deploy/docker/.env.example .env，填写 PA_AUTH_PASSWORD；先 docker compose up -d brain，
+# 登录并创建 pairing code 写入 PA_WORKER_PAIRING_CODE 后，再 docker compose up -d 启动 worker。
+name: personal-agent
+
+services:
+  brain:
+    build:
+      context: .
+      target: brain
+    image: personal-agent:local
+    restart: unless-stopped
+    environment:
+      # 必须显式设置；缺失时 compose 直接报错，不会以空密码或关闭认证启动。
+      PA_AUTH_PASSWORD: ${PA_AUTH_PASSWORD:?set PA_AUTH_PASSWORD (at least 8 characters) in .env}
+      # 可选：在 deploy/docker/config/config.toml 启用 [secrets] master_key_env = "PA_MASTER_KEY" 后使用。
+      PA_MASTER_KEY: ${PA_MASTER_KEY:-}
+      # 可选：rotate-master-key 的目标环境变量，见 docs/DEPLOYMENT.md。
+      NEW_MASTER_KEY: ${NEW_MASTER_KEY:-}
+      # 可选：配置 openai_compatible 模型时使用。
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - pa-data:/data
+      # 配置目录从宿主机挂载，可直接编辑 deploy/docker/config/config.toml。
+      - ${PA_CONFIG_DIR:-./deploy/docker/config}:/etc/personal-agent
+    ports:
+      - "${PA_HTTP_BIND:-127.0.0.1}:${PA_HTTP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+
+  worker:
+    build:
+      context: .
+      target: worker
+    image: personal-agent-worker:local
+    restart: unless-stopped
+    # 等待 brain 健康后再发起 gRPC 连接；不带 worker 启动时只启动 brain。
+    depends_on:
+      brain:
+        condition: service_healthy
+    # 共享 brain 的网络命名空间：通过 127.0.0.1:50051 连接，不需要 TLS，gRPC 也不 publish。
+    network_mode: "service:brain"
+    # Chromium 在容器内需要足够的共享内存。
+    shm_size: "1g"
+    environment:
+      PA_BRAIN_ADDR: 127.0.0.1:50051
+      # 首次配对时设置，配对成功后可从 .env 删除；之后使用 /credentials 下的凭据文件。
+      PA_WORKER_PAIRING_CODE: ${PA_WORKER_PAIRING_CODE:-}
+      PA_WORKER_ROOT: /workspace
+      PA_WORKER_CREDENTIAL_FILE: /credentials/worker-credential.json
+      PA_WORKER_HEARTBEAT_INTERVAL_MS: ${PA_WORKER_HEARTBEAT_INTERVAL_MS:-15000}
+      PA_WORKER_BROWSER_BIN: /usr/bin/chromium
+      # 可选工具权限列表，逗号分隔。留空时：shell 不允许任何命令、目录和主机不额外限制、操作全部允许。
+      PA_WORKER_SHELL_ALLOW: ${PA_WORKER_SHELL_ALLOW:-}
+      PA_WORKER_DIR_ALLOW: ${PA_WORKER_DIR_ALLOW:-}
+      PA_WORKER_HOST_ALLOW: ${PA_WORKER_HOST_ALLOW:-}
+      PA_WORKER_OP_ALLOW: ${PA_WORKER_OP_ALLOW:-}
+      # 默认禁止浏览器工具访问环回地址；共享 brain 网络命名空间时开启会额外暴露 127.0.0.1 上的 brain。
+      PA_WORKER_ALLOW_LOOPBACK: ${PA_WORKER_ALLOW_LOOPBACK:-0}
+    volumes:
+      - worker-credentials:/credentials
+      - worker-workspace:/workspace
+
+volumes:
+  pa-data:
+  worker-credentials:
+  worker-workspace:

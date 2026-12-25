@@ -1,0 +1,103 @@
+# Personal Agent 的 Docker 生产配置。
+# compose 把 deploy/docker/config 挂到 /etc/personal-agent，容器内 PA_CONFIG=/etc/personal-agent/config.toml。
+# 这里只写环境变量名，不写密码、API Key 或主密钥。
+
+[server]
+# 容器内监听所有地址；compose 默认只把 8080 发布到宿主机 127.0.0.1。
+bind = "0.0.0.0:8080"
+# 部署到反向代理/域名后改成外部可访问的 URL。
+public_url = "http://localhost:8080"
+
+[database]
+path = "/data/agent.db"
+journal_mode = "WAL"
+synchronous = "NORMAL"
+busy_timeout_ms = 5000
+wal_autocheckpoint_pages = 1000
+
+[database.writer]
+queue_capacity = 4096
+batch_size = 64
+batch_interval_ms = 10
+read_pool_size = 4
+
+[concurrency]
+agent_runs_soft_limit = 16
+agent_runs_hard_limit = 32
+per_agent_soft_limit = 4
+model_requests_limit = 8
+worker_jobs_limit = 16
+
+[agent]
+default_max_iterations = 32
+default_max_tool_calls = 64
+default_timeout_seconds = 1800
+max_message_chars = 100000
+seed_router = true
+history_message_limit = 50
+
+[budgets]
+global_daily_cost_limit = 0
+global_monthly_cost_limit = 0
+
+[budgets.default_agent]
+max_run_tokens = 100000
+max_run_cost_microunits = 0
+max_run_duration_seconds = 1800
+
+[worker]
+# 只监听 brain 容器内的环回地址。worker 用 network_mode: service:brain 共享命名空间访问它，
+# 因此这里既不需要 TLS，也不会把 gRPC 暴露到容器外。独立 worker 需要另配 TLS，见 docs/DEPLOYMENT.md。
+grpc_bind = "127.0.0.1:50051"
+tls_cert = ""
+tls_key = ""
+heartbeat_interval_seconds = 15
+offline_timeout_seconds = 45
+job_lease_seconds = 60
+
+[http]
+allow_loopback = false
+timeout_ms = 5000
+
+[event]
+max_payload_bytes = 1048576
+dedup_window_seconds = 86400
+
+[reflection]
+enabled = true
+max_parallel_runs = 2
+max_reflection_runs = 3
+default_policy = "risk_based"
+
+[artifacts]
+root = "/data/artifacts"
+max_upload_bytes = 104857600
+
+[secrets]
+# 默认不启用主密钥。启用时改成 "PA_MASTER_KEY"，并在 .env 设置至少 16 个字符的 PA_MASTER_KEY。
+# 轮换步骤见 docs/DEPLOYMENT.md。
+master_key_env = ""
+
+[auth]
+# 必须设置同名环境变量 PA_AUTH_PASSWORD（至少 8 个字符）。compose 缺少它时拒绝启动。
+password_env = "PA_AUTH_PASSWORD"
+operator_name = "operator"
+session_ttl_seconds = 43200
+
+[logging]
+level = "info"
+json = true
+
+[model]
+# mock 不访问网络。接入真实模型时改成 openai_compatible 并填写 endpoint、model、secret_ref，
+# secret_ref 只写环境变量名（例如 OPENAI_API_KEY），并把对应值放进 .env 或密钥注入。
+provider = "mock"
+endpoint = ""
+model = "mock-echo"
+secret_ref = ""
+timeout_ms = 60000
+max_context_tokens = 32000
+# provider = "openai_compatible"
+# endpoint = "https://api.openai.com/v1"
+# model = "gpt-4.1-mini"
+# secret_ref = "OPENAI_API_KEY"

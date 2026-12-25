@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use personal_agent_common::{sha256_hex, AppError, RunStatus, Uuid, WaitReason};
 use personal_agent_database::repo::{
-    append_audit, attach_pairing_worker, claim_worker_jobs_limited, consume_pairing_code,
-    credential_matches, finish_worker_job, get_agent, get_run, get_tool_call, get_worker,
-    get_worker_job, insert_pairing_code, insert_worker, insert_worker_credential, link_artifact,
+    append_audit, attach_pairing_worker,
+    cancel_worker_jobs_for_run as db_cancel_worker_jobs_for_run, claim_worker_jobs_limited,
+    consume_pairing_code, credential_matches, finish_worker_job, get_agent, get_run, get_tool_call,
+    get_worker, get_worker_job, insert_pairing_code, insert_worker, insert_worker_credential,
+    link_artifact, list_cancelled_worker_jobs as db_list_cancelled_worker_jobs,
     list_stale_online_workers, list_tool_calls, mark_job_progress, mark_worker_offline,
     mark_worker_online, replace_worker_credential, requeue_unstarted_jobs, store_artifact,
     touch_worker, transition_run, unknown_started_jobs, validate_json_schema, ArtifactRecord,
-    NewAudit, PairingRecord, Transition, WorkerJobRecord, WorkerRecord,
+    NewAudit, PairingRecord, RunRecord, Transition, WorkerJobRecord, WorkerRecord,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -59,6 +61,81 @@ pub struct PairingView {
 impl AgentRuntime {
     pub fn job_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.job_notify)
+    }
+
+    /// API 取消 Run 的统一入口。除了标记 Run，还要取消尚未结束的 Worker 任务，
+    /// 让连接循环尽快向 Worker 下发 JobCancel。
+    pub async fn cancel_run(&self, run_id: Uuid) -> Result<RunRecord, AppError> {
+        let run = transition_run(
+            &self.db,
+            run_id,
+            Transition {
+                to: RunStatus::Cancelled,
+                reason: "用户取消".into(),
+                now_ms: self.now_ms(),
+                wait_reason: None,
+                error_json: None,
+                result_json: None,
+            },
+        )
+        .await?;
+        self.cancel_worker_jobs_for_run(run_id).await?;
+        Ok(run)
+    }
+
+    pub async fn cancel_worker_jobs_for_run(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<WorkerJobRecord>, AppError> {
+        let jobs = db_cancel_worker_jobs_for_run(&self.db, run_id, self.now_ms()).await?;
+        if jobs.iter().any(|job| job.worker_id.is_some()) {
+            self.job_notify.notify_waiters();
+        }
+        Ok(jobs)
+    }
+
+    /// gRPC 连接循环轮询：该 Worker 名下已经进入 cancelled 的任务。
+    pub async fn cancelled_worker_jobs(
+        &self,
+        worker_id: Uuid,
+    ) -> Result<Vec<WorkerJobRecord>, AppError> {
+        db_list_cancelled_worker_jobs(&self.db, worker_id).await
+    }
+
+    /// 收到 Worker 对 JobCancel 的确认。被服务端取消的任务保持 cancelled；
+    /// Worker 主动拒绝执行的其他任务仍按失败处理。
+    pub async fn acknowledge_worker_cancel(
+        &self,
+        worker_id: Uuid,
+        job_id: Uuid,
+    ) -> Result<(), AppError> {
+        let job = get_worker_job(&self.db, job_id).await?;
+        if job.worker_id != Some(worker_id) {
+            return Err(AppError::Permission {
+                message: "任务不属于这个 Worker".into(),
+            });
+        }
+        if job.status == "cancelled" {
+            return Ok(());
+        }
+        self.fail_worker_job(worker_id, job_id, "Worker 取消了任务")
+            .await?;
+        Ok(())
+    }
+
+    /// 取消与结果帧可能竞态；上传产物的分支据此丢弃已取消任务的延迟上传。
+    pub async fn worker_job_status(
+        &self,
+        worker_id: Uuid,
+        job_id: Uuid,
+    ) -> Result<String, AppError> {
+        let job = get_worker_job(&self.db, job_id).await?;
+        if job.worker_id != Some(worker_id) {
+            return Err(AppError::Permission {
+                message: "任务不属于这个 Worker".into(),
+            });
+        }
+        Ok(job.status)
     }
 
     pub async fn create_worker_pairing(&self, name: &str) -> Result<PairingView, AppError> {
@@ -238,6 +315,10 @@ impl AgentRuntime {
         job_id: Uuid,
         started: bool,
     ) -> Result<WorkerJobRecord, AppError> {
+        let current = get_worker_job(&self.db, job_id).await?;
+        if current.status == "cancelled" {
+            return Ok(current);
+        }
         mark_job_progress(
             &self.db,
             job_id,
@@ -307,6 +388,9 @@ impl AgentRuntime {
         serde_json::from_str::<Value>(result_json).map_err(|_| AppError::Validation {
             message: "Worker 结果必须是 JSON".into(),
         })?;
+        if let Some(outcome) = self.cancelled_worker_outcome(job_id).await? {
+            return Ok(outcome);
+        }
         let job = get_worker_job(&self.db, job_id).await?;
         let request: Value = serde_json::from_str(&job.request_json).unwrap_or(Value::Null);
         if let Some(schema) = request.get("output_schema_json").and_then(Value::as_str) {
@@ -339,6 +423,9 @@ impl AgentRuntime {
         job_id: Uuid,
         message: &str,
     ) -> Result<RunOutcome, AppError> {
+        if let Some(outcome) = self.cancelled_worker_outcome(job_id).await? {
+            return Ok(outcome);
+        }
         let now = self.now_ms();
         let error_json = json!({ "code": "TOOL_ERROR", "message": message }).to_string();
         finish_worker_job(
@@ -353,6 +440,26 @@ impl AgentRuntime {
         )
         .await?;
         self.resume_after_worker(job_id, false, Some(message)).await
+    }
+
+    /// 已经被用户取消的任务可能仍有在途结果或失败帧到达；不能让 SQL 状态
+    /// 更新冲突把整条 Worker 连接打断，也不能把已取消的 Run 再改回 failed。
+    async fn cancelled_worker_outcome(&self, job_id: Uuid) -> Result<Option<RunOutcome>, AppError> {
+        let job = get_worker_job(&self.db, job_id).await?;
+        if job.status != "cancelled" {
+            return Ok(None);
+        }
+        let Some(call_id) = job.tool_call_id else {
+            return Ok(None);
+        };
+        let call = get_tool_call(&self.db, call_id).await?;
+        let run = get_run(&self.db, call.agent_run_id).await?;
+        let user_message = self.latest_user_message(run.thread_id).await?;
+        Ok(Some(RunOutcome {
+            user_message,
+            run,
+            assistant_message: None,
+        }))
     }
 
     pub async fn worker_disconnected(&self, worker_id: Uuid) -> Result<(), AppError> {

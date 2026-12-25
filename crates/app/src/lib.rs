@@ -353,6 +353,10 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    fn toml_path(path: &std::path::Path) -> String {
+        path.display().to_string().replace('\\', "\\\\")
+    }
+
     #[tokio::test]
     async fn bootstrap_serves_health_with_a_mock_provider() {
         let path = std::env::temp_dir().join(format!(
@@ -366,7 +370,7 @@ mod tests {
             path = "{}"
             synchronous = "FULL"
             "#,
-            path.display()
+            toml_path(&path)
         ))
         .unwrap();
         let server = bootstrap(&config).await.unwrap();
@@ -409,7 +413,7 @@ mod tests {
             path = "{}"
             synchronous = "FULL"
             "#,
-            path.display()
+            toml_path(&path)
         ))
         .unwrap();
         let server = bootstrap(&config).await.unwrap();
@@ -523,7 +527,7 @@ mod tests {
             [secrets]
             master_key_env = "{name}"
             "#,
-            path.display()
+            toml_path(&path)
         ))
         .unwrap();
         let rejected = match bootstrap(&config).await {
@@ -577,7 +581,7 @@ mod tests {
                 [secrets]
                 master_key_env = "{old}"
                 "#,
-                db_path.display()
+                toml_path(&db_path)
             ),
         )
         .unwrap();

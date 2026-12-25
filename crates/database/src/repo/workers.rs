@@ -2,6 +2,7 @@
 
 use personal_agent_common::{new_id, AppError, Uuid};
 use serde::Serialize;
+use serde_json::json;
 use sqlx::{Connection, Row};
 
 use super::util::{not_found, require_json, row_opt_uuid, row_uuid};
@@ -867,6 +868,80 @@ SELECT id, worker_id, tool_call_id, status, request_json, result_json, idempoten
        lease_until, dispatched_at, started_at, finished_at, created_at, updated_at, error_json
 FROM worker_jobs
 ";
+
+/// 取消一个 Run 关联的全部未完成 Worker 任务，并同步取消对应的工具调用。
+/// 返回本次查到的 cancelled 任务，调用方据此通知仍连接着的 Worker 发送 JobCancel。
+pub async fn cancel_worker_jobs_for_run(
+    db: &Database,
+    run_id: Uuid,
+    now_ms: i64,
+) -> Result<Vec<WorkerJobRecord>, AppError> {
+    let run_id = run_id.to_string();
+    db.write(move |mut conn| async move {
+        let result: Result<Vec<WorkerJobRecord>, DbError> = async {
+            let error = json!({
+                "code": "CANCELLED",
+                "message": "任务已取消"
+            })
+            .to_string();
+            sqlx::query(
+                "UPDATE worker_jobs
+                 SET status = 'cancelled', error_json = ?1, finished_at = ?2, updated_at = ?2
+                 WHERE status IN ('queued', 'dispatched', 'acknowledged', 'running')
+                   AND tool_call_id IN (SELECT id FROM tool_calls WHERE agent_run_id = ?3)",
+            )
+            .bind(&error)
+            .bind(now_ms)
+            .bind(&run_id)
+            .execute(&mut conn)
+            .await?;
+            sqlx::query(
+                "UPDATE tool_calls
+                 SET status = 'cancelled', error_json = ?1, finished_at = ?2
+                 WHERE agent_run_id = ?3 AND execution_location = 'worker'
+                   AND status IN ('pending', 'running')
+                   AND id IN (SELECT tool_call_id FROM worker_jobs WHERE tool_call_id IS NOT NULL)",
+            )
+            .bind(&error)
+            .bind(now_ms)
+            .bind(&run_id)
+            .execute(&mut conn)
+            .await?;
+            let rows = sqlx::query(&format!(
+                "{JOB_SELECT} WHERE status = 'cancelled'
+                 AND tool_call_id IN (SELECT id FROM tool_calls WHERE agent_run_id = ?1)
+                 ORDER BY created_at ASC"
+            ))
+            .bind(&run_id)
+            .fetch_all(&mut conn)
+            .await?;
+            rows.iter().map(map_job).collect()
+        }
+        .await;
+        (conn, result)
+    })
+    .await
+    .map_err(AppError::from)
+}
+
+/// Worker 连接循环用来把服务端已取消的任务以 JobCancel 帧发给指定 Worker。
+pub async fn list_cancelled_worker_jobs(
+    db: &Database,
+    worker_id: Uuid,
+) -> Result<Vec<WorkerJobRecord>, AppError> {
+    let worker_id = worker_id.to_string();
+    let rows = sqlx::query(&format!(
+        "{JOB_SELECT} WHERE worker_id = ?1 AND status = 'cancelled' ORDER BY updated_at ASC"
+    ))
+    .bind(&worker_id)
+    .fetch_all(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    rows.iter()
+        .map(map_job)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(AppError::from)
+}
 
 async fn load_pairing(
     conn: &mut sqlx::SqliteConnection,

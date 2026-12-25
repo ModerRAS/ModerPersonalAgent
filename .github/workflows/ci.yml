@@ -29,3 +29,28 @@ jobs:
 
       - name: 运行测试
         run: cargo test --workspace
+
+  web-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7.0.1
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 安装前端依赖
+        run: npm --prefix web ci
+
+      - name: 构建前端
+        run: npm --prefix web run build
+
+      # web/dist 随仓库跟踪并编入二进制；源码改了但忘记重新构建时这里失败。
+      - name: 校验 web/dist 与源码一致
+        run: |
+          git diff --exit-code -- web/dist
+          test -z "$(git status --porcelain -- web/dist)"

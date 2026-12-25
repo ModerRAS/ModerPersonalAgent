@@ -2779,7 +2779,7 @@ async fn scheduler_respects_skip_fire_once_and_fire_all() {
             name: "interval-all".into(),
             target_agent_id: agent_id,
             schedule_type: "interval".into(),
-            schedule_expression: "1000".into(),
+            schedule_expression: "60000".into(),
             timezone: "UTC".into(),
             misfire_policy: "fire_all".into(),
             content: "间隔全部".into(),
@@ -2791,7 +2791,7 @@ async fn scheduler_respects_skip_fire_once_and_fire_all() {
         &db,
         interval.job.id,
         "active",
-        Some(now - 2_500),
+        Some(now - 150_000),
         None,
         now,
     )
@@ -2804,7 +2804,7 @@ async fn scheduler_respects_skip_fire_once_and_fire_all() {
             name: "interval-once".into(),
             target_agent_id: agent_id,
             schedule_type: "interval".into(),
-            schedule_expression: "1000".into(),
+            schedule_expression: "60000".into(),
             timezone: "UTC".into(),
             misfire_policy: "fire_once".into(),
             content: "只补最近一次".into(),
@@ -2816,7 +2816,7 @@ async fn scheduler_respects_skip_fire_once_and_fire_all() {
         &db,
         only_latest.job.id,
         "active",
-        Some(now - 2_500),
+        Some(now - 150_000),
         None,
         now,
     )
@@ -2978,6 +2978,76 @@ async fn local_worker_runs_a_tool_then_replays_and_marks_a_started_job_unknown()
     );
     let worker = get_worker(&db, back.worker_id).await.unwrap();
     assert_eq!(worker.status, "offline");
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn cancel_run_cancels_worker_jobs_and_exposes_them_for_job_cancel() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, now_ms(), "auto").await.unwrap();
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let pairing = engine.create_worker_pairing("desk").await.unwrap();
+    let session = engine
+        .accept_worker_hello(worker_hello(&pairing.code, "", ""))
+        .await
+        .unwrap();
+    let waiting = engine
+        .handle_user_message(worker_message(thread_id, "/tool local_echo hi"))
+        .await
+        .unwrap();
+    assert_eq!(waiting.run.status, RunStatus::Waiting);
+    let claimed = engine.claim_worker_jobs(session.worker_id).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    engine
+        .note_worker_job(session.worker_id, claimed[0].id, true)
+        .await
+        .unwrap();
+
+    let cancelled = engine.cancel_run(waiting.run.id).await.unwrap();
+    assert_eq!(cancelled.status, RunStatus::Cancelled);
+    assert_eq!(
+        get_worker_job(&db, claimed[0].id).await.unwrap().status,
+        "cancelled"
+    );
+    let calls = list_tool_calls(&db, waiting.run.id).await.unwrap();
+    assert!(
+        calls.iter().all(|call| call.status == "cancelled"),
+        "{calls:?}"
+    );
+    let cancellations = engine
+        .cancelled_worker_jobs(session.worker_id)
+        .await
+        .unwrap();
+    assert_eq!(cancellations.len(), 1);
+    assert_eq!(cancellations[0].id, claimed[0].id);
+    engine
+        .acknowledge_worker_cancel(session.worker_id, claimed[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        get_worker_job(&db, claimed[0].id).await.unwrap().status,
+        "cancelled"
+    );
+    engine
+        .note_worker_job(session.worker_id, claimed[0].id, false)
+        .await
+        .unwrap();
+    let late = engine
+        .complete_worker_job(session.worker_id, claimed[0].id, r#"{"text":"late"}"#)
+        .await
+        .unwrap();
+    assert_eq!(late.run.status, RunStatus::Cancelled);
+    assert_eq!(
+        get_worker_job(&db, claimed[0].id).await.unwrap().status,
+        "cancelled"
+    );
     shutdown(db, path).await;
 }
 

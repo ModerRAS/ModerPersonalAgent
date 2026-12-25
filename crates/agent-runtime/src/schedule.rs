@@ -90,11 +90,7 @@ impl AgentRuntime {
     pub async fn tick_schedules(&self) -> Result<usize, AppError> {
         let now = self.now_ms();
         let jobs = list_due_jobs(&self.db, now).await?;
-        let mut fired = 0;
-        for job in jobs {
-            fired += self.fire_job(job, now).await?;
-        }
-        Ok(fired)
+        run_due_jobs(jobs, |job| self.fire_job(job, now)).await
     }
 
     async fn fire_job(&self, job: ScheduledJobRecord, now: i64) -> Result<usize, AppError> {
@@ -152,6 +148,31 @@ impl AgentRuntime {
         )
         .await?;
         Ok(plan.fire.len())
+    }
+}
+
+/// 逐条执行到期任务：单条失败不阻断后续任务，全部处理完后返回第一个错误。
+async fn run_due_jobs<I, F, Fut>(jobs: I, mut fire: F) -> Result<usize, AppError>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: std::future::Future<Output = Result<usize, AppError>>,
+{
+    let mut fired = 0usize;
+    let mut first_error: Option<AppError> = None;
+    for job in jobs {
+        match fire(job).await {
+            Ok(count) => fired = fired.saturating_add(count),
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(fired),
     }
 }
 
@@ -355,8 +376,14 @@ fn parse_cron_field(text: &str, min: u32, max: u32) -> Result<CronField, AppErro
         if part.is_empty() {
             return Err(cron_field_error());
         }
-        let (range, step) = part.split_once('/').unwrap_or((part, "1"));
-        let step = step.parse::<u32>().map_err(|_| cron_field_error())?;
+        let (range, step_text) = match part.split_once('/') {
+            Some((range, step)) => (range, Some(step)),
+            None => (part, None),
+        };
+        let step = match step_text {
+            Some(text) => text.parse::<u32>().map_err(|_| cron_field_error())?,
+            None => 1,
+        };
         if step == 0 {
             return Err(cron_field_error());
         }
@@ -369,7 +396,12 @@ fn parse_cron_field(text: &str, min: u32, max: u32) -> Result<CronField, AppErro
             )
         } else {
             let value = range.parse::<u32>().map_err(|_| cron_field_error())?;
-            (value, value)
+            // 单值带步长（如 1/5）按标准语义从该值走到域上界；纯单值仍只命中自身。
+            if step_text.is_some() {
+                (value, max)
+            } else {
+                (value, value)
+            }
         };
         if start < min || end > max || start > end {
             return Err(cron_field_error());
@@ -601,5 +633,136 @@ mod tests {
         );
         assert!(parse_cron("0 9 * * 1-").is_err());
         assert!(parse_cron("* * * *").is_err());
+    }
+
+    fn mask_values(field: &CronField) -> Vec<u32> {
+        (0..64)
+            .filter(|value| field_contains(field, *value))
+            .collect()
+    }
+
+    #[test]
+    fn cron_single_value_with_step_runs_to_domain_max() {
+        let minute = parse_cron("1/5 * * * *").unwrap();
+        assert_eq!(
+            mask_values(&minute.minute),
+            vec![1, 6, 11, 16, 21, 26, 31, 36, 41, 46, 51, 56]
+        );
+        let hour = parse_cron("0 1/5 * * *").unwrap();
+        assert_eq!(mask_values(&hour.hour), vec![1, 6, 11, 16, 21]);
+        let day = parse_cron("0 0 1/5 * *").unwrap();
+        assert_eq!(
+            mask_values(&day.day_of_month),
+            vec![1, 6, 11, 16, 21, 26, 31]
+        );
+        let month = parse_cron("0 0 1 1/5 *").unwrap();
+        assert_eq!(mask_values(&month.month), vec![1, 6, 11]);
+        // 周字段按 0..=7 展开：1/2 => 1,3,5,7；7 同时折算为周日 0（位 7 保留，与原有解析一致）。
+        let weekday = parse_cron("0 0 * * 1/2").unwrap();
+        assert_eq!(mask_values(&weekday.day_of_week), vec![0, 1, 3, 5, 7]);
+        assert!(parse_cron("60/5 * * * *").is_err());
+        assert!(parse_cron("0 0 32/2 * *").is_err());
+        assert!(parse_cron("0 24/2 * * *").is_err());
+    }
+
+    #[test]
+    fn cron_keeps_plain_values_ranges_lists_and_wildcards() {
+        let plain = parse_cron("5 0 * * *").unwrap();
+        assert_eq!(mask_values(&plain.minute), vec![5]);
+        let plain_one = parse_cron("1 0 * * *").unwrap();
+        assert_eq!(mask_values(&plain_one.minute), vec![1]);
+        let wildcard = parse_cron("* * * * *").unwrap();
+        assert_eq!(mask_values(&wildcard.minute), (0..=59).collect::<Vec<_>>());
+        assert_eq!(mask_values(&wildcard.hour), (0..=23).collect::<Vec<_>>());
+        let stepped_wildcard = parse_cron("*/15 0 * * *").unwrap();
+        assert_eq!(mask_values(&stepped_wildcard.minute), vec![0, 15, 30, 45]);
+        let range = parse_cron("1-10/3 0 * * *").unwrap();
+        assert_eq!(mask_values(&range.minute), vec![1, 4, 7, 10]);
+        let list = parse_cron("1/5,30-34/2,59 * * * *").unwrap();
+        assert_eq!(
+            mask_values(&list.minute),
+            vec![1, 6, 11, 16, 21, 26, 30, 31, 32, 34, 36, 41, 46, 51, 56, 59]
+        );
+    }
+
+    #[test]
+    fn cron_matches_and_next_time_honor_single_value_steps() {
+        let monday = 1_704_067_200_000; // 2024-01-01 00:00:00 UTC，星期一
+        let expr = parse_cron("1/5 * * * *").unwrap();
+        assert!(cron_matches(&expr, 1, 1, 1, 0, 1));
+        assert!(cron_matches(&expr, 1, 1, 1, 0, 6));
+        assert!(cron_matches(&expr, 1, 1, 1, 0, 56));
+        assert!(!cron_matches(&expr, 1, 1, 1, 0, 2));
+        assert!(!cron_matches(&expr, 1, 1, 1, 0, 5));
+        assert!(!cron_matches(&expr, 1, 1, 1, 0, 57));
+        assert_eq!(next_cron_ms(monday, &expr, 0).unwrap(), monday + 60_000);
+        assert_eq!(
+            next_cron_ms(monday + 60_000, &expr, 0).unwrap(),
+            monday + 6 * 60_000
+        );
+        assert_eq!(
+            next_cron_ms(monday + 56 * 60_000, &expr, 0).unwrap(),
+            monday + 61 * 60_000
+        );
+        for invalid in [
+            "1/0 * * * *",
+            "*/0 * * * *",
+            "1-5/0 * * * *",
+            "1/ * * * *",
+            "1//5 * * * *",
+            "1/5/2 * * * *",
+        ] {
+            assert!(parse_cron(invalid).is_err(), "{invalid} 应被拒绝");
+        }
+    }
+
+    #[tokio::test]
+    async fn due_jobs_continue_after_a_failure_and_return_the_first_error() {
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_fire = Arc::clone(&seen);
+        let jobs = vec![
+            (1usize, Ok(1usize)),
+            (
+                2,
+                Err(AppError::Validation {
+                    message: "第一条失败".into(),
+                }),
+            ),
+            (3, Ok(2)),
+            (
+                4,
+                Err(AppError::Validation {
+                    message: "第二条失败".into(),
+                }),
+            ),
+            (5, Ok(1)),
+        ];
+        let result = run_due_jobs(jobs, move |(id, outcome)| {
+            let seen = Arc::clone(&seen_by_fire);
+            async move {
+                seen.lock().unwrap().push(id);
+                outcome
+            }
+        })
+        .await;
+        match result {
+            Err(AppError::Validation { message }) => assert_eq!(message, "第一条失败"),
+            other => panic!("应返回第一条错误，实际：{other:?}"),
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn due_jobs_sum_counts_when_every_job_succeeds() {
+        let total = run_due_jobs(vec![1usize, 2, 3], |count| async move { Ok(count) })
+            .await
+            .unwrap();
+        assert_eq!(total, 6);
+        let empty = run_due_jobs(Vec::<usize>::new(), |_| async { Ok(1usize) })
+            .await
+            .unwrap();
+        assert_eq!(empty, 0);
     }
 }

@@ -1,6 +1,7 @@
 //! Worker 双向 gRPC。只接受已经通过环回地址检查的绑定。
 #![allow(clippy::result_large_err)]
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 
 use personal_agent_runtime::{AgentRuntime, WorkerHello, WorkerJobView};
@@ -14,8 +15,8 @@ pub mod worker_pb {
 
 use worker_pb::worker_service_server::{WorkerService, WorkerServiceServer};
 use worker_pb::{
-    server_frame, worker_frame, ArtifactAck, Error, HeartbeatAck, JobDispatch, RegisterAck,
-    ServerFrame, WorkerFrame,
+    server_frame, worker_frame, ArtifactAck, Error, HeartbeatAck, JobCancel, JobDispatch,
+    RegisterAck, ServerFrame, WorkerFrame,
 };
 
 pub struct WorkerTlsFiles {
@@ -114,7 +115,16 @@ impl WorkerService for WorkerGrpc {
             let notify = runtime.job_notify();
             // 通知未来要留着。循环里每次重新 `notified()` 再丢掉，会把已经到来的许可清掉。
             let mut job_notice = std::pin::pin!(notify.notified());
-            if let Err(err) = push_jobs(&runtime, worker_id, &credential_hash, &tx).await {
+            let mut cancels_sent = HashSet::new();
+            if let Err(err) = dispatch_updates(
+                &runtime,
+                worker_id,
+                &credential_hash,
+                &mut cancels_sent,
+                &tx,
+            )
+            .await
+            {
                 if fatal_worker_error(&err) {
                     let _ = tx
                         .send(Ok(error_frame(status_from_app(err).message())))
@@ -141,7 +151,7 @@ impl WorkerService for WorkerGrpc {
                     }
                     _ = &mut job_notice => {
                         job_notice.set(notify.notified());
-                        if let Err(err) = push_jobs(&runtime, worker_id, &credential_hash, &tx).await {
+                        if let Err(err) = dispatch_updates(&runtime, worker_id, &credential_hash, &mut cancels_sent, &tx).await {
                             if fatal_worker_error(&err) {
                                 let _ = tx.send(Ok(error_frame(&err.to_string()))).await;
                                 break;
@@ -198,12 +208,13 @@ async fn handle_frame(
         }
         Some(worker_frame::Body::JobCancelled(body)) => {
             let job_id = parse_job(&body.job_id)?;
-            runtime
-                .fail_worker_job(worker_id, job_id, "Worker 取消了任务")
-                .await?;
+            runtime.acknowledge_worker_cancel(worker_id, job_id).await?;
         }
         Some(worker_frame::Body::ArtifactUpload(body)) => {
             let job_id = parse_job(&body.job_id)?;
+            if runtime.worker_job_status(worker_id, job_id).await? == "cancelled" {
+                return Ok(());
+            }
             let artifact = runtime
                 .accept_worker_artifact(
                     worker_id,
@@ -232,16 +243,32 @@ async fn handle_frame(
     Ok(())
 }
 
-async fn push_jobs(
+async fn dispatch_updates(
     runtime: &AgentRuntime,
     worker_id: personal_agent_common::Uuid,
     credential_hash: &str,
+    cancels_sent: &mut HashSet<personal_agent_common::Uuid>,
     tx: &mpsc::Sender<Result<ServerFrame, Status>>,
 ) -> Result<(), personal_agent_common::AppError> {
     ensure_credential(runtime, worker_id, credential_hash).await?;
     let jobs = runtime.claim_worker_jobs(worker_id).await?;
     for job in jobs {
         if tx.send(Ok(dispatch_frame(&job))).await.is_err() {
+            return Ok(());
+        }
+    }
+    // 取消可能发生在 Worker 正在执行任务时；每次收到运行时通知都重新查一次，
+    // 并用连接级集合去重，同一个任务只下发一次 JobCancel。
+    for job in runtime.cancelled_worker_jobs(worker_id).await? {
+        if !cancels_sent.insert(job.id) {
+            continue;
+        }
+        let frame = ServerFrame {
+            body: Some(server_frame::Body::JobCancel(JobCancel {
+                job_id: job.id.to_string(),
+            })),
+        };
+        if tx.send(Ok(frame)).await.is_err() {
             break;
         }
     }

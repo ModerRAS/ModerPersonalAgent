@@ -267,7 +267,11 @@ mod tests {
         drop(listener);
         let endpoint = format!("http://{address}");
         let provider = OpenAiCompatibleProvider::new(&endpoint, "test-key").unwrap();
-        let error = provider.complete(request(&endpoint)).await.unwrap_err();
+        let mut request = request(&endpoint);
+        // Windows 对已关闭的环回端口会重试 SYN，拒绝连接通常要约 2 秒才返回；
+        // 给这个测试留足时间，避免把系统 TCP 重试误判为模型响应丢失。
+        request.timeout = Duration::from_secs(10);
+        let error = provider.complete(request).await.unwrap_err();
         assert!(!error.unknown_side_effect(), "{error}");
         assert!(error.to_string().contains("无法连接"));
     }

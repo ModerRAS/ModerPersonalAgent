@@ -1,0 +1,22 @@
+# 只让 Docker 构建上下文包含编译所需的内容。
+.git
+.github
+.gitignore
+.dockerignore
+.env
+.env.*
+**/.env
+**/.env.*
+target
+**/target
+web/node_modules
+data
+backups
+*.db
+*.db-wal
+*.db-shm
+*.log
+**/.DS_Store
+**/__pycache__
+deploy/docker/config.local
+deploy/docker/config/config.toml.rotating

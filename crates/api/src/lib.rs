@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
-use personal_agent_common::{now_ms, parse_id, AgentStatus, AppError, RunStatus, Uuid};
+use personal_agent_common::{now_ms, parse_id, AgentStatus, AppError, Uuid};
 use personal_agent_database::repo::{
     append_memory, append_memory_for_viewer, archive_thread, get_agent, get_approval, get_artifact,
     get_memory, get_model_profile, get_model_profile_by_name, get_reflection, get_run,
@@ -24,11 +24,10 @@ use personal_agent_database::repo::{
     list_approvals, list_audits, list_messages, list_model_profiles, list_reflections, list_runs,
     list_secret_refs, list_threads, list_tool_calls, list_visible_memories, register_secret_ref,
     revoke_memory_grant, save_memory, search_visible_memories, set_agent_status, set_memory_status,
-    share_artifact, transition_run, update_agent_profile, AgentMessageRecord, AgentProfilePatch,
-    AgentRecord, AgentVersionRecord, ApprovalRecord, AuditQuery, MemoryGrantRecord, MemoryView,
-    MemoryViewer, MemoryWrite, MessageRecord, ModelProfileRecord, NewAgent, NewAgentVersion,
-    NewMemory, NewThread, ReflectionRecord, RunRecord, SnapshotRecord, ThreadRecord,
-    ToolCallRecord, Transition,
+    share_artifact, update_agent_profile, AgentMessageRecord, AgentProfilePatch, AgentRecord,
+    AgentVersionRecord, ApprovalRecord, AuditQuery, MemoryGrantRecord, MemoryView, MemoryViewer,
+    MemoryWrite, MessageRecord, ModelProfileRecord, NewAgent, NewAgentVersion, NewMemory,
+    NewThread, ReflectionRecord, RunRecord, SnapshotRecord, ThreadRecord, ToolCallRecord,
 };
 use personal_agent_database::Database;
 use personal_agent_runtime::{
@@ -995,19 +994,7 @@ async fn cancel_run(
     Path(id): Path<String>,
 ) -> Result<Json<RunRecord>, ApiError> {
     let id = parse_id(&id)?;
-    let run = transition_run(
-        &state.db,
-        id,
-        Transition {
-            to: RunStatus::Cancelled,
-            reason: "用户取消".into(),
-            now_ms: now_ms(),
-            wait_reason: None,
-            error_json: None,
-            result_json: None,
-        },
-    )
-    .await?;
+    let run = state.runtime.cancel_run(id).await?;
     Ok(Json(run))
 }
 

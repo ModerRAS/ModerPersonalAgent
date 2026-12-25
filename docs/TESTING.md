@@ -19,9 +19,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 | model | Mock 由 Runtime 覆盖；SSE 解析；本地 HTTP 完成和流；工具调用；超时变成未知副作用；连接失败可重试；调试输出不包含密钥 |
 | runtime | 回声持久化、快照、重新打开、响应丢失、已确认的供应商错误、未注册工具失败关闭、echo 工具回灌模型、参数校验、拒绝、审批等待、摘要一致后继续执行、拒绝和过期不执行、批准后任务继续、超时 unknown、幂等复用、工具次数上限、工具执行中取消、Token 预算、全局费用、执行时间、停用 Agent、单 Agent 并发、模型执行中取消、旧历史被省略、任务依赖顺序、失败策略、重试、人工恢复、执行中取消、unknown 步骤不继续、委派隔离历史、拒绝自己、Router 和临时发起方、嵌套委派、委派幂等键、unknown 委派不重试、私有记忆只注入拥有者、授权后可见、归档后移除、用户记忆只进入对应用户的对话、remember 工具、反思不改主 Run、拒绝后不注入、接受后才进入下一轮、反思不能再反思、反思中的工具不执行、基础修订变化后为 stale、反思次数和平行上限、纯文本回复不自动反思、用过工具后按风险策略自动反思、事件先落库且重复外部 ID 不再调用模型、无匹配触发器记为 ignored、需要审批的触发器不调用模型、错误 Webhook 签名不落库、正确签名会投递、只入库的事件在恢复时投递一次、调度的 skip、fire_once 和 fire_all、五段 cron、外部 HTTP 的环回投递和私网拒绝、发出后无法确认则不再重试、Worker 配对码只存哈希、错误凭据不回显、local_echo 排队后由 Worker 完成、相同幂等参数不重复派发、已开始任务断线后为 unknown、未开始任务重新排队、心跳超时后 Worker 离线、`worker_jobs_limit` 把多余任务留在队列、凭据轮换后旧哈希失效且数据库不含明文、上下文检查器拒绝把事件升成系统提示且不调用模型、Reconciliation 补投递一次并保持 unknown 不动 |
 | runtime 压力 | 16 个 Run 共享一个 Agent，模型许可为 8。Mock 在持有许可时睡眠。断言同时在途的模型请求峰值是 8，且该进程 VmRSS 大于 0、小于 1 GiB |
+| runtime 新增 | Worker 心跳循环周期发帧；凭据文件往返与 0600 权限；取消 Run 会取消 Worker Job、工具调用并暴露给 JobCancel 下发，迟到的进度/结果保持 cancelled；cron 单值步进与单条调度失败隔离 |
 | api | 健康检查、创建 Agent 和 Thread、JSON 与 SSE 消息、回放、停用后拒绝、空消息、不存在的资源、取消 pending Run、未登录返回 401、错误密码不回显、缺少 CSRF 返回 403、登录后可以创建 Agent、连续失败后返回 429、产物共享、拒绝密钥明文、审计查询、对账接口 |
 | app | 组装后的健康检查；重启时把已经发出的模型请求标为 unknown；主密钥不进入数据库 |
-| app e2e | 启动真实进程：版本与错误配置、完整 HTTP 路径、流式输出、执行中取消、优雅退出后历史仍在、重启后把已发出的模型请求标为 unknown、云端只读 echo 工具和未注册工具、两步任务、幂等重放、依赖环、执行中取消任务、审批摘要不一致时不执行、摘要一致后 echo 继续完成、委派不读取目标原有对话且相同幂等键不重复执行、私有记忆不进入其他 Agent 的上下文、授权后进入、归档后移除、反思不改写主 Run 且事后消息不进入反思 Thread、接受后才出现 context_injection、用过工具的成功 Run 自动产生一条 final 反思、事件投递和外部 ID 重放、错误 Webhook 签名返回 403 且不落库、正确的通用签名和 GitHub 签名会创建事件、过期的 once 调度在 fire_once 时写出消息、Worker 配对后执行 local_echo 并回到对话、已开始的 Worker 任务在流断开后变为 unknown、React 管理界面、未登录不能创建 Agent、登录后审批决定者是操作者、会话在重启后仍然有效、五段 cron、外部 HTTP 投递和私网拒绝、TLS 上的 local_echo、真实 Worker 的文件读取、产物、shell 和浏览器、安装脚本升级不覆盖数据、backup 与 restore 保留 Agent 和产物 |
+| app e2e | 启动真实进程：版本与错误配置、完整 HTTP 路径、流式输出、执行中取消、优雅退出后历史仍在、重启后把已发出的模型请求标为 unknown、云端只读 echo 工具和未注册工具、两步任务、幂等重放、依赖环、执行中取消任务、审批摘要不一致时不执行、摘要一致后 echo 继续完成、委派不读取目标原有对话且相同幂等键不重复执行、私有记忆不进入其他 Agent 的上下文、授权后进入、归档后移除、反思不改写主 Run 且事后消息不进入反思 Thread、接受后才出现 context_injection、用过工具的成功 Run 自动产生一条 final 反思、事件投递和外部 ID 重放、错误 Webhook 签名返回 403 且不落库、正确的通用签名和 GitHub 签名会创建事件、过期的 once 调度在 fire_once 时写出消息、Worker 配对后执行 local_echo 并回到对话、已开始的 Worker 任务在流断开后变为 unknown、取消等待中的 Worker Run 会收到 JobCancel、短离线阈值下真实 Worker 发送 Heartbeat 保持在线且凭据文件可在重启后复用、React 管理界面、未登录不能创建 Agent、登录后审批决定者是操作者、会话在重启后仍然有效、五段 cron、外部 HTTP 投递和私网拒绝、TLS 上的 local_echo、真实 Worker 的文件读取、产物、shell 和浏览器、安装脚本升级不覆盖数据、backup 与 restore 保留 Agent 和产物 |
 
 会重新打开数据库的测试使用 `synchronous = FULL`，并先做 checkpoint。
 
@@ -44,4 +45,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 真实模型供应商。P1-09 仍待有密钥的环境。
 - 未配置密码时的本机开放模式仍把决定者记为 `local-operator`。启用登录后的决定者已经覆盖。
 
-外部模型测试必须继续提供 Mock 或本地夹具。CI 运行 `cargo fmt --check`、Clippy 和 `cargo test --workspace`，不要要求 API Key。
+外部模型测试必须继续提供 Mock 或本地夹具。CI 运行 `cargo fmt --check`、Clippy 和 `cargo test --workspace`，并执行前端 `npm ci && npm run build` 与 `git diff --exit-code -- web/dist`，不要要求 API Key。
+
+Windows 上 `cargo test --workspace` 已可全绿：安装脚本测试与真实 shell/浏览器 Worker 的 2 个 e2e 被标记为 `ignore`，3 个旧的 Unix Worker 单测不编译；Linux 上它们照常运行。Docker 镜像构建尚未在 CI 或本机执行（本机无 Docker），compose 的配置由 YAML/TOML 解析、entrypoint 参数组装和安装脚本临时 `PREFIX` 测试覆盖。

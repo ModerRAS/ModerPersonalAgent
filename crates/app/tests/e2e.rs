@@ -17,6 +17,10 @@ use personal_agent_database::{Database, DatabaseSettings};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 
+fn toml_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 struct Server {
     child: Mutex<Option<Child>>,
     base: String,
@@ -56,7 +60,11 @@ impl Server {
                 .find(|(key, _)| *key == "PA_TLS_KEY")
                 .map(|(_, value)| *value),
         ) {
-            (Some(cert), Some(key)) => format!("tls_cert = \"{cert}\"\ntls_key = \"{key}\"\n"),
+            (Some(cert), Some(key)) => format!(
+                "tls_cert = \"{}\"\ntls_key = \"{}\"\n",
+                toml_escape(cert),
+                toml_escape(key)
+            ),
             _ => String::new(),
         };
         let auth = if extra_env
@@ -67,6 +75,11 @@ impl Server {
         } else {
             ""
         };
+        let worker_timeout = extra_env
+            .iter()
+            .find(|(key, _)| *key == "PA_TEST_WORKER_OFFLINE_TIMEOUT_SECONDS")
+            .map(|(_, value)| format!("offline_timeout_seconds = {value}\n"))
+            .unwrap_or_default();
         fs::write(
             &config_path,
             format!(
@@ -98,12 +111,14 @@ root = "{artifacts}"
 
 [worker]
 grpc_bind = "127.0.0.1:0"
+{worker_timeout}
 {tls}
 {auth}
 "#,
-                db = db_path.display(),
+                db = toml_escape(&db_path.display().to_string()),
                 auth = auth,
-                artifacts = artifacts.display(),
+                artifacts = toml_escape(&artifacts.display().to_string()),
+                worker_timeout = worker_timeout,
                 tls = tls
             ),
         )
@@ -2073,6 +2088,100 @@ async fn local_worker_executes_a_tool_without_a_model_key() {
 }
 
 #[tokio::test]
+async fn cancelling_a_waiting_run_sends_job_cancel_to_the_worker() {
+    use personal_agent::grpc::worker_pb::worker_frame::Body;
+    use personal_agent::grpc::worker_pb::{server_frame, JobCancelled, JobStarted, WorkerFrame};
+
+    let addr_path = std::env::temp_dir().join(format!("pa-worker-{}.addr", new_id()));
+    let addr_string = addr_path.to_string_lossy().to_string();
+    let server = Server::spawn_configured(0, false, &[("PA_WORKER_ADDR_FILE", &addr_string)]);
+    server.wait_until_ready().await;
+    let client = http_client();
+    let base = server.base.clone();
+    let addr = read_worker_addr(&addr_path).await;
+    let (status, agent, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/agents"),
+        Some(json!({"name": "取消", "system_prompt": "只回答用户。"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent}\n{}", server.logs());
+    let (status, thread, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads"),
+        Some(json!({"agent_id": agent["id"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{thread}");
+    let (status, pairing, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/worker-pairings"),
+        Some(json!({"name": "cancel-desk"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pairing}\n{}", server.logs());
+    let code = pairing["code"].as_str().unwrap().to_string();
+    let (tx, mut inbound, _credential) = connect_worker(&addr, &code).await;
+    let thread_id = thread["id"].as_str().unwrap();
+    let (status, waiting, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/threads/{thread_id}/messages"),
+        Some(json!({"content": "/tool local_echo cancel-me"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{waiting}\n{}", server.logs());
+    let run_id = waiting["run"]["id"].as_str().unwrap().to_string();
+    let job = next_dispatch(&mut inbound).await;
+    tx.send(WorkerFrame {
+        body: Some(Body::JobStarted(JobStarted {
+            job_id: job.job_id.clone(),
+        })),
+    })
+    .await
+    .unwrap();
+    let (status, cancelled, _) = send(
+        &client,
+        "POST",
+        &format!("{base}/runs/{run_id}/cancel"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}\n{}", server.logs());
+    assert_eq!(cancelled["status"], "cancelled");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remaining, inbound.message())
+            .await
+            .expect("等待 JobCancel 超时")
+            .expect("读取任务取消失败")
+            .expect("Worker 连接已关闭");
+        if let Some(server_frame::Body::JobCancel(cancel)) = frame.body {
+            assert_eq!(cancel.job_id, job.job_id);
+            break;
+        }
+    }
+    tx.send(WorkerFrame {
+        body: Some(Body::JobCancelled(JobCancelled {
+            job_id: job.job_id.clone(),
+        })),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (status, run, _) = send(&client, "GET", &format!("{base}/runs/{run_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["status"], "cancelled");
+    drop(tx);
+    drop(inbound);
+    let _ = fs::remove_file(&addr_path);
+}
+
+#[tokio::test]
 async fn started_worker_job_becomes_unknown_when_the_stream_drops() {
     use personal_agent::grpc::worker_pb::worker_frame::Body;
     use personal_agent::grpc::worker_pb::{JobStarted, WorkerFrame};
@@ -2675,6 +2784,112 @@ async fn worker_over_tls_runs_local_echo() {
 }
 
 #[tokio::test]
+async fn worker_heartbeat_keeps_short_timeout_online_and_saved_credential_reconnects() {
+    let root = std::env::temp_dir().join(format!("pa-worker-heartbeat-{}", new_id()));
+    fs::create_dir_all(&root).unwrap();
+    let addr_path = root.join("addr");
+    let server = Server::spawn_configured(
+        0,
+        false,
+        &[
+            ("PA_WORKER_ADDR_FILE", addr_path.to_str().unwrap()),
+            ("PA_TEST_WORKER_OFFLINE_TIMEOUT_SECONDS", "1"),
+        ],
+    );
+    server.wait_until_ready().await;
+    let client = http_client();
+    let paired = client
+        .post(format!("{}/worker-pairings", server.base))
+        .json(&json!({"name": "heartbeat"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let addr = fs::read_to_string(&addr_path).unwrap();
+    let credential_file = root.join("state").join("credential.json");
+    let credential_arg = credential_file.to_str().unwrap();
+    let root_arg = root.to_str().unwrap();
+    let first = spawn_worker(
+        &[
+            "--brain",
+            addr.trim(),
+            "--pairing",
+            paired["code"].as_str().unwrap(),
+            "--root",
+            root_arg,
+            "--credential-file",
+            credential_arg,
+            "--heartbeat-interval-ms",
+            "200",
+        ],
+        &root.join("first.log"),
+    );
+    let agent = client
+        .post(format!("{}/agents", server.base))
+        .json(&json!({"name": "心跳", "system_prompt": "只根据用户消息回答。"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let thread = client
+        .post(format!("{}/threads", server.base))
+        .json(&json!({"agent_id": agent["id"]}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+    // 服务端离线阈值只有 1 秒；sleep 到 2.2 秒后仍能执行，说明心跳确实在发送。
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let sent = client
+        .post(format!("{}/threads/{thread_id}/messages", server.base))
+        .json(&json!({"content": "/tool local_echo still-online"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::OK, "{}", server.logs());
+    let messages = wait_for_message(&server, &thread_id, "still-online").await;
+    assert!(messages.to_string().contains("still-online"));
+    assert!(
+        credential_file.is_file(),
+        "首次配对后应写入 Worker 凭据文件\n{}",
+        server.logs()
+    );
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _second = spawn_worker(
+        &[
+            "--brain",
+            addr.trim(),
+            "--root",
+            root_arg,
+            "--credential-file",
+            credential_arg,
+            "--heartbeat-interval-ms",
+            "200",
+        ],
+        &root.join("second.log"),
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let sent = client
+        .post(format!("{}/threads/{thread_id}/messages", server.base))
+        .json(&json!({"content": "/tool local_echo reconnected-ok"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::OK, "{}", server.logs());
+    let messages = wait_for_message(&server, &thread_id, "reconnected-ok").await;
+    assert!(messages.to_string().contains("reconnected-ok"));
+}
+
+#[tokio::test]
+#[cfg_attr(not(unix), ignore = "需要 Linux shell 与无头浏览器")]
 async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
     let root = std::env::temp_dir().join(format!("pa-worker-root-{}", new_id()));
     fs::create_dir_all(&root).unwrap();
@@ -2804,6 +3019,7 @@ async fn local_worker_reads_files_runs_shell_and_opens_a_page() {
 }
 
 #[test]
+#[cfg_attr(not(unix), ignore = "install.sh 测试需要 sh")]
 fn install_script_upgrades_the_binary_without_replacing_data() {
     let root = std::env::temp_dir().join(format!("pa-install-{}", new_id()));
     fs::create_dir_all(&root).unwrap();
@@ -2889,8 +3105,8 @@ root = "{artifacts}"
 [worker]
 grpc_bind = "127.0.0.1:0"
 "#,
-            db = db_path.display(),
-            artifacts = artifacts.display()
+            db = toml_escape(&db_path.display().to_string()),
+            artifacts = toml_escape(&artifacts.display().to_string())
         ),
     )
     .unwrap();

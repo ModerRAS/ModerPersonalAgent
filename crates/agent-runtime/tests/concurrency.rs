@@ -178,6 +178,7 @@ async fn sixteen_runs_stay_within_eight_model_requests_and_one_gibibyte() {
     let _ = std::fs::remove_file(format!("{text}-shm"));
 }
 
+#[cfg(target_os = "linux")]
 fn rss_kib() -> u64 {
     let text = std::fs::read_to_string("/proc/self/status").expect("读取进程内存");
     for line in text.lines() {
@@ -191,4 +192,60 @@ fn rss_kib() -> u64 {
         }
     }
     0
+}
+
+#[cfg(windows)]
+fn rss_kib() -> u64 {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            size: u32,
+        ) -> i32;
+    }
+
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    // SAFETY: 传入的计数器结构与 Windows PROCESS_MEMORY_COUNTERS 布局一致，
+    // 当前进程句柄由 GetCurrentProcess 返回且不需要释放。
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    if ok == 0 {
+        0
+    } else {
+        (counters.working_set_size / 1024) as u64
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn rss_kib() -> u64 {
+    // 其他平台没有无需额外依赖的 RSS 读取方式；让压力测试仍验证并发上限。
+    1
 }

@@ -1,6 +1,6 @@
 # HTTP API
 
-基路径是 `/api/v1`。请求体上限 1 MB。响应带 `x-request-id`。错误格式：
+基路径是 `/api/v1`。请求体上限 1 MB。响应带 `x-request-id`。由 `ApiError` / `AppError` 产生的业务错误使用以下统一格式：
 
 ```json
 { "error": { "code": "VALIDATION_ERROR", "message": "消息不能为空" } }
@@ -20,7 +20,9 @@
 | STORAGE_ERROR | 500 |
 | INTERNAL_ERROR | 500 |
 
-未配置 `auth.password_env` 时，服务应绑定本机，审批决定者是 `local-operator`。配置后，除健康检查、`GET/POST /session` 和 Webhook 外都需要会话。修改请求还要带 `X-CSRF-Token`。管理界面在 `/`。
+上表只覆盖 `ApiError` / `AppError` 业务错误。Axum 框架自身产生的错误（例如请求体不是合法 JSON、JSON 字段缺失或类型不符、缺少 `Content-Type: application/json`）会直接返回框架状态码（常见 400、415、422 等），响应体是框架的文本，不保证是上面的 `{ "error": ... }` 格式；客户端应同时检查 HTTP 状态码。
+
+认证：未配置 `auth.password_env` 时，服务只能绑定本机，所有请求按 `local-operator` 处理。配置后，除以下公开路径外都需要有效的 `pa_session` 会话 Cookie：`GET /`、`GET /console`、`/assets/*`、`/favicon.ico`、`GET /api/v1/health`、`GET /api/v1/ready`、`/api/v1/webhooks/*`，以及 `GET /api/v1/session` 和 `POST /api/v1/session`（登录本身）。除公开路径外，写请求（POST/PUT/PATCH/DELETE，包括 `DELETE /session`）还必须带与登录响应 `csrf_token` 一致的 `X-CSRF-Token` 请求头；缺失或不匹配返回 403。未登录、Cookie 缺失或会话失效访问受保护接口返回 401。管理界面在 `/`。
 
 ## 系统
 
@@ -55,7 +57,7 @@
 ## Thread 和 Message
 
 - `GET /threads?agent_id=`
-- `POST /threads`，body：`{ "agent_id", "title", "visibility" }`
+- `POST /threads`，body：`{ "agent_id" }`；可选 `title`（默认空字符串）、`visibility`（默认 `private`）、`user_id`（可选字符串，空白视为未提供）。返回 201。
 - `GET /threads/{id}`
 - `POST /threads/{id}/archive`
 - `GET /threads/{id}/messages`
@@ -100,7 +102,7 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 取消只对状态机允许的迁移生效。已经成功、失败或取消的 Run 返回 409。`unknown` 不能通过取消接口抹掉。
 
-`events` 回放已经保存的助手消息，数据里带 `"replay": true`。它不是正在执行时的实时流。实时流使用发送消息接口。
+`events` 以 SSE 回放已经保存的助手消息，不是正在执行时的实时流（实时流使用发送消息接口）：有助手消息时先发一条 `event: delta`，`data` 只有 `text`；最后发 `event: done`，`data` 是 `{"run_id":"...","status":"...","replay":true}`。`replay` 字段只出现在 `done` 事件的 `data` 中，`delta` 没有该字段。
 
 `tool-calls` 返回这次 Run 的工具调用，包括状态、参数、结果和错误。不存在的 Run 返回 404。
 
@@ -113,7 +115,7 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 - `POST /tasks/{id}/cancel`
 - `POST /tasks/{id}/resume`
 
-创建请求包含 `title`、`assigned_agent_id`、`failure_policy`、可选的 `idempotency_key`，以及 `steps`。每个步骤有 `name`、`content`、`max_retries` 和 `depends_on`。`depends_on` 是步骤下标，不是 ID。`failure_policy` 默认 `fail_fast`，还可以是 `continue_on_error`、`retry_then_fail` 或 `manual_recovery`。
+创建请求包含 `title`、`assigned_agent_id`、可选的 `description`（默认空字符串）、可选的 `failure_policy`（默认 `fail_fast`）、可选的 `idempotency_key`，以及 `steps`。每个步骤有 `name`、`content`、`max_retries` 和 `depends_on`。`depends_on` 是步骤下标，不是 ID。`failure_policy` 默认 `fail_fast`，还可以是 `continue_on_error`、`retry_then_fail` 或 `manual_recovery`。
 
 新建任务返回 201。相同的非空幂等键再次提交时返回 200，`replayed` 为 true，并且不会再执行。依赖成环、空标题或空步骤返回 400。停用的 Agent 返回 409。
 
@@ -131,7 +133,7 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 
 ## 登录
 
-- `GET /session` 返回 `auth_required`、`authenticated` 和 `operator`。
+- `GET /session` 返回 `auth_required`、`authenticated`，以及按状态出现的 `operator`：未配置 `auth.password_env` 时是 `{ "auth_required": false, "authenticated": true, "operator": "local-operator" }`；已配置认证且带有效会话时 `authenticated` 为 true 并带 `operator`（配置里的操作者名称）；未登录、Cookie 无效或会话已失效时是 `{ "auth_required": true, "authenticated": false }`，没有 `operator` 字段。
 - `POST /session` 提交 `{ "password": "..." }`。成功时设置 `pa_session` 和 `pa_csrf` Cookie，响应里的 `csrf_token` 只出现这一次。密码错误返回 403，并且不回显密码。尝试过多返回 429。
 - `DELETE /session` 需要会话和 CSRF，吊销当前会话。
 
@@ -176,8 +178,8 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 - `POST /events` 先落库再投递。新建返回 201，重复的外部 ID 或时间窗内相同载荷返回 200，`replayed` 为 true。
 - `GET /events/{id}`
 - `GET /events/{id}/deliveries`
-- `POST /subscriptions` 的 `provider` 是 `github` 或 `webhook`。`secret_ref` 必须是环境变量名。返回 201。
-- `POST /webhooks/{source_name}` 读取原始正文。GitHub 使用 `X-Hub-Signature-256`、`X-GitHub-Event` 和 `X-GitHub-Delivery`。通用 Webhook 使用 `X-Personal-Agent-Signature`、`X-Event-Type` 和 `X-External-Event-Id`。签名格式是 `sha256=` 加 HMAC-SHA256 十六进制。签名不对返回 403，并且不创建事件。
+- `POST /subscriptions` 的 body 包含必填的 `provider`（`github` 或 `webhook`）、必填且非空的 `external_resource`、必填的 `secret_ref`（必须是环境变量名，不是密钥本身），以及可选的 `trigger_id`（关联的触发器 UUID 字符串，空字符串或省略表示不关联）。返回 201。
+- `POST /webhooks/{source_name}` 读取原始正文。GitHub 使用 `X-Hub-Signature-256`、`X-GitHub-Event` 和 `X-GitHub-Delivery`。通用 Webhook 使用 `X-Personal-Agent-Signature`、`X-Event-Type` 和 `X-External-Event-Id`。签名是原始请求正文的 HMAC-SHA256 十六进制摘要，带 `sha256=` 前缀或直接使用十六进制都接受，十六进制大小写不敏感。签名不对返回 403，并且不创建事件。
 
 事件 Run 写在新的私有 Thread 上，`trigger_type` 是 `event`。模板默认是 `事件 {{event_type}} 来自 {{source_name}}：{{payload}}`，也可以在 `task_template.content` 里写 `{{source_type}}` 和 `{{event_id}}`。需要审批的触发器把投递标为 skipped，不调用模型。没有匹配触发器时事件状态是 `ignored`。
 

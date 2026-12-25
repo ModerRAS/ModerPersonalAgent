@@ -50,6 +50,8 @@ Agent 只有 `active`、`disabled`、`archived`。没有 `draft`。Run 使用 `p
 
 Agent Run 硬限制和单 Agent 上限会拒绝超出的请求。软限制只记录警告。单 Agent 配置项名字沿用 `per_agent_soft_limit`，执行时按硬上限处理。模型请求并发和 Worker Job 并发尚未执行。
 
+> 后续更新：模型请求并发已由模型信号量实现（见 ADR-034），Worker Job 并发已由 ADR-031 实现；本条后半句只保留为当时的历史记录。
+
 ## ADR-013 实时通道
 
 用户流式输出使用 SSE。Worker 以后使用 gRPC 双向流。本轮不引入 WebSocket。`GET /runs/{id}/events` 只回放已落库的文本。
@@ -133,3 +135,19 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 ## ADR-033 Worker 本地权限
 
 目录、主机和操作类型的额外限制由 Worker 进程执行。`--dir-allow` 是工作目录内的相对前缀，`--host-allow` 是浏览器主机，`--op-allow` 是 echo、read、list、write、shell、browser。留空表示不在原有工作目录、命令允许列表和网络检查之外再收窄。这些限制不是云端授权，云端仍不代跑 Worker 工具。
+
+## ADR-034 模型请求并发已执行
+
+模型请求并发上限默认 8，由共享信号量执行；`concurrency.model_requests_limit` 为 0 时配置校验拒绝启动。16 个 Run 同时请求、只有 8 个模型调用在途的压力测试覆盖了该上限。
+
+## ADR-035 Worker 心跳、凭据文件与取消
+
+Worker 客户端注册成功后启动独立心跳任务，默认每 15 秒发送 `Heartbeat`，`--heartbeat-interval-ms` 可调；服务端收到心跳后刷新 `workers.last_seen_at`，每秒的 `reconcile_workers` 在超过 `offline_timeout_seconds` 后把 Worker 标为 offline 并按既有规则处理在途任务。首次配对成功时，若指定 `--credential-file`，客户端把 `{worker_id, credential}` 原子写入该 JSON 文件（Unix 权限 0600，目录自动创建）；后续启动优先读取该文件并发空 `pairing_code`，不重复消费一次性配对码。服务端在取消 Run 或 Task 时把未完成 Worker Job 和对应工具调用标为 cancelled，通过连接通知下发 `JobCancel`，Worker 在执行任务期间同时读取入站帧并以 `JobCancelled` 确认；已取消任务的迟到结果或产物不会把取消改回失败，也不会打断连接。
+
+## ADR-036 调度步进与备份恢复完整性
+
+五段 cron 的单值步长（如 `1/5`）按标准从该值走到字段域上界。`tick_schedules` 逐条处理到期任务，单条失败记录后继续其余任务并在结束时返回首个错误。备份在任何写入前检查目标（非空目录拒绝覆盖、目录嵌套拒绝且不留目录），在同一父目录的 staging 目录完成 `VACUUM INTO`、产物复制和 manifest 后原子 rename 发布，失败清理 staging。恢复先验证 manifest 格式、文件数、字节数和产物目录，再复制；中途失败清理本次新建的 DB 与产物。
+
+## ADR-037 Docker 优先部署
+
+生产部署首选仓库根目录的 Dockerfile 与 docker-compose.yml：多阶段镜像同时构建 brain 和 worker 两个二进制，运行镜像非 root（uid 10001），brain 以 `/data` 卷保存数据库与产物，worker 通过 `network_mode: service:brain` 共享环回网络连接 gRPC（不需要对外暴露 50051 或 TLS），用独立卷 `/credentials` 持久化凭据文件、`/workspace` 保存工作目录。`PA_AUTH_PASSWORD` 由 compose 强制必填，配置默认启用认证；worker 镜像安装 Chromium 以支持浏览器工具。systemd 与 `deploy/install.sh` 保留为不使用 Docker 的可选方案。

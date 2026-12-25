@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -36,6 +36,87 @@ impl Limits {
             dir_allow: Vec::new(),
             host_allow: Vec::new(),
             op_allow: Vec::new(),
+        }
+    }
+}
+
+fn epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 首次配对后保存在 Worker 本地磁盘的长期身份。云端数据库只保存凭据哈希，
+/// 这是客户端侧唯一保存明文的位置，文件权限收紧到 0600。
+fn load_credentials(path: &Path) -> anyhow::Result<Option<(String, String)>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => anyhow::bail!("无法读取 Worker 凭据文件：{err}"),
+    };
+    let value: Value =
+        serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("Worker 凭据文件不是有效 JSON"))?;
+    let worker_id = value.get("worker_id").and_then(Value::as_str).unwrap_or("");
+    let credential = value
+        .get("credential")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if worker_id.trim().is_empty() || credential.trim().is_empty() {
+        anyhow::bail!("Worker 凭据文件缺少 worker_id 或 credential");
+    }
+    Ok(Some((
+        worker_id.trim().to_string(),
+        credential.trim().to_string(),
+    )))
+}
+
+fn save_credentials(path: &Path, worker_id: &str, credential: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    let body = serde_json::to_vec_pretty(&json!({
+        "worker_id": worker_id,
+        "credential": credential,
+    }))?;
+    std::fs::write(&temp, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    if let Err(err) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+async fn heartbeat_loop(tx: tokio::sync::mpsc::Sender<pb::WorkerFrame>, interval: Duration) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // 第一次 tick 立即完成；注册完成后的第一条心跳等一个周期再发。
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let frame = pb::WorkerFrame {
+            body: Some(pb::worker_frame::Body::Heartbeat(pb::Heartbeat {
+                sent_at_ms: epoch_ms(),
+            })),
+        };
+        if tx.send(frame).await.is_err() {
+            break;
         }
     }
 }
@@ -208,6 +289,26 @@ fn browser_executable(path: &str) -> PathBuf {
 }
 
 /// 启动浏览器并把 DOM 读回来。读到 `</html>` 或超过时限就返回，不等进程自己退出。
+#[cfg(unix)]
+fn configure_browser_process(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // 新会话里，后面可以把整组进程一起杀掉。包装脚本拉起的 cat 和 Chrome 不能留下来占着管道。
+    unsafe {
+        command.pre_exec(|| {
+            if raw_unix::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn configure_browser_process(_command: &mut std::process::Command) {
+    // Windows 没有 setsid/pre_exec；只终止直接子进程，不建立进程组。
+}
+
 fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, String> {
     let program = browser_executable(bin);
     let user_data = format!("--user-data-dir={}", profile.display());
@@ -229,17 +330,7 @@ fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, Strin
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
-    // 新会话里，后面可以把整组进程一起杀掉。包装脚本拉起的 cat 和 Chrome 不能留下来占着管道。
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        command.pre_exec(|| {
-            if raw_unix::setsid() == -1 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
+    configure_browser_process(&mut command);
     let mut child = command.spawn().map_err(|_| "无法启动浏览器".to_string())?;
     let mut stdout = child
         .stdout
@@ -304,10 +395,14 @@ fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, Strin
 
 /// 结束浏览器进程组，但调用方不用等它退出。临时目录在后台删。
 fn release_child(mut child: std::process::Child, profile: PathBuf) {
-    let pid = child.id() as i32;
-    unsafe {
-        let _ = raw_unix::kill(-pid, raw_unix::SIGKILL);
-        let _ = raw_unix::kill(pid, raw_unix::SIGKILL);
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        // SAFETY: pid 是本进程刚 spawn 的浏览器进程组 leader；kill 不持有任何 Rust 引用。
+        unsafe {
+            let _ = raw_unix::kill(-pid, raw_unix::SIGKILL);
+            let _ = raw_unix::kill(pid, raw_unix::SIGKILL);
+        }
     }
     let _ = child.kill();
     std::thread::spawn(move || {
@@ -322,6 +417,7 @@ fn release_child(mut child: std::process::Child, profile: PathBuf) {
     });
 }
 
+#[cfg(unix)]
 mod raw_unix {
     extern "C" {
         pub fn setsid() -> i32;
@@ -547,14 +643,29 @@ pub async fn run() -> anyhow::Result<()> {
     let mut allow_loopback = false;
     let mut tls_ca = None;
     let mut browser_bin = "google-chrome".to_string();
+    let mut credential_file: Option<PathBuf> = None;
+    let mut heartbeat_interval_ms: u64 = 15_000;
     let mut index = 0;
     while index < args.len() {
         let key = args[index].as_str();
         let value = args.get(index + 1).cloned();
         match key {
             "--brain" => brain = value.ok_or_else(|| anyhow::anyhow!("缺少 --brain"))?,
-            "--pairing" => pairing = value.ok_or_else(|| anyhow::anyhow!("缺少 --pairing"))?,
+            "--pairing" => pairing = value.unwrap_or_default(),
             "--root" => root = PathBuf::from(value.ok_or_else(|| anyhow::anyhow!("缺少 --root"))?),
+            "--credential-file" => {
+                credential_file = Some(PathBuf::from(
+                    value.ok_or_else(|| anyhow::anyhow!("缺少 --credential-file"))?,
+                ));
+            }
+            "--heartbeat-interval-ms" => {
+                let raw = value.ok_or_else(|| anyhow::anyhow!("缺少 --heartbeat-interval-ms"))?;
+                heartbeat_interval_ms = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| anyhow::anyhow!("--heartbeat-interval-ms 必须是正整数"))?;
+            }
             "--shell-allow" => {
                 shell_allow = split_csv(&value.unwrap_or_default());
             }
@@ -580,9 +691,26 @@ pub async fn run() -> anyhow::Result<()> {
         }
         index += 2;
     }
-    if brain.is_empty() || pairing.is_empty() || root.as_os_str().is_empty() {
-        anyhow::bail!("需要 --brain、--pairing 和 --root");
+    if brain.is_empty() || root.as_os_str().is_empty() {
+        anyhow::bail!("需要 --brain 和 --root");
     }
+    let saved = match credential_file.as_deref() {
+        Some(path) => load_credentials(path)?,
+        None => None,
+    };
+    let (saved_worker_id, saved_credential) = match saved {
+        Some((worker_id, credential)) => {
+            // 已有长期凭据时优先使用凭据；即使命令行仍带着旧的配对码，也不能再次消费。
+            pairing.clear();
+            (worker_id, credential)
+        }
+        None => {
+            if pairing.trim().is_empty() {
+                anyhow::bail!("需要 --pairing，或 --credential-file 中存在已保存的 Worker 凭据");
+            }
+            (String::new(), String::new())
+        }
+    };
     std::fs::create_dir_all(&root)?;
     let limits = Limits {
         root,
@@ -605,9 +733,7 @@ pub async fn run() -> anyhow::Result<()> {
     let channel = endpoint.connect().await?;
     use pb::worker_frame::Body;
     use pb::worker_service_client::WorkerServiceClient;
-    use pb::{
-        server_frame, ArtifactUpload, Hello, JobAccepted, JobResult, JobStarted, WorkerFrame,
-    };
+    use pb::{server_frame, Hello, WorkerFrame};
     use tokio_stream::wrappers::ReceiverStream;
 
     let mut client = WorkerServiceClient::new(channel);
@@ -616,8 +742,8 @@ pub async fn run() -> anyhow::Result<()> {
     let hello = WorkerFrame {
         body: Some(Body::Hello(Hello {
             pairing_code: pairing,
-            worker_id: String::new(),
-            credential: String::new(),
+            worker_id: saved_worker_id,
+            credential: saved_credential,
             name: "local".into(),
             platform: std::env::consts::OS.into(),
             version: "0.1.0".into(),
@@ -637,76 +763,133 @@ pub async fn run() -> anyhow::Result<()> {
         .message()
         .await?
         .ok_or_else(|| anyhow::anyhow!("连接已关闭"))?;
-    if !matches!(ack.body, Some(server_frame::Body::RegisterAck(_))) {
+    let Some(server_frame::Body::RegisterAck(register)) = ack.body else {
         anyhow::bail!("注册没有成功");
+    };
+    if let Some(path) = credential_file.as_deref() {
+        if !register.worker_id.trim().is_empty() && !register.credential.is_empty() {
+            save_credentials(path, register.worker_id.trim(), &register.credential)?;
+        }
     }
-    while let Some(frame) = inbound.message().await? {
-        let Some(server_frame::Body::JobDispatch(job)) = frame.body else {
-            continue;
-        };
-        tx.send(WorkerFrame {
-            body: Some(Body::JobAccepted(JobAccepted {
-                job_id: job.job_id.clone(),
-            })),
-        })
-        .await?;
-        tx.send(WorkerFrame {
-            body: Some(Body::JobStarted(JobStarted {
-                job_id: job.job_id.clone(),
-            })),
-        })
-        .await?;
-        let limit = Duration::from_millis(u64::try_from(job.timeout_ms).unwrap_or(20_000).max(1));
-        let executed =
-            tokio::time::timeout(limit, execute(&job.tool_name, &job.arguments_json, &limits))
-                .await;
-        match executed {
-            Ok(Ok(result)) => {
-                if job.tool_name == "local_fs" {
-                    if let Some(content) = result.get("content").and_then(Value::as_str) {
-                        tx.send(WorkerFrame {
-                            body: Some(Body::ArtifactUpload(ArtifactUpload {
-                                job_id: job.job_id.clone(),
-                                filename: "read.txt".into(),
-                                mime_type: "text/plain".into(),
-                                content: content.as_bytes().to_vec(),
-                            })),
-                        })
-                        .await?;
-                    }
+    let heartbeat = tokio::spawn(heartbeat_loop(
+        tx.clone(),
+        Duration::from_millis(heartbeat_interval_ms.max(1)),
+    ));
+    let client_result: anyhow::Result<()> = async {
+        loop {
+            let frame = inbound
+                .message()
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("连接已关闭"))?;
+            match frame.body {
+                Some(server_frame::Body::Error(error)) => {
+                    anyhow::bail!("云端错误：{}", error.message);
                 }
-                tx.send(WorkerFrame {
-                    body: Some(Body::JobResult(JobResult {
-                        job_id: job.job_id,
-                        result_json: result.to_string(),
-                    })),
-                })
-                .await?;
+                Some(server_frame::Body::JobDispatch(job)) => {
+                    run_dispatched_job(&job, &mut inbound, &tx, &limits).await?;
+                }
+                // 空闲时收到已失效任务的取消通知，无需回应；执行中的取消在 run_dispatched_job 里处理。
+                _ => {}
             }
-            Ok(Err(message)) => {
-                tx.send(WorkerFrame {
-                    body: Some(Body::JobFailed(pb::JobFailed {
-                        job_id: job.job_id,
-                        message,
-                    })),
-                })
-                .await?;
+        }
+    }
+    .await;
+    heartbeat.abort();
+    client_result
+}
+
+async fn run_dispatched_job(
+    job: &pb::JobDispatch,
+    inbound: &mut tonic::Streaming<pb::ServerFrame>,
+    tx: &tokio::sync::mpsc::Sender<pb::WorkerFrame>,
+    limits: &Limits,
+) -> anyhow::Result<()> {
+    use pb::worker_frame::Body;
+    use pb::{server_frame, ArtifactUpload, JobAccepted, JobResult, JobStarted, WorkerFrame};
+
+    tx.send(WorkerFrame {
+        body: Some(Body::JobAccepted(JobAccepted {
+            job_id: job.job_id.clone(),
+        })),
+    })
+    .await?;
+    tx.send(WorkerFrame {
+        body: Some(Body::JobStarted(JobStarted {
+            job_id: job.job_id.clone(),
+        })),
+    })
+    .await?;
+    let limit = Duration::from_millis(u64::try_from(job.timeout_ms).unwrap_or(20_000).max(1));
+    let execution = execute(&job.tool_name, &job.arguments_json, limits);
+    tokio::pin!(execution);
+    let deadline = tokio::time::sleep(limit);
+    tokio::pin!(deadline);
+    let executed: Result<Value, String> = loop {
+        tokio::select! {
+            biased;
+            incoming = inbound.message() => {
+                match incoming {
+                    Ok(Some(frame)) => match frame.body {
+                        Some(server_frame::Body::JobCancel(cancel)) if cancel.job_id == job.job_id => {
+                            tx.send(WorkerFrame {
+                                body: Some(Body::JobCancelled(pb::JobCancelled {
+                                    job_id: job.job_id.clone(),
+                                })),
+                            })
+                            .await?;
+                            return Ok(());
+                        }
+                        Some(server_frame::Body::Error(error)) => {
+                            anyhow::bail!("云端错误：{}", error.message);
+                        }
+                        // HeartbeatAck 等帧在任务执行期间也要持续读取，不能堵住通道。
+                        _ => {}
+                    },
+                    Ok(None) => anyhow::bail!("连接已关闭"),
+                    Err(status) => anyhow::bail!("读取云端消息失败：{status}"),
+                }
             }
-            Err(_) => {
-                tx.send(WorkerFrame {
-                    body: Some(Body::JobFailed(pb::JobFailed {
-                        job_id: job.job_id,
-                        message: "工具超时".into(),
-                    })),
-                })
-                .await?;
+            _ = &mut deadline => break Err("工具超时".to_string()),
+            outcome = &mut execution => break outcome,
+        }
+    };
+    match executed {
+        Ok(result) => {
+            if job.tool_name == "local_fs" {
+                if let Some(content) = result.get("content").and_then(Value::as_str) {
+                    tx.send(WorkerFrame {
+                        body: Some(Body::ArtifactUpload(ArtifactUpload {
+                            job_id: job.job_id.clone(),
+                            filename: "read.txt".into(),
+                            mime_type: "text/plain".into(),
+                            content: content.as_bytes().to_vec(),
+                        })),
+                    })
+                    .await?;
+                }
             }
+            tx.send(WorkerFrame {
+                body: Some(Body::JobResult(JobResult {
+                    job_id: job.job_id.clone(),
+                    result_json: result.to_string(),
+                })),
+            })
+            .await?;
+        }
+        Err(message) => {
+            tx.send(WorkerFrame {
+                body: Some(Body::JobFailed(pb::JobFailed {
+                    job_id: job.job_id.clone(),
+                    message,
+                })),
+            })
+            .await?;
         }
     }
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -855,5 +1038,52 @@ mod tests {
         );
         assert!(page["text"].as_str().unwrap().contains("page-marker"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn heartbeat_loop_sends_periodic_heartbeats() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(heartbeat_loop(tx, Duration::from_millis(15)));
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                .await
+                .expect("heartbeat timeout")
+                .expect("channel closed");
+            match frame.body {
+                Some(pb::worker_frame::Body::Heartbeat(heartbeat)) => {
+                    assert!(heartbeat.sent_at_ms > 0);
+                }
+                other => panic!("expected heartbeat, got {other:?}"),
+            }
+        }
+        task.abort();
+    }
+
+    #[test]
+    fn credential_file_round_trips_and_is_private_on_unix() {
+        let root = std::env::temp_dir().join(format!(
+            "pa-worker-credentials-{}-{}",
+            std::process::id(),
+            epoch_ms()
+        ));
+        let path = root.join("nested").join("credential.json");
+        assert!(load_credentials(&path).unwrap().is_none());
+        save_credentials(&path, "worker-1", "secret-value").unwrap();
+        assert_eq!(
+            load_credentials(&path).unwrap(),
+            Some(("worker-1".into(), "secret-value".into()))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }
