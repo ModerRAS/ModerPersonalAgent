@@ -183,3 +183,7 @@ Worker ArtifactUpload 改为元数据/分块/完成三段式，大输出、DOM�
 ## ADR-045 Agent 间直接消息改为双方对话条目（Grok Bot 模型）
 
 取代 ADR-038/039/040 中关于 `agent-mailboxes`、`agent_messages` 投递表和消息内容哈希/条目引用的设计。参考 Grok Bot：`SendToAgent` 是一个工具调用，参数含 `tool_call_id`、目标 Agent、消息、投递方式等；发送方记录 `sent_agent_message(recipient, text)`，接收方记录 `received_agent_message(sender, text)`，工具结果直接返回送达、重复、目标不存在、禁止、不可达或无效目标；消息是对话记录的一等条目，不是单独信箱。我们的实现：`send_agent_message`/`delegate` 直接在发送方 Thread JSONL 追加发送条目、在目标 Thread JSONL 追加接收条目并触发/排队接收 Run；双方各自保存正文，不用 mailbox JSONL，不用共享哈希引用，不建通用 `agent_messages` 表。删除正文结构化 payload 的二级存储；直接消息投递结果作为源工具调用结果保存，幂等以源工具调用 ID/幂等键为准，重复调用不追加、不重复触发。委派 HTTP 接口若需按幂等键返回原记录，只保留最小控制字段的委派记录。接收 Thread 已有活跃 Run 时把接收 Run 置 pending 排队，仍保持同一 Thread 同时最多一个活跃 Run。
+
+## ADR-046 运行时采用 Thread Actor 与 Mailbox
+
+执行模型正式采用 actor：每个 Thread 一个 actor，独占该 Thread 的 JSONL、活跃 Run 和待处理状态；Agent 是身份，可拥有多个 Thread actor。用户消息、Agent 消息/委派、任务步骤、事件、审批、模型流式结果、Worker 结果、调度唤醒、取消与恢复全部作为信封进入目标 actor 的 mailbox，统一串行处理，外部系统只发消息不直接改状态。actor 在等待模型/Worker/HTTP 时只启动任务，不阻塞 mailbox，任务结果再以信封回来，因此取消和新消息可随时处理。Mailbox 是执行队列：接收的 Agent 消息直接追加到目标 Thread JSONL 的 `received_agent_message` 并创建 pending Run；内存 mailbox 可重建，不设独立 mailbox 文件或消息表。`DeliverAgentMessage` 由发送方 actor 发给目标 actor，目标 actor 落盘接收条目、排队 Run 后回执，因而目标忙碌时仍能投递并保证同一 Thread 单活跃 Run。

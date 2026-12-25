@@ -87,6 +87,15 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 - **Docker 与 systemd 都是一等部署方式。** 不把 systemd 降级成“不推荐的后备”。
 - **所有已宣称且设计成立的能力都要验收。** 包括备份恢复、安装脚本、Worker 工具、管理 API/UI；不能用“未实现”掩盖文档已经承诺的行为。
 
+### 1.1 运行时模型：Thread Actor + Mailbox
+
+- **执行单元是 Thread Actor**：一个 Thread 对应一个 actor，独占该 Thread 的 JSONL 写入、当前活跃 Run、待处理命令和等待状态。Agent 是逻辑身份，可以拥有多个 Thread Actor；每个 actor 独立串行，互不共享可变状态。这样既满足同一 Thread 同时最多一个活跃 Run，也允许不同 Thread 并行。
+- **所有输入统一作为信封进入 actor 的 mailbox**：用户消息、Agent 直接消息/委派指令、任务步骤、事件、审批决定、模型流式增量/完成、Worker Job 结果、调度唤醒、取消、恢复命令，都通过消息投递。HTTP 路由、调度器、Worker 连接和 Agent 工具都只发消息，不直接改另一个 Thread 的状态或日志。
+- **actor 一次处理一个信封，但不等网络请求**：actor 处理消息时只做短状态转换/日志追加/数据库短事务；模型调用、Worker 调用、HTTP 投递等长操作作为任务在 actor 外执行，结果再作为 mailbox 信封送回。因此 actor 在 Run 等待模型或 Worker 时仍能立即处理 `Cancel`、新到消息和心跳控制，不会卡住整个邮箱。
+- **Mailbox 是执行队列，不是第二份消息历史**：信封被 actor 接收后，需要持久化的消息直接追加到接收方 Thread JSONL，待执行 Run 写 SQLite pending 状态；内存 mailbox 只是唤醒/命令通道。进程崩溃后从 JSONL 与 pending Run/恢复意图重建邮箱，不丢消息；**不创建单独的 mailbox JSONL、Redis 队列、`agent_messages` 表或消息内容表**。
+- actor 收到 `DeliverAgentMessage` 信封时，先把 `received_agent_message` 追加到目标 Thread JSONL，再创建/排队目标 Run 并回执发送方的工具调用；无论目标当前是否在跑其他 Run，投递都能被接收和持久化。取消信封直接作用于当前活跃 Run 的取消令牌和 Worker Job；等待队列中的 Run 按 FIFO 顺序逐个处理。
+- 所有日志追加仍经过该 Thread actor（或 actor 委托给单写者的 transcript writer）串行执行；没有跨 actor 直接写文件或共享锁状态。启动时每个 Thread actor 重放未完成恢复意图、挂起 Run，再开始接收 mailbox 消息。
+
 ## 2. 数据布局
 
 `data_dir`（默认见配置）下分四类：
@@ -123,6 +132,7 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 - 采用 Grok Bot 的模型：**Agent 直接发消息就是双方对话记录里的一等消息条目，不是独立信箱、不是跨文件引用，也不建通用 `agent_messages` 表。** Grok Bot 的 `SendToAgent` 工具参数是 `tool_call_id`、目标 Agent、消息、投递方式和可选的标题/模型/追踪任务；发送方记录 `sent_agent_message(recipient, text)`，接收方记录 `received_agent_message(sender, text)`，工具结果直接返回投递状态（送达、重复、目标不存在、禁止、不可达、无效目标）。
 - 本系统的 `send_agent_message` / `delegate` 是云端工具：发送方当前 Thread JSONL 追加 `sent_agent_message` 条目，写明目标 Agent/目标 Thread/发送方 Run、`tool_call_id`/幂等键、正文与附件引用；同时在接收方目标 Thread JSONL 直接追加 `received_agent_message` 条目，保存发送方身份、正文和来源 `tool_call_id`。两侧各自在自己的 JSONL 中保存正文，不再用 mailbox 文件、内容哈希或 `thread_entry_id` 把接收条目指回首条目。
+- 发送动作是向目标 Thread Actor 发送 `DeliverAgentMessage` 信封（若目标是新建委派 Thread，则由 Agent 路由器创建 Thread Actor 后投递）；目标 actor 在 mailbox 中串行处理该信封，追加接收条目、落 pending Run 并返回投递回执。发送方等待回执并把结果写为工具结果；重复的 `tool_call_id` 直接返回之前的回执。
 - 接收条目是接收方的正常对话输入：触发一个 `trigger_type=agent`、`fork_type=delegation`（委派）或直接消息 Run，并进入它的上下文。目标 Thread 已有活跃 Run 时，先把接收条目写入 JSONL，再创建 `pending` Run 排队，等该 Thread 空闲后按顺序执行；同一 Thread 仍最多一个活跃 Run。
 - 直接消息和委派的可见性：发送方看到自己的发送条目与工具结果；接收方只看到收到的这条消息和它自己的对话，不获得发送方或其他 Thread 的历史；委派只把目标的最终助手回复作为工具结果交还发起方（同时保留在目标 Thread 中）。
 - 投递结果作为发送方工具调用结果，状态集合至少包括 `delivered`（附目标 Thread/Run）、`duplicate`、`target_not_found`、`forbidden`、`invalid_target`、`unreachable`。`tool_call_id`/幂等键稳定，重复调用直接返回原结果，不再追加条目、不再触发目标 Run；并发投递/写入由目标 Thread 单写者串行化。
