@@ -269,8 +269,8 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 - 无法在超时内确认进程全部消失时，Worker 返回取消失败/unknown，不发送成功取消；错误中说明未能确认的对象。
 - Worker 自身崩溃后不能留下孤儿任务进程：Windows Job Object 设置 KILL_ON_JOB_CLOSE；Linux 容器退出由 PID 命名空间清理，原生 systemd 使用 `KillMode=control-group`；同时 Worker 在启动时读取持久化的活跃 Job/PGID 记录，校验启动时间后清理上次崩溃遗留的同组进程，再接受新任务。
 - 调用方中断、连接断开、Worker 收到关闭信号以及正常 Job 结束都执行同样的 JobScope 收尾，不只限 JobCancel。
-- 本地工具统一在 JobScope 中执行：`local_fs`/`local_fs_write` 根目录限制（解析符号链接/Windows junction/重新解析点，拒绝路径逃逸）、`local_shell` 只从配置的命令名白名单选择可执行文件并直接传参数数组，不经过 shell 解释器；支持显式 `*` 白名单满足不限制功能的需求，但默认安全白名单为空或由部署模板明确配置常用安装命令；`local_browser` 不要求镜像预装浏览器，按配置路径/可发现路径启动，缺失时返回可操作错误。浏览器 profile、下载和工具安装缓存放持久化 workspace/home。
-- `local_browser` 的可执行文件每次调用时按配置解析（PATH、workspace 内相对路径或持久化浏览器目录），因此 Agent 在运行期间把浏览器安装到持久目录后下一次调用即可找到，不需要重启 Worker；仍可通过配置固定到具体版本。
+- 本地工具统一在 JobScope 中执行：`local_fs`/`local_fs_write` 根目录限制（解析符号链接/Windows junction/重新解析点，拒绝路径逃逸）、`local_shell` 只从配置的命令名白名单选择可执行文件并直接传参数数组，不经过 shell 解释器；支持显式 `*` 白名单满足不限制功能的需求，但默认安全白名单为空或由部署模板明确配置常用安装命令；`local_browser` 不要求镜像预装浏览器，只按 Worker 配置里明确给出的浏览器可执行文件路径启动，文件不存在或不可执行就返回错误。浏览器 profile、下载和工具安装缓存放持久化 workspace/home。
+- `local_browser` 不做 PATH/workspace 自动探测、不监听安装事件、不热更新配置。Agent 自行安装浏览器只是普通文件安装（通过允许的 shell 装进持久目录，或由部署者构建派生镜像）；要让它作为 `local_browser` 执行器，部署者需在 `worker.toml` 配置该路径并重启/重新加载 Worker。Agent 若只是要在已安装浏览器里执行脚本，也可通过被允许的 shell/脚本工具直接操作，不需要专门的浏览器发现机制。
 - stdout/stderr、DOM、文件读取结果超过内联上限时自动写对象/artifact 并在结果中引用；不得把整个大输出塞进 gRPC 单帧或 SQLite。
 
 ### 3.7 工具与批准
