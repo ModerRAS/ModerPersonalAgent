@@ -97,6 +97,7 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 - 所有日志追加仍经过该 Thread actor（或 actor 委托给单写者的 transcript writer）串行执行；没有跨 actor 直接写文件或共享锁状态。启动时每个 Thread actor 重放未完成恢复意图、挂起 Run，再开始接收 mailbox 消息。
 - **Mailbox 不承载逐 token 流式数据**：模型流式任务把增量直接送入 SSE/订阅者并有节流地写 staging 文件，Actor 只接收开始、完成、失败/取消等生命周期信封，避免 mailbox 被 token 风暴淹没或重复占用内存。取消通过取消令牌直接打断流式任务，最终由 Actor 收口。
 - 外部命令（用户消息、取消、审批决定、投递消息）只有在 Actor 已把对应状态/条目持久化后才向调用方确认；Worker 的结果、产物提交等改变控制状态的事件也先经持久化确认。内存 mailbox 中尚未确认的短暂信封在进程崩溃后由控制表、pending Run 或恢复意图重建，不承诺未落盘的内存命令存活。
+- **Actor 是懒加载的工作集，不是常驻线程**：没有活跃 Run 且 mailbox 已排空的空闲 Thread Actor 可以从内存卸载，下次请求时从 JSONL + SQLite 状态重建；有活跃 Run、staging 流或待处理队列的 Actor 保持在内存。这样大量历史 Thread 不会各占一个常驻 Tokio task/上下文缓存，满足单进程内存目标。
 
 ## 2. 数据布局
 
@@ -137,6 +138,7 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 - 两种工具的 Thread 落点固定：`delegate` 按需求 10 每次为任务新建目标私有 Thread，并把最终助手回复作为工具结果交还发起方；`send_agent_message` 投递到目标 Agent 专属的 `agent_inbox` Thread（每个 Agent 懒创建一个，`owner_agent_id` 是该 Agent，`metadata_json.purpose=agent_inbox`），用于长期、多轮、异步的直接交流。`send_agent_message` 的结果只表示已投递入目标档案；目标回复时同样调用 `send_agent_message` 回到发送方的对应 Thread，不自动把目标所有助手文本都回灌给发送方。
 - 发送动作是向目标 Thread Actor 发送 `DeliverAgentMessage` 信封（若目标是新建委派 Thread，则由 Agent 路由器创建 Thread Actor 后投递）；目标 actor 在 mailbox 中串行处理该信封，追加接收条目、落 pending Run 并返回投递回执。发送方等待回执并把结果写为工具结果；重复的 `tool_call_id` 直接返回之前的回执。
 - 接收条目是接收方的正常对话输入：触发一个 `trigger_type=agent`、`fork_type=delegation`（委派）或直接消息 Run，并进入它的上下文。目标 Thread 已有活跃 Run 时，先把接收条目写入 JSONL，再创建 `pending` Run 排队，等该 Thread 空闲后按顺序执行；同一 Thread 仍最多一个活跃 Run。
+- 直接 Agent 消息、委派指令和外部事件都属于外部不可信输入：只能作为接收方上下文中的非系统来源（记录到快照的 `untrusted_sources`），不能提升成 system prompt 或绕过本地审批/权限；接收方模型不能因为消息发送者是另一个 Agent 就获得发送方的记忆、工具权限或私有 Thread 访问权。
 - 直接消息和委派的可见性：发送方看到自己的发送条目与工具结果；接收方只看到收到的这条消息和它自己的对话，不获得发送方或其他 Thread 的历史；委派只把目标的最终助手回复作为工具结果交还发起方（同时保留在目标 Thread 中）。
 - 投递结果作为发送方工具调用结果，状态集合至少包括 `delivered`（附目标 Thread/Run）、`duplicate`、`target_not_found`、`forbidden`、`invalid_target`、`unreachable`。`tool_call_id`/幂等键稳定，重复调用直接返回原结果，不再追加条目、不再触发目标 Run；并发投递/写入由目标 Thread 单写者串行化。
 - 删除 SQLite 的通用 `agent_messages` 表。委派 API 需要按幂等键返回原记录时，只保留仅含控制字段的委派记录（发送/目标 Agent、目标 Thread/Run、来源 Run、幂等键、状态、时间），正文仍在双方 JSONL；重复消息与投递结果不保存第二份正文。

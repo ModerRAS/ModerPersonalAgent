@@ -194,3 +194,5 @@ Worker ArtifactUpload 改为元数据/分块/完成三段式，大输出、DOM�
 2. 逐 token 的模型增量不进入 mailbox；流任务直接推 SSE、节流写 staging 文件，Actor 只接收开始/完成/失败/取消等生命周期消息。客户端断开不取消 Run。
 3. `delegate` 按需求 10 为每次任务新建私有 Thread，只把最终助手回复返回；`send_agent_message` 投递到目标 Agent 懒创建的 `agent_inbox` Thread，异步多轮交流，目标回复需通过自己的发送工具回到发送方，不自动回灌全部助手输出。
 4. `local_browser` 可执行路径每次调用时解析，允许 Agent 在持久化目录安装浏览器后立即使用；外部命令只有 Actor 持久化状态后才对调用方确认。
+5. 空闲 Thread Actor 在没有活跃 Run、staging 和待处理队列时按 LRU/TTL 卸载，从 JSONL 与 SQLite 懒重建，避免每 Thread 常驻任务和内存。
+6. 收到或发送的 Agent 消息都是不可信外部内容，只进入接收方普通上下文并记录 `untrusted_sources`，不能提升为系统提示或携带发送方的权限/记忆/私有 Thread。
