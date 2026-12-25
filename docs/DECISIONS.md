@@ -179,3 +179,7 @@ Worker 客户端注册成功后启动独立心跳任务，默认每 15 秒发送
 ## ADR-044 协议大载荷与 API/安全收口
 
 Worker ArtifactUpload 改为元数据/分块/完成三段式，大输出、DOM、stdout 超限自动落 artifact 并引用，不把大正文塞进单帧 gRPC 或 SQLite JobResult。Brain API 所有失败请求（包括框架级 JSON/Content-Type/body 超限/404/405/422/500）统一返回带稳定 code 的 JSON 错误体；Webhook HMAC 强制 `sha256=` 前缀；health/ready 公开，管理 API 保持登录与 CSRF。具体实施按 `specs/personal-agent/design.md` 的 V2 目标和验收矩阵执行。
+
+## ADR-045 Agent 间直接消息改为双方对话条目（Grok Bot 模型）
+
+取代 ADR-038/039/040 中关于 `agent-mailboxes`、`agent_messages` 投递表和消息内容哈希/条目引用的设计。参考 Grok Bot：`SendToAgent` 是一个工具调用，参数含 `tool_call_id`、目标 Agent、消息、投递方式等；发送方记录 `sent_agent_message(recipient, text)`，接收方记录 `received_agent_message(sender, text)`，工具结果直接返回送达、重复、目标不存在、禁止、不可达或无效目标；消息是对话记录的一等条目，不是单独信箱。我们的实现：`send_agent_message`/`delegate` 直接在发送方 Thread JSONL 追加发送条目、在目标 Thread JSONL 追加接收条目并触发/排队接收 Run；双方各自保存正文，不用 mailbox JSONL，不用共享哈希引用，不建通用 `agent_messages` 表。删除正文结构化 payload 的二级存储；直接消息投递结果作为源工具调用结果保存，幂等以源工具调用 ID/幂等键为准，重复调用不追加、不重复触发。委派 HTTP 接口若需按幂等键返回原记录，只保留最小控制字段的委派记录。接收 Thread 已有活跃 Run 时把接收 Run 置 pending 排队，仍保持同一 Thread 同时最多一个活跃 Run。

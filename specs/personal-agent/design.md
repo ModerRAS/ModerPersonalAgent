@@ -95,7 +95,6 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 | --- | --- | --- |
 | 控制面数据库 | `data_dir/agent.db`（SQLite WAL） | 控制状态/关系/索引 |
 | Thread 历史 | `data_dir/threads/<thread_id>.jsonl` | 该 Thread 的消息历史 |
-| Agent 间消息 | `data_dir/agent-mailboxes/<agent_id>.jsonl` | 发出的 Agent 消息正文 |
 | 大对象/产物 | `data_dir/objects/<hash前2位>/<sha256>` | 二进制、原文、附件、快照清单等 |
 | 运行中暂存 | `data_dir/staging/<run_id>.jsonl` | 流式输出的未定稿增量，不是历史 |
 
@@ -106,7 +105,7 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 - 一个 Thread 一个文件，UTF-8，每行一个完整 JSON 对象，以 `\n` 结尾。首行固定为 `header`：`version`、`thread_id`、`owner_agent_id`、`created_at`。
 - 每条条目至少有 `type`、`id`、`parent_id`、`timestamp`；消息条目另有递增的 `seq`（用于列表分页）、`run_id`、`role`、`message_type`、`source_type/source_id`、`status` 和 `content`。
 - `content` 是有序 part 数组，支持 text、json、artifact_ref；二进制永远只引用 `artifact_id`，不写 base64。
-- 消息 `message_type` 保留现有语义：`user`、`assistant`、`system`、`tool_call`、`tool_result`、`agent_message`、`context_injection`、`event`、`approval`、`reflection`。
+- 消息 `message_type` 包含：`user`、`assistant`、`system`、`tool_call`、`tool_result`、`sent_agent_message`、`received_agent_message`、`context_injection`、`event`、`approval`、`reflection`。
 - `id/parent_id` 形成树：正常对话是线性链，Sibling 分支可以以后追加；压缩、分支摘要、编辑上下文都用新条目表示，旧条目永不改写或删除。
 - 已提交条目只追加、不 UPDATE、不 DELETE。文件尾部若因崩溃留下没有换行的半行或无法解析的最后一行，恢复时截断到最后一条完整条目；中间完整行损坏则报告档案损坏，不静默跳过。
 - 在线读取/搜索只消费到读取开始时的最后一个换行符为止；追加中的尾部半行不等于已提交消息。新文件先写 header 并 fsync，再提交 SQLite thread；启动恢复清理/接管无对应 thread 的空文件，缺少 header 的非法文件报错。
@@ -122,10 +121,12 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 ### 2.2 Agent 间消息
 
-- 正文写入发送方 Agent 的 mailbox JSONL，每条 `agent_message` 条目保存 `id`、`sender_agent_id`、`receiver_agent_id`、相关 Run、类型、正文和结构化 payload，以及可选的 artifact 引用。
-- 接收方 Thread 追加一条 `message_type=agent_message` 的引用条目，包含 `agent_message_id`、来源 mailbox 条目 ID、SHA-256 和字节数；上下文构建和 API 读取时按引用解析正文，不复制大正文。
-- SQLite `agent_messages` 只保存投递/幂等控制字段：`id`、发送者、接收者、相关 Run、类型、`correlation_id`、`reply_to_message_id`、`idempotency_key`、`status`、时间戳、`mailbox_entry_id`、`content_hash`、`content_bytes`、可选 `thread_entry_id`。不保存 `content`、`payload_json`、`subject` 正文。
-- 幂等唯一约束按原 ADR-0004 为 `(sender_agent_id, idempotency_key)`，可空键使用 partial unique index。
+- 采用 Grok Bot 的模型：**Agent 直接发消息就是双方对话记录里的一等消息条目，不是独立信箱、不是跨文件引用，也不建通用 `agent_messages` 表。** Grok Bot 的 `SendToAgent` 工具参数是 `tool_call_id`、目标 Agent、消息、投递方式和可选的标题/模型/追踪任务；发送方记录 `sent_agent_message(recipient, text)`，接收方记录 `received_agent_message(sender, text)`，工具结果直接返回投递状态（送达、重复、目标不存在、禁止、不可达、无效目标）。
+- 本系统的 `send_agent_message` / `delegate` 是云端工具：发送方当前 Thread JSONL 追加 `sent_agent_message` 条目，写明目标 Agent/目标 Thread/发送方 Run、`tool_call_id`/幂等键、正文与附件引用；同时在接收方目标 Thread JSONL 直接追加 `received_agent_message` 条目，保存发送方身份、正文和来源 `tool_call_id`。两侧各自在自己的 JSONL 中保存正文，不再用 mailbox 文件、内容哈希或 `thread_entry_id` 把接收条目指回首条目。
+- 接收条目是接收方的正常对话输入：触发一个 `trigger_type=agent`、`fork_type=delegation`（委派）或直接消息 Run，并进入它的上下文。目标 Thread 已有活跃 Run 时，先把接收条目写入 JSONL，再创建 `pending` Run 排队，等该 Thread 空闲后按顺序执行；同一 Thread 仍最多一个活跃 Run。
+- 直接消息和委派的可见性：发送方看到自己的发送条目与工具结果；接收方只看到收到的这条消息和它自己的对话，不获得发送方或其他 Thread 的历史；委派只把目标的最终助手回复作为工具结果交还发起方（同时保留在目标 Thread 中）。
+- 投递结果作为发送方工具调用结果，状态集合至少包括 `delivered`（附目标 Thread/Run）、`duplicate`、`target_not_found`、`forbidden`、`invalid_target`、`unreachable`。`tool_call_id`/幂等键稳定，重复调用直接返回原结果，不再追加条目、不再触发目标 Run；并发投递/写入由目标 Thread 单写者串行化。
+- 删除 SQLite 的通用 `agent_messages` 表。委派 API 需要按幂等键返回原记录时，只保留仅含控制字段的委派记录（发送/目标 Agent、目标 Thread/Run、来源 Run、幂等键、状态、时间），正文仍在双方 JSONL；重复消息与投递结果不保存第二份正文。
 
 ### 2.3 其他大对象
 
@@ -146,7 +147,7 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 | --- | --- |
 | `objects`（新增） | 内部大对象元数据，见 §2.3 |
 | `threads` | 仅元数据；`metadata_json` 有界（≤16 KiB）；消息通过 JSONL 文件关联 |
-| `agent_messages` | 仅投递/幂等控制字段和 mailbox/thread 条目引用，详见 §2.2 |
+| Agent 间消息 | 不建 `agent_messages` 表；直接消息是双方 Thread JSONL 中的 `sent_agent_message` / `received_agent_message` 条目，详见 §2.2；委派控制只保留最小幂等记录 |
 | `memories` / `memory_grants` | 归属、状态、授权；不变 |
 | `memory_versions` | 删除 `content`；增加 `content_object_hash`（外键 objects）、`content_bytes`；保留版本、哈希、来源、置信度、有界 metadata；不可改写触发器保留 |
 | `context_snapshots` | 删除 `context_manifest_json`；增加 `manifest_object_hash`、`manifest_bytes`；保留 prompt_hash、content_hash、token_count、模型参数（有界）和可选 rendered_context_artifact_id；条目 ID 与哈希清单位于 manifest 对象 |
@@ -165,7 +166,7 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 ### 2.5 幂等索引纠正
 
-按原 ADR-0004 修改：`tasks` 唯一约束为 `(created_by_agent_id, idempotency_key)`；`tool_calls` 为 `(agent_run_id, idempotency_key)`；`agent_messages` 为 `(sender_agent_id, idempotency_key)`；`worker_jobs` 保持全局；`events` 为 `(source_name, external_event_id)`；其余组合唯一约束不变。所有可空键都是 `WHERE idempotency_key IS NOT NULL` 的 partial unique index。
+按原 ADR-0004 修改：`tasks` 唯一约束为 `(created_by_agent_id, idempotency_key)`；`tool_calls` 为 `(agent_run_id, idempotency_key)`；`worker_jobs` 保持全局；`events` 为 `(source_name, external_event_id)`；其余组合唯一约束不变。所有可空键都是 `WHERE idempotency_key IS NOT NULL` 的 partial unique index。直接 Agent 消息的幂等以源工具调用 ID/幂等键为准；委派的 HTTP 控制记录如有幂等键，使用其最小委派表的唯一约束。
 
 ### 2.6 JSONL 与 SQLite 的一致性
 
@@ -189,7 +190,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 ### 2.8 搜索
 
 - 彻底移除 FTS5 表、触发器和 SQL MATCH 查询。
-- 搜索实现为流式文件扫描：按当前操作者/Agent 的可见范围选择 Thread JSONL、mailbox 和允许访问的记忆对象文件，逐行解析 JSON，对文本字段做大小写不敏感的 Unicode 字面子串匹配。
+- 搜索实现为流式文件扫描：按当前操作者/Agent 的可见范围选择 Thread JSONL 和允许访问的记忆对象文件，逐行解析 JSON，对文本字段做大小写不敏感的 Unicode 字面子串匹配。
 - 支持中文和 1–2 字符短词；不依赖 trigram；可支持多个关键词 AND。返回条目 ID、Thread/Agent、时间、命中片段和有限上下文；默认上限 20、最大 100。
 - 权限过滤必须在选择文件时完成，不能先扫描全部再裁剪结果；不暴露私有 Thread、未授权记忆或内部对象。
 - 不建持久搜索索引；如以后性能需要，可选用外部 ripgrep 加速，但只能扫描允许的文件并保持同样语义，不把全文复制回 SQLite。
@@ -311,7 +312,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 2. **流式增量与正式日志分离：** SSE 实时推送不要求逐字符写盘；只有暂存文件持久化增量。客户端断开不会自动丢 Run，Run 继续或按取消语义收尾；重启后暂存转成带部分正文的终态消息。
 3. **在线读取一致性：** 读 Thread 时只读取到有换行的完整条目；API 分页用 `after_seq`/限制条数，列表/搜索不全量载入整个文件；业务读到的最后一条未提交尾行不算消息。
 4. **Thread 创建与文件恢复：** 新建 Thread 先原子创建带 header 的 JSONL 并 fsync，再提交 threads 行；失败清理。启动时清理无主空文件，发现 DB 有 Thread 而文件丢失/header 损坏报告完整性错误，不静默显示空历史。
-5. **写意图表的生命周期：** `log_intents` 只存控制字段，不含正文；确认后立即删除，未完成意图在启动恢复处理并删除；恢复不依赖进程内状态。所有 JSONL 追加（Thread、mailbox）都走同一协议，重复 entry id 幂等。
+5. **写意图表的生命周期：** `log_intents` 只存控制字段，不含正文；确认后立即删除，未完成意图在启动恢复处理并删除；恢复不依赖进程内状态。所有 Thread JSONL 追加（含双方直接消息条目）都走同一协议，重复 entry id 幂等。
 6. **对象写入与 GC：** 先完整写对象再引用；孤儿对象宽限期后清；GC 需在独占维护模式，扫描控制表引用与产物引用，任何仍被引用的对象不删。删除对象/失败清理错误要记录审计，不静默。JSONL 引用的附件必须是已提交 artifact，不直接引用匿名临时对象。
 7. **完整性错误行为：** 缺失/损坏对象、JSONL 中间坏行、manifest 与哈希不一致都返回带错误码的完整性错误，不在上下文构建时静默跳过。尾部未提交半行例外，按崩溃恢复规则截断。
 8. **Worker 派发两阶段：** 使用 `JobDispatch → JobAccepted → 服务端提交并发 JobStart → Worker 启动`；只有服务端提交 JobStart 后断线才标 unknown，之前可重排；Worker 绝不先启动再等确认。
