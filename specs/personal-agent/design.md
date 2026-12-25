@@ -70,3 +70,260 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 ## 未实现但已占位
 
 工具定义、调用、权限、云端只读执行和审批恢复已经接入。任务的创建、依赖推进、失败策略、取消和 unknown 停止已经接入。委派和 Agent 消息投递已经接入。记忆的版本、授权、检索和上下文注入已经接入。反思的平行 Run、过期、只读和接受后注入已经接入。事件入口、Webhook HMAC、触发器投递、进程内 Outbox、外部 HTTP Outbox 和五段 cron 已经接入。Worker gRPC、可选 TLS、配对哈希、`local_echo`、文件、shell、浏览器和按内容哈希保存的产物已经接入。需要审批的 Worker 工具先停下，批准后才派发。单用户登录、CSRF 和 React 管理界面已经接入。产物可以按内容哈希显式共享，不复制文件。Reconciliation 每秒补投递，不重试 unknown。审计可以查询，表只追加。Secret Store 只登记环境变量名，主密钥不进数据库。独立上下文检查器在调用模型前拒绝外部正文进入系统轮次。`model_requests_limit` 限制同时进行的模型请求，默认 8。`worker_jobs_limit` 限制同时进行的 Worker 任务。`batch_size` 和 `batch_interval_ms` 用于排空写入队列，不合并事务。`default_max_iterations` 和 `default_max_tool_calls` 已用于工具循环。主密钥轮换只改环境变量名。凭据轮换只保存新哈希。Worker 可以按目录、主机和操作再收窄。管理界面有产物、密钥引用和审计页。真实供应商冒烟还没有。
+
+---
+
+# V2 目标设计（2026-12-25 确定，待实施）
+
+> 这一节是下一轮重构的基线。项目没有发布过生产版本，因此不保留坏的内联消息 schema 的兼容性，不写补救式迁移；实施时重建干净的初始 schema。上一节只记录 V1 实现，不再作为数据、Worker 和部署目标。
+
+## 1. 总原则
+
+- **SQLite 是控制面，不是正文仓库。** 只保存有界的控制状态、关系、授权、状态机、队列、哈希与引用。任何没有硬上限的文本、模型输出、工具结果、事件载荷、记忆正文和请求/响应原文都不能内联进 SQLite。
+- **会话历史是追加式 JSONL 日志。** Thread 对话和 Agent 间消息采用 pi 风格的 JSONL 条目树，搜索采用常规文本扫描，不使用 FTS5。
+- **大对象按内容寻址落盘。** 不进入 JSONL 原文的二进制、附件、原始模型请求/响应、事件载荷、记忆版本和快照清单放对象存储，数据库只存哈希、字节数和引用。
+- **Brain 跨平台且不含 Worker 的系统操作。** Brain 不在进程内启动 shell、浏览器或用户子进程。OS 相关行为集中在 Worker 的平台层。
+- **Worker 是独立机器上的独立进程。** Brain 和 Worker 不共享网络命名空间，不使用同一个 Compose。Worker 原生支持 Linux 和 Windows；Docker 是两种平台之外的 Linux 容器运行方式，不是唯一方式。
+- **Docker 与 systemd 都是一等部署方式。** 不把 systemd 降级成“不推荐的后备”。
+- **所有已宣称且设计成立的能力都要验收。** 包括备份恢复、安装脚本、Worker 工具、管理 API/UI；不能用“未实现”掩盖文档已经承诺的行为。
+
+## 2. 数据布局
+
+`data_dir`（默认见配置）下分四类：
+
+| 内容 | 位置 | 事实来源 |
+| --- | --- | --- |
+| 控制面数据库 | `data_dir/agent.db`（SQLite WAL） | 控制状态/关系/索引 |
+| Thread 历史 | `data_dir/threads/<thread_id>.jsonl` | 该 Thread 的消息历史 |
+| Agent 间消息 | `data_dir/agent-mailboxes/<agent_id>.jsonl` | 发出的 Agent 消息正文 |
+| 大对象/产物 | `data_dir/objects/<hash前2位>/<sha256>` | 二进制、原文、附件、快照清单等 |
+| 运行中暂存 | `data_dir/staging/<run_id>.jsonl` | 流式输出的未定稿增量，不是历史 |
+
+对象目录和数据库写入同一 `data_dir`，备份、恢复、迁移和权限设置都覆盖整个目录；路径可通过配置挂载到宿主机或容器卷。JSONL 和对象文件都不存放在 SQLite 内，也不为每条 JSONL 消息建立一条对象表记录。
+
+### 2.1 Thread JSONL
+
+- 一个 Thread 一个文件，UTF-8，每行一个完整 JSON 对象，以 `\n` 结尾。首行固定为 `header`：`version`、`thread_id`、`owner_agent_id`、`created_at`。
+- 每条条目至少有 `type`、`id`、`parent_id`、`timestamp`；消息条目另有递增的 `seq`（用于列表分页）、`run_id`、`role`、`message_type`、`source_type/source_id`、`status` 和 `content`。
+- `content` 是有序 part 数组，支持 text、json、artifact_ref；二进制永远只引用 `artifact_id`，不写 base64。
+- 消息 `message_type` 保留现有语义：`user`、`assistant`、`system`、`tool_call`、`tool_result`、`agent_message`、`context_injection`、`event`、`approval`、`reflection`。
+- `id/parent_id` 形成树：正常对话是线性链，Sibling 分支可以以后追加；压缩、分支摘要、编辑上下文都用新条目表示，旧条目永不改写或删除。
+- 已提交条目只追加、不 UPDATE、不 DELETE。文件尾部若因崩溃留下没有换行的半行或无法解析的最后一行，恢复时截断到最后一条完整条目；中间完整行损坏则报告档案损坏，不静默跳过。
+- 在线读取/搜索只消费到读取开始时的最后一个换行符为止；追加中的尾部半行不等于已提交消息。新文件先写 header 并 fsync，再提交 SQLite thread；启动恢复清理/接管无对应 thread 的空文件，缺少 header 的非法文件报错。
+- 流式生成时增量写 `staging/<run_id>.jsonl`，不写 Thread JSONL。正常完成、取消、超时或恢复时，把已生成的部分整理成一条完整消息条目（`complete`、`cancelled` 或 `failed`）追加到 Thread，再删除 staging；取消必须保留已生成正文。
+
+示例：
+
+```json
+{"type":"header","version":1,"thread_id":"019...","owner_agent_id":"019...","created_at":1700000000000}
+{"type":"message","id":"019...","parent_id":null,"seq":1,"timestamp":1700000000001,"run_id":null,"role":"user","message_type":"user","source_type":"api","source_id":null,"status":"complete","content":[{"type":"text","text":"..."}]}
+{"type":"message","id":"019...","parent_id":"019...","seq":2,"timestamp":1700000000002,"run_id":"019...","role":"assistant","message_type":"assistant","source_type":"model","source_id":"019...","status":"complete","content":[{"type":"text","text":"..."}]}
+```
+
+### 2.2 Agent 间消息
+
+- 正文写入发送方 Agent 的 mailbox JSONL，每条 `agent_message` 条目保存 `id`、`sender_agent_id`、`receiver_agent_id`、相关 Run、类型、正文和结构化 payload，以及可选的 artifact 引用。
+- 接收方 Thread 追加一条 `message_type=agent_message` 的引用条目，包含 `agent_message_id`、来源 mailbox 条目 ID、SHA-256 和字节数；上下文构建和 API 读取时按引用解析正文，不复制大正文。
+- SQLite `agent_messages` 只保存投递/幂等控制字段：`id`、发送者、接收者、相关 Run、类型、`correlation_id`、`reply_to_message_id`、`idempotency_key`、`status`、时间戳、`mailbox_entry_id`、`content_hash`、`content_bytes`、可选 `thread_entry_id`。不保存 `content`、`payload_json`、`subject` 正文。
+- 幂等唯一约束按原 ADR-0004 为 `(sender_agent_id, idempotency_key)`，可空键使用 partial unique index。
+
+### 2.3 其他大对象
+
+新增内部对象表 `objects(hash TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, media_type TEXT NOT NULL, storage_path TEXT NOT NULL, created_at INTEGER NOT NULL)`，其中 `hash` 是文件内容 SHA-256（64 位十六进制），`storage_path` 相对对象根目录。
+
+- 写入：流式写同目录临时文件 → 计算 SHA-256 → `fsync` → 校验大小 → 原子 rename；相同 hash 已存在则去重并删除临时文件。
+- 读取：先按 hash 定位并校验大小与内容哈希；缺失/不一致必须返回可识别的完整性错误，不返回空内容。
+- 同一个 hash 的并发写入只有一个原子发布成功，其余删除临时文件；崩溃残留的临时文件不参与读取，由维护任务清理。对象先落盘再被数据库行引用；崩溃留下的未被引用对象由宽限期 GC 处理。
+- 用户产物 `artifacts` 引用 `objects.hash`（并保存显示文件名、类型、元数据、状态）；共享仍只通过 `artifact_links`。内部对象不出现在产物列表，不授予产物共享权限。
+- 对象存放内容：Worker 上传的文件和产物、模型请求/响应原文（去掉鉴权头）、事件原始 payload、审批快照、记忆版本正文、上下文快照 manifest、超长的工具/任务/反思/审计详情、超过内联上限的结构化 JSON。
+- 冗余对象只由维护任务在无任何引用且超过宽限期后清理；备份和恢复包含整个 objects 树。
+
+### 2.4 SQLite 目标表结构
+
+删除 `messages`、`message_parts`、`messages_fts`、`memory_versions_fts` 以及全部 FTS 同步触发器。保留控制面表，但把无界内容列改成引用或有界字段：
+
+| 表 | V2 变化 |
+| --- | --- |
+| `objects`（新增） | 内部大对象元数据，见 §2.3 |
+| `threads` | 仅元数据；`metadata_json` 有界（≤16 KiB）；消息通过 JSONL 文件关联 |
+| `agent_messages` | 仅投递/幂等控制字段和 mailbox/thread 条目引用，详见 §2.2 |
+| `memories` / `memory_grants` | 归属、状态、授权；不变 |
+| `memory_versions` | 删除 `content`；增加 `content_object_hash`（外键 objects）、`content_bytes`；保留版本、哈希、来源、置信度、有界 metadata；不可改写触发器保留 |
+| `context_snapshots` | 删除 `context_manifest_json`；增加 `manifest_object_hash`、`manifest_bytes`；保留 prompt_hash、content_hash、token_count、模型参数（有界）和可选 rendered_context_artifact_id；条目 ID 与哈希清单位于 manifest 对象 |
+| `model_requests` | 删除内联 request/response 原文；增加 `request_object_hash`、`response_object_hash`；结构化状态、Token、费用、耗时、provider request id 保留；错误摘要截断，长详情入对象 |
+| `tool_calls` | 完整 arguments/result/error 详情入 Thread JSONL/对象；控制表保留状态、哈希、字节数、对象/条目引用，内联摘要硬上限 |
+| `worker_jobs` / `worker_job_attempts` | 请求和结果全文入对象/产物；控制表保留状态、租约、时间、结果/错误引用与哈希、有界错误摘要；增加取消请求时间与确认相关字段 |
+| `events` | payload 原文入对象；保留 `payload_hash`、`payload_object_hash`、`payload_bytes`、来源、状态、时间，错误摘要有界 |
+| `outbox` | 不复制事件正文；保存目标、聚合引用/事件 ID、可选 payload 对象引用、状态、尝试次数、租约 |
+| `approvals` | 请求快照放对象，保留 `payload_hash`、`request_object_hash`、动作类型与有界描述、状态、决定者、过期/消费时间 |
+| `tasks` / `task_steps` / `agent_runs` | 输入/结果/错误全文放对象/JSONL，控制字段、哈希/引用、有界错误摘要保留；状态机不变 |
+| `reflections` | findings/suggested_actions 全文入对象；控制表保留状态、决定、引用、哈希和字节数 |
+| `audit_logs` | 固定控制字段；长 details 入对象，表内只保留有界摘要/引用；仍只增不改不删 |
+| `triggers` / `subscriptions` / `model_profiles` / `agent_versions` | 配置类 JSON 有界并加 CHECK；不接收无界运行产物。`secret_refs` 仍只存环境变量名 |
+
+所有 SQLite 中允许内联的 TEXT/JSON 列必须有硬长度 CHECK（例如配置 ≤64 KiB、错误摘要 ≤8 KiB），不允许用“约定不要太大”替代约束。
+
+### 2.5 幂等索引纠正
+
+按原 ADR-0004 修改：`tasks` 唯一约束为 `(created_by_agent_id, idempotency_key)`；`tool_calls` 为 `(agent_run_id, idempotency_key)`；`agent_messages` 为 `(sender_agent_id, idempotency_key)`；`worker_jobs` 保持全局；`events` 为 `(source_name, external_event_id)`；其余组合唯一约束不变。所有可空键都是 `WHERE idempotency_key IS NOT NULL` 的 partial unique index。
+
+### 2.6 JSONL 与 SQLite 的一致性
+
+SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 日志 fsync → 确认**协议，不依赖双写碰运气：
+
+1. 进程启动时对 `data_dir` 获取独占锁，禁止两个 Brain 同时写同一数据目录。每个 Thread 用单写者队列串行追加；不同 Thread 可并行。
+2. 收到要写消息的操作时，先校验 Agent 状态、并发和预算（超限必须在写任何日志前拒绝）。需要与 Run 联动时，先在 SQLite 写一条轻量 `log_intents` 控制行（entry id、kind、thread_id、run_id、状态、时间；不存正文）。
+3. 将完整 JSON 行追加到目标 JSONL 并 `fsync`（新文件还要 fsync 所在目录）；确认成功前不向客户端返回成功。
+4. SQLite 短事务确认日志条目对应的控制状态（创建/推进 Run、更新 Model Request、设置快照引用等），并把意图标记完成。
+5. 任一步崩溃后，启动恢复扫描所有意图和 JSONL 尾部：意图存在但日志无完整行则作废该意图（请求未确认，没有消息）；日志有完整条目但意图未完成则保留条目并补齐控制状态；用户消息在日志中但 Run 从未创建时创建 `failed` Run（原因 `RECOVERY_UNCOMMITTED`，不调用模型）；模型请求已发出但数据库未确认结果时按 ADR-010 标为 `unknown`，绝不自动重试；已有完整工具结果也不自动重执行副作用。
+6. 启动恢复顺序：校验/截断 JSONL 尾部 → 修复意图与 Run → 原有任务/反思/事件/调度/Worker 恢复。
+7. 同一消息 ID、Run ID 重复出现视为幂等重放，不追加第二条。
+
+### 2.7 上下文快照与压缩
+
+- 每次模型调用前从该 Thread 的 JSONL 树按当前叶子和压缩规则加载条目；原始条目不变。
+- 生成有序 manifest（条目 ID、内容 SHA-256、prompt 哈希、模型参数）写入 objects，`context_snapshots` 只保存 manifest 哈希/引用等有界字段。
+- 摘要/压缩以新的 JSONL 条目追加（记录 summary、first_kept_entry_id 等），模型看到摘要后的上下文，但原文仍可还原和搜索；摘要不能删除原始消息。
+- 原始内容哈希校验失败或对象缺失时本次请求失败并报告完整性错误，不静默省略。
+
+### 2.8 搜索
+
+- 彻底移除 FTS5 表、触发器和 SQL MATCH 查询。
+- 搜索实现为流式文件扫描：按当前操作者/Agent 的可见范围选择 Thread JSONL、mailbox 和允许访问的记忆对象文件，逐行解析 JSON，对文本字段做大小写不敏感的 Unicode 字面子串匹配。
+- 支持中文和 1–2 字符短词；不依赖 trigram；可支持多个关键词 AND。返回条目 ID、Thread/Agent、时间、命中片段和有限上下文；默认上限 20、最大 100。
+- 权限过滤必须在选择文件时完成，不能先扫描全部再裁剪结果；不暴露私有 Thread、未授权记忆或内部对象。
+- 不建持久搜索索引；如以后性能需要，可选用外部 ripgrep 加速，但只能扫描允许的文件并保持同样语义，不把全文复制回 SQLite。
+
+### 2.9 备份、恢复与清理
+
+- 备份/恢复要求 Brain 停止或处于独占维护锁（不能与运行中的写入并发）。锁文件放在 `data_dir`；备份目标必须在 `data_dir` 之外。
+- 备份在 staging 目录完成：SQLite 一致性快照（`VACUUM INTO`）、所有 JSONL、staging（若有未完成恢复项需拒绝备份）、objects、artifacts 和 manifest（格式版本、每文件 SHA-256 与字节数、数据库哈希、创建时间），全部校验后原子 rename 发布。拒绝覆盖非空目标。
+- 恢复先验证 manifest 与所有文件哈希/数量，再在工作目录组装，成功后原子发布；中途失败清理，不留下半套数据。恢复后启动的 JSONL/意图/对象引用校验必须通过。
+- 孤儿对象清理只在独占维护模式运行；任何被 artifacts、控制表引用或 JSONL 引用的对象都不能删除。原始 JSONL 不做自动删除或静默截断；扩张由用户备份/归档管理。
+
+## 3. Worker 目标设计
+
+### 3.1 运行位置与身份
+
+- Worker 与 Brain 可在不同机器/不同网络；Worker 主动出站连接 Brain gRPC，Brain 不反向连接 Worker。
+- 原生 Worker 支持 Linux 与 Windows；Docker Worker 镜像只承载 Linux 运行。Brain 自身跨平台，除进程信号收尾外不按 OS 分支。
+- 每个 Worker 实例有本地配置目录：
+  - `worker.toml`：Brain URL、CA 证书路径、Worker 名称、工作目录、权限/白名单、日志级别等非秘密设置。
+  - `credentials.json`：`{worker_id, credential}`，长期身份，只在本地保存；Unix 0600/目录 0700，Windows 限制为安装账户/系统 ACL。
+  - `workspace/`：工作目录、浏览器 profile、工具缓存；可放在单独卷/目录。
+
+### 3.2 注册与配置（GitHub Actions self-hosted runner 模式）
+
+- Brain 管理员通过已认证 API/UI 创建短时配对码：默认 1 小时过期（可配置）、单次消费、服务端只存哈希、明文只在创建响应返回一次；无效/过期/已使用/已撤销统一报错且不回显。
+- Worker CLI 分为 `register`、`run`、`reset`：
+  - `personal-agent-worker register --config <worker.toml> [--pairing-code-file ...]` ：读取/生成配置，连接 Brain（非环回必须 TLS），用配对码交换长期凭据，原子写 `credentials.json`；配对码不写入配置或凭据文件，不记录日志；可用环境变量/标准输入提供，避免出现在命令行历史。
+  - `personal-agent-worker run --config <worker.toml>`：读取本地配置与 `credentials.json`，连接原 Brain，不需要配对码；支持服务管理器自动重启。
+  - `personal-agent-worker reset --config <worker.toml>`：删除/清空本地凭据；服务端撤销/删除仍需管理员操作，之后才能用新配对码注册。
+- 注册响应丢失时配对码已经消费且明文凭据无法再次取回：按安全规则必须作废旧 Worker 记录、重新签发配对码重新注册（同 GitHub runner 需重新配置的场景）。
+- 正常重启、进程/容器重启只读本地身份，不重新配对；轮换/撤销由服务端使旧凭据失效，Worker 收到认证拒绝后停止重试并明确报错要求重新注册。
+
+### 3.3 TLS 与协议
+
+- Brain gRPC 绑定非环回地址时必须配置证书和私钥并启用 TLS；未同时配置 cert/key 只能绑定环回。Worker 配置 `brain_url`（`https://` 非环回）和可选自定义 CA 证书；默认使用系统信任库；不提供跳过证书验证开关。
+- Hello 带协议版本、worker 身份/配对码、名称、平台、版本和能力。服务端校验协议版本；不兼容版本返回可识别的错误。
+- 能力声明表示 Worker 支持的工具类别（文件、shell、浏览器、echo 等），不等同于浏览器或某个包此刻已经安装；Agent 之后自行安装浏览器，不需要重新注册或发能力更新。
+- 配对码只在首次 Register/Hello 中使用；后续所有帧带凭据（由 TLS 通道保护）。
+- 心跳间隔由 Brain 配置下发：`RegisterAck` 首次下发，之后 `HeartbeatAck` 可携带更新后的间隔，Worker 立即调整定时器，无需重启或改本地配置。默认 15 秒心跳、45 秒离线超时；Brain 校验离线超时必须大于心跳间隔的安全倍数（默认 3 倍），防止正常网络抖动误判。
+- 大产物/结果不走单条消息内联：Artifact 上传改为开始（上传 ID、元数据、总大小、SHA-256）→ 顺序分块（offset/bytes，服务端拒绝跳号、重复或乱序块）→ 结束并确认；服务端写 Job 专属临时文件，校验大小与 SHA-256 后原子 rename，断线/任务终止/超时清理临时文件。上传重试从头开始且只有完整确认的产物可被结果引用；设置可配置的最大产物大小和磁盘空间检查。JobResult 仅返回受上限约束的内联结果或 artifact 引用。
+
+### 3.4 重连、心跳与在线状态
+
+- 断流/网络错误/TLS 临时失败：Worker 进程内部自动重连，指数退避带抖动（从 1 秒起，上限 60 秒，成功注册后重置）；不依赖 Docker/systemd 立即重启。
+- Worker 发送心跳后若在约定时间内收不到服务端帧（按 3 个心跳周期判断），认为连接失效：先终止当前活跃任务的全部进程，再重连；避免服务端已判离线但本地仍运行产生未知副作用。
+- 同一凭据只允许一条活跃流：新连接发现旧流仍活跃时被拒绝，不创建第二个执行会话；等旧流断开/离线超时后才允许替换。旧连接上的未完成任务按断线规则处理。
+- Brain 按 `last_seen_at` 与配置的离线超时标记 offline；服务端与 Worker 都通过心跳确认双向存活。
+
+### 3.5 任务调度、取消和断线语义
+
+- 每个 Worker 同时只执行一个 Job，服务端只向空闲 Worker 派发一个；全局 `worker_jobs_limit` 仍限制在途数量；其他任务留 queued，不提前派发。需要并发就配置多个 Worker。
+- 派发使用两阶段启动协议消除“进程已启动但 JobStarted 丢失导致重排”的歧义：Brain 发 `JobDispatch` → Worker 回 `JobAccepted`（此时绝不启动进程）→ Brain 把 Job 标为已开始/不可重排并在同一连接发 `JobStart` → Worker 收到 `JobStart` 才创建 JobScope 启动进程并可回 `JobStarted`。Brain 在发出 `JobStart` 之前断线可安全重排；发出之后断线/超时按已开始进入 unknown，不自动重做。`JobStart` 只对特定连接和 Job 有效，旧连接/旧尝试的迟到帧忽略。
+- 取消：取消 Run/Task 时给正在执行该 Job 的 Worker 下发 `JobCancel`；Worker 立即终止该 Job 的全部进程树/Job Object，等待并确认全部退出后发送 `JobCancelled`。Brain 只有在收到确认后才把 WorkerJob 与对应工具调用标为 `cancelled`；取消请求到确认期间记录 `cancel_requested_at`，状态不提前伪报“已终止”。若 Worker 不可达或无法确认进程退出，不报告成功取消，按 `unknown`/明确失败记录，绝不自动重做。
+- 断线时以服务端是否已发出并提交 `JobStart` 为界：之前（queued、dispatched、仅 accepted）的 Job 安全重排；之后的 Job 与对应 Run 标为 `unknown`，不自动重做；迟到结果不得复活或改写 unknown/cancelled 状态。Worker 在断线/失联时终止本地活跃任务。
+- Worker 正常完成/失败也要清理该 Job 遗留的全部子进程。
+
+### 3.6 进程管理与 Windows/Linux
+
+- 每个 Job 建立独立 `JobScope`：Linux/Unix 用新 session/process group，所有启动的 shell、浏览器及孙进程纳入同一组，取消/收尾时递归终止并 kill 进程组，等待根进程退出且确认没有该组的存活进程；Windows 用 Job Object（禁止 breakaway、KILL_ON_JOB_CLOSE），创建子进程即加入 Job，取消用 TerminateJobObject 并等待句柄关闭/进程全部退出。
+- 平台差异封装在 `worker` 的平台模块中：`ProcessSupervisor`（启动、等待、终止进程树）与 `SecureFile`（0600/Windows ACL）。协议、配置、心跳、重连、工具语义共用跨平台实现。
+- 无法在超时内确认进程全部消失时，Worker 返回取消失败/unknown，不发送成功取消；错误中说明未能确认的对象。
+- Worker 自身崩溃后不能留下孤儿任务进程：Windows Job Object 设置 KILL_ON_JOB_CLOSE；Linux 容器退出由 PID 命名空间清理，原生 systemd 使用 `KillMode=control-group`；同时 Worker 在启动时读取持久化的活跃 Job/PGID 记录，校验启动时间后清理上次崩溃遗留的同组进程，再接受新任务。
+- 调用方中断、连接断开、Worker 收到关闭信号以及正常 Job 结束都执行同样的 JobScope 收尾，不只限 JobCancel。
+- 本地工具统一在 JobScope 中执行：`local_fs`/`local_fs_write` 根目录限制（解析符号链接/Windows junction/重新解析点，拒绝路径逃逸）、`local_shell` 只从配置的命令名白名单选择可执行文件并直接传参数数组，不经过 shell 解释器；支持显式 `*` 白名单满足不限制功能的需求，但默认安全白名单为空或由部署模板明确配置常用安装命令；`local_browser` 不要求镜像预装浏览器，按配置路径/可发现路径启动，缺失时返回可操作错误。浏览器 profile、下载和工具安装缓存放持久化 workspace/home。
+- stdout/stderr、DOM、文件读取结果超过内联上限时自动写对象/artifact 并在结果中引用；不得把整个大输出塞进 gRPC 单帧或 SQLite。
+
+### 3.7 工具与批准
+
+- Worker 工具至少包括文件读取/列表/写入、shell、浏览器、本地 echo；Worker 工具永远只在 Worker 机器执行，Brain 不代跑。
+- 需要审批的写入、shell、浏览器操作必须先由 Brain 通过审批，审批绑定 payload hash，批准后才派发；Worker 权限白名单和路径限制是第二道防线，不能绕过云端批准。
+- 浏览器默认拒绝私有/环回/链路本地/CGNAT/组播地址，除非 Worker 配置显式允许环回；`host_allow`/`dir_allow`/`op_allow` 等配置由 Worker 本地执行，和云端授权独立。
+
+## 4. 部署目标
+
+### 4.1 镜像与 CI
+
+- 两个独立镜像，分别部署在不同机器：`ghcr.io/moderrras/personal-agent-brain` 和 `ghcr.io/moderrras/personal-agent-worker`，均发布 `linux/amd64`、`linux/arm64`，可直接 `docker pull`。
+- GitHub Actions 用 buildx/QEMU 构建并推送多架构镜像；标签至少包含 `latest` 和提交/版本标签；镜像构建后用静态 Compose 校验并在 runner 上做实际启动/健康检查冒烟；本地无 Docker 不等于可以不验证，必须由 CI 实测通过后才声明可用。
+- Brain 镜像：非 root 运行，包含 ca-certificates/curl/tini 及必要依赖；挂载配置文件目录（可写以支持主密钥轮换）和 `/data`；健康检查 `/api/v1/health`；`restart: unless-stopped`。
+- Worker 镜像：不预装 Chromium；保留包管理器、curl/git/python/node 等让 Agent 自行安装浏览器/工具；以可安装系统包的运行用户运行（容器内默认 root 或由部署者显式配置），`HOME`、包管理器用户目录、Playwright 缓存和 `/workspace` 放持久卷，使重新创建容器后安装内容可复用；`/config` 持久化 worker.toml 与 credentials.json；通过出站 TLS 连接 `https://brain:<grpc-port>`。安装文档明确：写入系统路径的 `apt` 包只随容器层存活到重建，要跨重建保留浏览器应安装到持久目录（用户目录/workspace/Playwright 缓存）或构建派生镜像；基础镜像提供常见浏览器运行库以减少系统依赖。
+- Compose 分开：`deploy/docker/brain/compose.yml` 和 `deploy/docker/worker/compose.yml`，绝不共享 network namespace 或同一个 Compose；Brain 发布本机 HTTP 管理端口（默认 127.0.0.1:8080 供反向代理）和 TLS gRPC 端口（如 50051），Worker 只发起出站连接。
+
+### 4.2 systemd 与 Windows
+
+- systemd 继续是一等部署：提供 brain 与 worker 的 unit/template、安装/升级脚本和说明；Docker 和 systemd 并列，不互相取代或标注“后备”。
+- Windows Worker 提供原生 exe 构建与测试（GitHub Actions windows job），配置目录默认 `%ProgramData%\PersonalAgentWorker`（或指定），可用任务计划/服务包装器常驻；Linux 原生 Worker 可由 systemd 管理，二者都通过自身自动重连；Brain Windows 构建也能通过跨平台测试。
+
+## 5. API、安全与运维决定
+
+- 所有失败请求统一返回机器可读 JSON 错误体（包括 JSON 解析、缺失字段、body 超限、Content-Type 不支持、404/405/422 和服务器内部错误），带稳定错误码和请求关联 ID；SSE 错误事件保持同样 code 语义。
+- 登录、会话、CSRF、密码环境变量和 secrets 只保存引用的规则不变；新配对 API 走管理认证；Webhook HMAC 必须带 `sha256=` 前缀；`/api/v1/health`、`/api/v1/ready` 保持免认证探针；登录启用前非环回拒绝启动。
+- 数据目录、凭据、日志和备份权限收紧；JSONL、对象、模型原始请求/响应中不得写入 API key、认证头、Cookie 或配对码明文；日志脱敏。
+- Brain 配置修改后重启生效；唯一动态下发配置是心跳/存活参数。Worker 配置启动时读取；证书轮换通过替换文件并重启服务完成。
+
+## 6. 实施顺序与验收
+
+### 实施顺序
+
+1. 先按本设计重建数据库 schema、对象存储与 JSONL 日志模块，删除 FTS 和旧消息表；更新 SQLite repository、运行时上下文、API/SSE、附件/产物、上下文快照、搜索、备份恢复及迁移测试。
+2. 按新结构实现 Brain/Worker 协议、Worker 本地配置与 register/run/reset、TLS、服务端心跳下发、自动重连、单 Worker 单任务、取消确认和进程树终止；跨平台测试 Linux/Windows。
+3. 重做 Dockerfile 两个镜像、分离 Compose、systemd 并列、GHCR 多架构 CI 和实际冒烟；同步所有文档与安装脚本。
+4. 最后修 API 统一错误、Webhook 严格签名及此前审计发现的文档/测试偏差，跑完整验收。
+
+### 必须覆盖的验收测试
+
+- 存储：多 MB 的单条用户/助手/Agent 消息写入后 SQLite 文件大小基本不随正文增长；JSONL 完整追加、Unicode、树形分支、压缩摘要不改原文；崩溃截断尾部半行/意图恢复不重复；流式取消保留部分正文；重启后历史、上下文快照和搜索可恢复。
+- 搜索：中文、1–2 字短词、大小写不敏感、结果限制、权限隔离、无 FTS 表/触发器和 SQL MATCH；授权记忆可见、未授权记忆和私有 Thread 不可见。
+- 对象与备份：对象 SHA-256 去重、原子写入、缺失/损坏报错；备份拒绝非空目标且包含全部 JSONL/objects；恢复校验逐文件哈希、失败清理；孤儿 GC 不删除被引用对象。
+- 数据库约束：三类幂等键按 owner 作用域不互相碰撞、可空键 partial unique；内联列长度 CHECK；所有不可变表/触发器生效。
+- Worker：首次注册、凭据 0600/Windows ACL、失败配对不回显；重启不需要配对码；断网自动退避重连；服务端修改心跳间隔动态生效；凭据撤销停止重试；同凭据单活跃连接；未开始 Job 断线重排、已开始 Job unknown 不重试；取消后 shell 孙进程和浏览器进程全部消失（Linux 与 Windows 各测）；大文件分块上传哈希一致；TLS 非环回强制和证书校验；路径逃逸含 symlink/junction 被拒。
+- 部署：CI 在 Linux runner 实际构建 brain/worker 的多架构镜像并做 brain 健康检查、Worker 配对/心跳/退出清理冒烟；两个 systemd unit 和安装脚本语法/升级测试；Windows Worker 原生构建测试；GHCR 镜像实际 pull 验证。
+- API/前端：统一 JSON 错误体覆盖框架级错误、Webhook 前缀校验、React 构建和静态资源、登录/审批流程回归。
+
+## 7. 开始实现前的遗漏与边界清单（已决定）
+
+以下问题在开工前定稿，实施时不再临时选择：
+
+1. **同一 Thread 的并发 Turn：** 同一 Thread 同时只允许一个活跃 Run；已有活跃 Run 时新消息返回明确的 `RUN_ACTIVE` 冲突，不交叉追加两个 Run 的消息、不产生隐式分支。不同 Thread 并行。分支只能通过显式 fork 产生。
+2. **流式增量与正式日志分离：** SSE 实时推送不要求逐字符写盘；只有暂存文件持久化增量。客户端断开不会自动丢 Run，Run 继续或按取消语义收尾；重启后暂存转成带部分正文的终态消息。
+3. **在线读取一致性：** 读 Thread 时只读取到有换行的完整条目；API 分页用 `after_seq`/限制条数，列表/搜索不全量载入整个文件；业务读到的最后一条未提交尾行不算消息。
+4. **Thread 创建与文件恢复：** 新建 Thread 先原子创建带 header 的 JSONL 并 fsync，再提交 threads 行；失败清理。启动时清理无主空文件，发现 DB 有 Thread 而文件丢失/header 损坏报告完整性错误，不静默显示空历史。
+5. **写意图表的生命周期：** `log_intents` 只存控制字段，不含正文；确认后立即删除，未完成意图在启动恢复处理并删除；恢复不依赖进程内状态。所有 JSONL 追加（Thread、mailbox）都走同一协议，重复 entry id 幂等。
+6. **对象写入与 GC：** 先完整写对象再引用；孤儿对象宽限期后清；GC 需在独占维护模式，扫描控制表引用与产物引用，任何仍被引用的对象不删。删除对象/失败清理错误要记录审计，不静默。JSONL 引用的附件必须是已提交 artifact，不直接引用匿名临时对象。
+7. **完整性错误行为：** 缺失/损坏对象、JSONL 中间坏行、manifest 与哈希不一致都返回带错误码的完整性错误，不在上下文构建时静默跳过。尾部未提交半行例外，按崩溃恢复规则截断。
+8. **Worker 派发两阶段：** 使用 `JobDispatch → JobAccepted → 服务端提交并发 JobStart → Worker 启动`；只有服务端提交 JobStart 后断线才标 unknown，之前可重排；Worker 绝不先启动再等确认。
+9. **Worker 调度与超时：** 只向在线且声明支持该工具类别的空闲 Worker 派发；同 Worker 单任务；Job 带工具超时 deadline，Worker 到时终止进程树并报告超时/失败；全局排队任务按入队顺序领取，不提前发给忙碌 Worker。Worker 配置禁用某工具时在 JobAccepted 阶段拒绝，不留在无限重排。
+10. **Worker 崩溃清理：** Windows 用 Job Object KILL_ON_JOB_CLOSE；容器靠 PID namespace；原生 Linux 由 systemd control-group 或启动时清理持久化 PGID/启动时间记录防止遗留子进程；Worker 异常退出后重启不得与新 Job 并存旧任务进程。
+11. **Worker 注册与配置：** 非秘密运行配置全部来自 `worker.toml`；CLI 只做 `register`/`run`/`reset` 并接收配置文件路径，配对码从标准输入、文件描述符或 `PA_WORKER_PAIRING_CODE` 读取，不作为运行时配置持久化。注册绑定管理员签发的 Worker 名称，重名拒绝；`reset` 只清本地，服务端需管理员撤销/删除。未完成注册（配对码已消费但响应丢失）必须重新签发配对码，不重放旧码。
+12. **心跳动态配置与时钟：** 服务端以自己时钟计算 last_seen/lease；Worker 以收到帧后的本地单调时钟定时。RegisterAck 和 HeartbeatAck 可调整间隔，离线超时至少为心跳间隔 3 倍；TLS 下心跳确认失败超过 3 个间隔即判断连接死亡并清进程，再退避重连。客户端无需与服务端时钟同步。
+13. **同一凭据单会话与重连边界：** 同 Worker 已有活跃流时新连接拒绝，旧流下线/超时后允许新连接；网络错误/服务端重启按 1–60 秒抖动退避无限重试；凭据撤销、协议版本不兼容等永久错误明确报错并停止重试，不自动重新配对；TLS 验证失败不跳过证书检查。
+14. **Worker 工具能力不是安装状态：** 能力声明按工具类别，不由当前是否装了浏览器决定；浏览器缺失在工具调用时返回可操作错误。Agent 可用允许的 shell 安装工具到持久化目录；系统包安装跨容器重建不保留这一限制在部署文档明确，并建议在工作区/用户目录安装或构建派生镜像。
+15. **大输出边界：** API 请求体、Worker 帧、工具内联结果、SSE 单事件都有配置上限；超过内联阈值的 stdout/stderr/DOM/文件内容自动分块上传 artifact 并返回引用/截断预览，不把整个字符串放进数据库或单帧 protobuf。
+16. **退出与关停：** Brain 收到 SIGTERM/Ctrl-C 停止接收新请求，等待短事务和文件 fsync 收尾，流式任务保留暂存；Worker 收到终止信号或服务管理器停止时清理活跃 Job 的全部进程后再退出。崩溃恢复按 §2.6，不依赖优雅退出。
+17. **配置校验：** Brain 启动时拒绝无效 TOML、非环回无认证、非环回 gRPC 缺 cert/key、心跳/离线超时比例不合法、数据目录不可写/被其他进程锁定；Worker 启动时拒绝缺配置、无效 TLS/路径、根目录外白名单、不可写的配置/工作目录；错误不泄露密码/凭据。
+18. **数据保护与保留：** 日志、JSONL、对象、备份按敏感数据设置权限；API 返回/搜索不泄露未授权内容；原始日志不自动清理，摘要/压缩不删原文；备份/归档由用户管理；对话/日志内容中的模型输入输出不会进入 tracing 的明文日志或审计 details。
+19. **数据库生命周期：** 未发布生产版本，V1 数据文件不做迁移兼容；V2 用新的初始迁移重建数据库，启动遇到旧 V1 schema 时明确拒绝并提示删除/重建开发数据，不自动把内联正文搬入新结构。SQLite 保留 WAL、外键、busy timeout、单写者和自动迁移；备份使用一致性快照并包含 WAL 外的完整数据。
+20. **完成定义：** 先落实本设计的 schema/日志/Worker 协议与实现，再同一分支线性提交并 push；每项功能必须有自动化测试或实际 CI 证据，Docker 镜像在 GitHub Actions 实际构建、推送并 pull/启动验证之前不得声称可用；Windows 构建/测试和 systemd 路径同样列为一等验收。

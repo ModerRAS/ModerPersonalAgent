@@ -151,3 +151,31 @@ Worker 客户端注册成功后启动独立心跳任务，默认每 15 秒发送
 ## ADR-037 Docker 优先部署
 
 生产部署首选仓库根目录的 Dockerfile 与 docker-compose.yml：多阶段镜像同时构建 brain 和 worker 两个二进制，运行镜像非 root（uid 10001），brain 以 `/data` 卷保存数据库与产物，worker 通过 `network_mode: service:brain` 共享环回网络连接 gRPC（不需要对外暴露 50051 或 TLS），用独立卷 `/credentials` 持久化凭据文件、`/workspace` 保存工作目录。`PA_AUTH_PASSWORD` 由 compose 强制必填，配置默认启用认证；worker 镜像安装 Chromium 以支持浏览器工具。systemd 与 `deploy/install.sh` 保留为不使用 Docker 的可选方案。
+
+## ADR-038 会话历史改为 JSONL，SQLite 只做控制面
+
+2026-12-25 重新设计，取代 V1 把 `messages`、`message_parts`、`agent_messages.content` 等正文内联进 SQLite 的做法。每个 Thread 使用一个追加式 JSONL 条目树，`id/parent_id` 支持以后的分支与压缩；完整条目只追加不改写，流式输出先写 staging 文件，完成/取消时再追加完整消息。Agent 间消息正文写 Agent mailbox JSONL，接收方 Thread 只追加引用；SQLite `agent_messages` 只保存投递、幂等和条目引用。`memories` 的版本正文也不再内联，放内容寻址对象并由 `memory_versions` 引用。项目未发布生产版本，因此重建干净的初始 schema，不保留旧的 messages/message_parts 表和兼容迁移。
+
+## ADR-039 删除 FTS，搜索改为文件扫描
+
+删除 `messages_fts`、`memory_versions_fts` 及全部同步触发器，数据库不再保存全文副本。搜索按当前操作者/Agent 可见范围扫描 Thread JSONL、Agent mailbox 和授权记忆对象文件，解析 JSON 后做大小写不敏感的 Unicode 字面子串匹配，支持中文与 1–2 字符短词。权限过滤在选择文件时完成；采用纯 Rust 流式扫描，不依赖外部 `rg`，不建立持久索引。
+
+## ADR-040 大对象外置与有界 SQLite 字段
+
+新增内容寻址对象表 `objects` 和 `data_dir/objects` 文件存储，写入采用临时文件、SHA-256 校验、fsync、原子 rename；`artifacts` 引用对象哈希，内部对象不进入用户产物共享权限。原始模型请求/响应（脱敏）、事件载荷、审批快照、上下文快照 manifest、记忆版本正文、超大工具/Worker 结果、任务/反思/审计详情以及超过上限的 JSON 都进入对象存储或 JSONL；SQLite 只保留控制状态、哈希、字节数和引用，所有允许内联的文本/JSON 列必须有硬长度 CHECK。同步纠正幂等作用域：tasks 按 `(created_by_agent_id, idempotency_key)`，tool_calls 按 `(agent_run_id, idempotency_key)`，agent_messages 按 `(sender_agent_id, idempotency_key)`，可空键一律 partial unique。
+
+## ADR-041 JSONL 与 SQLite 的一致性及备份
+
+文件追加不放入 SQLite 事务。写入采用“SQLite 轻量意图行（不含正文）→ 追加 JSONL 并 fsync → SQLite 确认控制状态”；启动时截断未完成尾行，按 `log_intents` 补齐已落盘条目对应的状态、作废未落盘意图；未创建 Run 的孤儿用户消息恢复为 failed `RECOVERY_UNCOMMITTED`，已开始但未确认的模型请求保持 unknown 且不重试。数据目录加独占进程锁，单 Thread 串行追加。备份/恢复要求独占维护状态，覆盖 SQLite 一致性快照、全部 JSONL、objects、artifacts 和逐文件 SHA-256 清单；恢复先校验全部文件再原子发布，失败清理。
+
+## ADR-042 Worker 注册、自动重连与取消确认
+
+取代 ADR-035 的 CLI 心跳和“收到取消即标 cancelled”语义。Worker 使用本地 `worker.toml` 加受保护权限的 `credentials.json`，按 GitHub Actions self-hosted runner 模式提供 `register`（一次性配对码换长期凭据）/`run`（重启复用本地身份）/`reset`；配对码默认 1 小时过期、单次消费、只存哈希，响应丢失需重新签发。断流后 Worker 在进程内指数退避重连（1–60 秒带抖动），不是退出靠服务重启。心跳与离线参数由 Brain 下发：RegisterAck 及后续 HeartbeatAck 携带最新心跳间隔，默认 15 秒心跳/45 秒离线超时且离线超时必须大于心跳安全倍数。单个 Worker 同时只执行一个 Job，服务端也只派发一个；Job 必须经 `JobDispatch → JobAccepted → 服务端提交并发 JobStart → 进程启动` 两阶段握手，避免把已启动任务误重排。取消必须实际终止该 Job 的完整进程树/Windows Job Object 并等待退出确认后，Worker 才回 JobCancelled，Brain 才能标记 cancelled；断线或失联时 Worker 终止活跃任务，服务端把未发 JobStart 的 Job 重新排队、已开始 Job 与 Run 标 unknown 不自动重做。Worker 崩溃遗留进程通过 Job Object/容器 PID 命名空间/systemd control-group 与启动清理处理。
+
+## ADR-043 分机部署、GHCR 多架构镜像与双平台 Worker
+
+取代 ADR-037 的同一 Compose 与共享网络方案。Brain 和 Worker 部署在不同机器，分别提供独立 Compose 和镜像 `ghcr.io/moderrras/personal-agent-brain`、`ghcr.io/moderrras/personal-agent-worker`，均发布 linux/amd64 与 linux/arm64 到 GHCR，由 CI 用 buildx/QEMU 实际构建并做启动冒烟。Brain 容器非 root、挂载配置与数据；Worker 容器不预装 Chromium，保留包管理器和持久化 workspace/home 缓存，让 Agent 自行安装浏览器及工具（容器默认具有安装权限）。配置和用户数据必须挂载到宿主机/卷。Docker 与 systemd 均为一等部署方式，systemd 提供 brain 与 worker unit。Worker 还提供原生 Linux 与 Windows 可执行文件；OS 差异仅存在于 Worker 的进程组/Job Object 和文件权限平台层，Brain 不含平台业务逻辑；Windows CI 实际编译并测试。
+
+## ADR-044 协议大载荷与 API/安全收口
+
+Worker ArtifactUpload 改为元数据/分块/完成三段式，大输出、DOM、stdout 超限自动落 artifact 并引用，不把大正文塞进单帧 gRPC 或 SQLite JobResult。Brain API 所有失败请求（包括框架级 JSON/Content-Type/body 超限/404/405/422/500）统一返回带稳定 code 的 JSON 错误体；Webhook HMAC 强制 `sha256=` 前缀；health/ready 公开，管理 API 保持登录与 CSRF。具体实施按 `specs/personal-agent/design.md` 的 V2 目标和验收矩阵执行。

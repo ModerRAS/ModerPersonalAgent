@@ -1,5 +1,7 @@
 # 数据模型
 
+> **2026-12-25 重新设计提示：** 下文记录的是 V1 已实现的内联消息 schema，已被 `specs/personal-agent/design.md` 的 V2 目标设计取代：消息历史改为 JSONL，对象外置，删除 FTS 并重建初始 schema。本文件将在 V2 实施时整体重写，当前内容不再作为目标方案。
+
 事实来源是 `crates/database/migrations/`。下面是当前十一个迁移的约束摘要。改表时先加迁移，再改这段说明。
 
 通用约定：主键 TEXT，存 UUIDv7。时间是 UTC Unix 毫秒 INTEGER。JSON 列使用 `json_valid()`。可空幂等键使用部分唯一索引，避免多个 NULL 互相冲突。

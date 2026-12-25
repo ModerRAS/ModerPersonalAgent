@@ -1,5 +1,7 @@
 # 架构
 
+> **2026-12-25 重新设计提示：** 本文描述 V1 已实现结构；数据、Worker 与部署的目标方案已更新到 `specs/personal-agent/design.md` 的 V2 章节和 `docs/DECISIONS.md` ADR-038～044。V2 实施完成前，文档中的 SQLite 内联消息、FTS、Worker 启动参数和共享网络/单 Compose 描述均视为过时。
+
 Personal Agent 是自托管的 Cloud Brain 加以后接入的 Local Worker。Cloud Brain 不运行本地大模型，也不操作桌面或浏览器。模型使用外部 API。数据留在用户自己的服务器上，但发送给模型供应商的内容仍由该供应商处理。
 
 ## 进程
