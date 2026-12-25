@@ -187,3 +187,10 @@ Worker ArtifactUpload 改为元数据/分块/完成三段式，大输出、DOM�
 ## ADR-046 运行时采用 Thread Actor 与 Mailbox
 
 执行模型正式采用 actor：每个 Thread 一个 actor，独占该 Thread 的 JSONL、活跃 Run 和待处理状态；Agent 是身份，可拥有多个 Thread actor。用户消息、Agent 消息/委派、任务步骤、事件、审批、模型流式结果、Worker 结果、调度唤醒、取消与恢复全部作为信封进入目标 actor 的 mailbox，统一串行处理，外部系统只发消息不直接改状态。actor 在等待模型/Worker/HTTP 时只启动任务，不阻塞 mailbox，任务结果再以信封回来，因此取消和新消息可随时处理。Mailbox 是执行队列：接收的 Agent 消息直接追加到目标 Thread JSONL 的 `received_agent_message` 并创建 pending Run；内存 mailbox 可重建，不设独立 mailbox 文件或消息表。`DeliverAgentMessage` 由发送方 actor 发给目标 actor，目标 actor 落盘接收条目、排队 Run 后回执，因而目标忙碌时仍能投递并保证同一 Thread 单活跃 Run。
+
+## ADR-047 Actor 模型的补充边界
+
+1. 并发上限沿用需求 4.3：pending/running/waiting Run 都计入 Agent 的非终止执行数，达上限的新请求在写消息前拒绝；未达上限但同 Thread 已有活跃 Run 时排队为 pending，不再以 `RUN_ACTIVE` 拒绝。Agent 直接消息计目标上限，已满返回 `target_busy`，不追加接收条目、不创建 Run、不丢已有请求也不越限。
+2. 逐 token 的模型增量不进入 mailbox；流任务直接推 SSE、节流写 staging 文件，Actor 只接收开始/完成/失败/取消等生命周期消息。客户端断开不取消 Run。
+3. `delegate` 按需求 10 为每次任务新建私有 Thread，只把最终助手回复返回；`send_agent_message` 投递到目标 Agent 懒创建的 `agent_inbox` Thread，异步多轮交流，目标回复需通过自己的发送工具回到发送方，不自动回灌全部助手输出。
+4. `local_browser` 可执行路径每次调用时解析，允许 Agent 在持久化目录安装浏览器后立即使用；外部命令只有 Actor 持久化状态后才对调用方确认。
