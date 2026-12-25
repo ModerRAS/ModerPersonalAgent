@@ -212,3 +212,7 @@ ActorManager 负责同一 Thread 至多一个活 Actor，懒加载/卸载/重建
 ## ADR-051 Provider 层：协议族适配器 + 数据驱动预设 + 模块化认证
 
 Provider 接入按 PI pi-ai 的分层实现，而不是每个供应商写一套：Provider 预设是静态数据（provider id、API family、base URL、auth、模型目录/价格/能力），API 协议族是 Rust 适配器（openai-completions、anthropic-messages、openai-responses 含 Azure/Codex、google-generative-ai、google-vertex、bedrock-converse-stream、mistral-conversations，混合 provider 按模型路由），Auth 独立解析/刷新。规范消息包括 text/thinking/toolCall/toolResult/artifactRef/usage/stopReason/provider_meta；同 provider 回放不透明 thinking/Responses 状态，跨 provider 切换丢弃不兼容状态。API key 继续只存环境变量名引用；OAuth/云凭据放 config 目录受保护文件，只存 auth 引用，支持 PKCE/loopback/device-code/手动回退、单飞刷新和撤销错误；密钥/token 不进 DB/JSONL/日志/原始快照。先交付 OpenAI-compatible、Anthropic Messages、Google 等高频协议和 API key，再补 Responses/Vertex/Bedrock/Mistral 与 OAuth；图片生成/分类器/llama.cpp 等非工具聊天能力暂不纳入。错误语义保持：请求发出后丢失→unknown 不重试，明确 provider 错误→failed，取消→cancelled 且保留部分文本。
+
+## ADR-052 PI Provider 与 Agent Loop 拆为两个独立 Rust crate
+
+为让 Provider 层与 Agent Loop 能并行实现、各自以假端口测试并避免循环依赖，首批实现拆为 `personal-agent-pi-ai`（`crates/pi-ai`）与 `personal-agent-agent-loop`（`crates/agent-loop`）：前者拥有规范模型消息、流事件、Provider 目录/认证抽象与协议适配器；后者只依赖前者的规范类型，通过模型流、工具执行、上下文和事件端口运行，不依赖 HTTP、SQLite、Worker 或 Actor。旧 `model-gateway` 与 `agent-runtime` 暂时保持可用，后续通过适配层接入或替换，不做破坏性迁移。此决定只调整 ADR-050 中 loop 代码的落点，不改变 PI 风格内核、可取消部分文本和 Actor 留在 Thread 外层的语义；首批工作边界见 `specs/personal-agent/rust-port-contract.md`。

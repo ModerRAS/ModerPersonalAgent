@@ -348,7 +348,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 ### 8.1 Agent Loop 以 PI 内核为蓝本，用 Rust 重写
 
 - **不直接引入 Bun/Node/TypeScript 运行时。** 本机核对 `@oh-my-pi/pi-agent-core`：agent-loop、agent、compaction、proxy、run-collector、telemetry 都是 TypeScript/Bun 源码，Rust 仅在 pi-natives 加速库；整包带入会违背单 Rust 二进制、跨平台和低内存目标。OMP 只参考 compaction、事件流、工具钩子和上下文管理思路，不搬运行时。
-- **PI 核心内核很小，适合用 Rust 重写成 `agent-runtime` 内的独立 loop 模块。** 主要语义：`AgentMessage` 到 LLM message 的转换边界、流式事件、`AbortSignal` 式取消、工具调用循环、工具结果回灌、turn/agent 结束事件、可取消的部分文本。保留 MIT 版权声明；不搬 PI 的 TUI、内置 coding tools、扩展生态或 provider 全家桶。
+- **PI 核心内核很小，用 Rust 重写成独立 crate。** 首批代码拆成 `personal-agent-pi-ai`（`crates/pi-ai`，规范类型与 Provider 适配）和 `personal-agent-agent-loop`（`crates/agent-loop`，异步 loop 内核），便于并行实现和假端口测试；后续由 `agent-runtime` 通过适配层接入，不直接耦合旧 V1 循环。主要语义：`AgentMessage` 到 LLM message 的转换边界、流式事件、`AbortSignal` 式取消、工具调用循环、工具结果回灌、turn/agent 结束事件、可取消的部分文本。保留 MIT 版权声明；不搬 PI 的 TUI、内置 coding tools、扩展生态或 provider 全家桶。
 - **Actor 只在 Thread 外层。** Thread Coordinator/Actor 负责入站排队、选 Run、JSONL/SQLite 持久化、提交取消与对外事件；PI 风格 Agent Loop 是普通异步状态机/事件流，不知道 SQLite、JSONL、HTTP、gRPC、Worker 或 Actor 的存在。Agent Loop 不把每次模型回调/工具回调改造成 Actor 消息，只接受取消信号并向事件回调输出事件；长模型调用和 Worker 等待在 Actor 外任务运行，生命周期事件回 Actor。
 - **依赖注入的端口：** loop 只依赖 `ModelClient`（流式事件、abort、usage/error）、`ToolExecutor`（工具 schema 发现/执行/取消/unknown）、`ContextSource`（上下文消息与工具结果）、`EventSink`、取消令牌。Provider 具体实现只出现在 Model Gateway 之后；工具具体实现在 Tool Gateway 之后。
 - **工具边界：** PI 的内置文件/shell/edit 工具全部去除；文件、shell、其它本机/系统工具统一通过 Tool Gateway 路由到 Worker，Brain 不代跑。必须修改 Brain 自身控制面的动作（`delegate`、`remember`、审批/预算/控制任务）保留为 Tool Gateway 的 Brain 内部工具，不发给 Worker 反向控制 Brain。初期工具执行按顺序模式，不启用自动重试；只有明确只读且无副作用的调用才可考虑并行。
