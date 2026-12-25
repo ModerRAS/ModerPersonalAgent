@@ -96,7 +96,7 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 ### 1.1 运行时模型：Thread Actor + Mailbox
 
 - **执行单元是 Thread Actor**：一个 Thread 对应一个 actor，独占该 Thread 的 JSONL 写入、当前活跃 Run、待处理命令和等待状态。Agent 是逻辑身份，可以拥有多个 Thread Actor；每个 actor 独立串行，互不共享可变状态。这样既满足同一 Thread 同时最多一个活跃 Run，也允许不同 Thread 并行。
-- **所有输入统一作为信封进入 actor 的 mailbox**：用户消息、Agent 直接消息/委派指令、任务步骤、事件、审批决定、模型流式增量/完成、Worker Job 结果、调度唤醒、取消、恢复命令，都通过消息投递。HTTP 路由、调度器、Worker 连接和 Agent 工具都只发消息，不直接改另一个 Thread 的状态或日志。
+- **所有输入统一作为信封进入 actor 的 mailbox**：用户消息、Agent 直接消息/委派指令、任务步骤、事件、审批决定、模型/Worker 任务的完成、失败、取消回执、调度唤醒、取消、恢复命令，都通过消息投递。逐 token 流式增量不进入 mailbox（见下）。HTTP 路由、调度器、Worker 连接和 Agent 工具都只发消息，不直接改另一个 Thread 的状态或日志。
 - **actor 一次处理一个信封，但不等网络请求**：actor 处理消息时只做短状态转换/日志追加/数据库短事务；模型调用、Worker 调用、HTTP 投递等长操作作为任务在 actor 外执行，结果再作为 mailbox 信封送回。因此 actor 在 Run 等待模型或 Worker 时仍能立即处理 `Cancel`、新到消息和心跳控制，不会卡住整个邮箱。
 - **Mailbox 是执行队列，不是第二份消息历史**：信封被 actor 接收后，需要持久化的消息直接追加到接收方 Thread JSONL，待执行 Run 写 SQLite pending 状态；内存 mailbox 只是唤醒/命令通道。进程崩溃后从 JSONL 与 pending Run/恢复意图重建邮箱，不丢消息；**不创建单独的 mailbox JSONL、Redis 队列、`agent_messages` 表或消息内容表**。
 - actor 收到 `DeliverAgentMessage` 信封时先检查目标 Agent 的并发上限：已达上限直接回执 `target_busy`，不追加接收条目也不创建 Run；否则把 `received_agent_message` 追加到目标 Thread JSONL，再创建/排队目标 Run 并回执发送方的工具调用。目标 Thread 正在跑 Run 但 Agent 尚有并发额度时仍可接收并排队。取消信封直接作用于当前活跃 Run 的取消令牌和 Worker Job；等待队列中的 Run 按 FIFO 顺序逐个处理。
@@ -104,6 +104,7 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 - **Mailbox 不承载逐 token 流式数据**：模型流式任务把增量直接送入 SSE/订阅者并有节流地写 staging 文件，Actor 只接收开始、完成、失败/取消等生命周期信封，避免 mailbox 被 token 风暴淹没或重复占用内存。取消通过取消令牌直接打断流式任务，最终由 Actor 收口。
 - 外部命令（用户消息、取消、审批决定、投递消息）只有在 Actor 已把对应状态/条目持久化后才向调用方确认；Worker 的结果、产物提交等改变控制状态的事件也先经持久化确认。内存 mailbox 中尚未确认的短暂信封在进程崩溃后由控制表、pending Run 或恢复意图重建，不承诺未落盘的内存命令存活。
 - **Actor 是懒加载的工作集，不是常驻线程**：没有活跃 Run 且 mailbox 已排空的空闲 Thread Actor 可以从内存卸载，下次请求时从 JSONL + SQLite 状态重建；有活跃 Run、staging 流或待处理队列的 Actor 保持在内存。这样大量历史 Thread 不会各占一个常驻 Tokio task/上下文缓存，满足单进程内存目标。
+- **每 Thread 至多一个活 Actor，SQLite 仍是单写者**：ActorManager 串行决定创建、复用或卸载，两个并发请求不能给同一 Thread 创建两个写者，消息到达正在卸载的 Actor 时等待卸载完成后重建或复用。Thread Actor 不各自打开并发写连接，SQLite 写操作进入进程内单一 DB writer 队列并保持短事务；文件追加由各 Thread Actor 串行执行，两者仍用 §2.6 的意图/恢复规则对账。
 
 ## 2. 数据布局
 
@@ -140,13 +141,13 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 ### 2.2 Agent 间消息
 
 - 采用 Grok Bot 的模型：**Agent 直接发消息就是双方对话记录里的一等消息条目，不是独立信箱、不是跨文件引用，也不建通用 `agent_messages` 表。** Grok Bot 的 `SendToAgent` 工具参数是 `tool_call_id`、目标 Agent、消息、投递方式和可选的标题/模型/追踪任务；发送方记录 `sent_agent_message(recipient, text)`，接收方记录 `received_agent_message(sender, text)`，工具结果直接返回投递状态（送达、重复、目标不存在、禁止、不可达、无效目标）。
-- 本系统的 `send_agent_message` / `delegate` 是云端工具：发送方当前 Thread JSONL 追加 `sent_agent_message` 条目，写明目标 Agent/目标 Thread/发送方 Run、`tool_call_id`/幂等键、正文与附件引用；同时在接收方目标 Thread JSONL 直接追加 `received_agent_message` 条目，保存发送方身份、正文和来源 `tool_call_id`。两侧各自在自己的 JSONL 中保存正文，不再用 mailbox 文件、内容哈希或 `thread_entry_id` 把接收条目指回首条目。
+- 本系统的 `send_agent_message` / `delegate` 是云端工具：投递成功时，接收方目标 Thread JSONL 直接追加 `received_agent_message` 条目（发送方身份、正文、附件引用、来源 `tool_call_id`），发送方当前 Thread JSONL 追加 `sent_agent_message` 条目（目标 Agent/Thread、发送方 Run、`tool_call_id`/幂等键、正文与附件引用）。两侧各自在自己的 JSONL 中保存正文，不再用 mailbox 文件、内容哈希或 `thread_entry_id` 把接收条目指回首条目。
 - 两种工具的 Thread 落点固定：`delegate` 按需求 10 每次为任务新建目标私有 Thread，并把最终助手回复作为工具结果交还发起方；`send_agent_message` 投递到目标 Agent 专属的 `agent_inbox` Thread（每个 Agent 懒创建一个，`owner_agent_id` 是该 Agent，`metadata_json.purpose=agent_inbox`），用于长期、多轮、异步的直接交流。`send_agent_message` 的结果只表示已投递入目标档案；目标回复时同样调用 `send_agent_message` 回到发送方的对应 Thread，不自动把目标所有助手文本都回灌给发送方。
-- 发送动作是向目标 Thread Actor 发送 `DeliverAgentMessage` 信封（若目标是新建委派 Thread，则由 Agent 路由器创建 Thread Actor 后投递）；目标 actor 在 mailbox 中串行处理该信封，追加接收条目、落 pending Run 并返回投递回执。发送方等待回执并把结果写为工具结果；重复的 `tool_call_id` 直接返回之前的回执。
+- 发送顺序：发送方 Actor 先向目标 Thread Actor 发送 `DeliverAgentMessage` 信封（若目标是新建委派 Thread，则由 Agent 路由器创建 Thread Actor 后投递）；目标 Actor 在 mailbox 中串行检查目标状态/并发/幂等，成功后先追加接收条目、持久化 pending Run/状态并返回 `delivered` 回执；发送方 Actor 收到成功回执后才追加 `sent_agent_message` 条目和工具结果。`target_busy`、`forbidden`、`target_not_found`、`invalid_target`、`unreachable` 只写工具调用失败结果，不写 `sent_agent_message` 或接收条目。发送方在目标已持久化、自己尚未写完这两条记录时崩溃，发送方工具调用/Run 按既有规则进入 `unknown`，不自动重发；目标留下的接收条目是已投递事实，不能因此重复触发。
 - 接收条目是接收方的正常对话输入：触发一个 `trigger_type=agent`、`fork_type=delegation`（委派）或直接消息 Run，并进入它的上下文。目标 Thread 已有活跃 Run 时，先把接收条目写入 JSONL，再创建 `pending` Run 排队，等该 Thread 空闲后按顺序执行；同一 Thread 仍最多一个活跃 Run。
 - 直接 Agent 消息、委派指令和外部事件都属于外部不可信输入：只能作为接收方上下文中的非系统来源（记录到快照的 `untrusted_sources`），不能提升成 system prompt 或绕过本地审批/权限；接收方模型不能因为消息发送者是另一个 Agent 就获得发送方的记忆、工具权限或私有 Thread 访问权。
 - 直接消息和委派的可见性：发送方看到自己的发送条目与工具结果；接收方只看到收到的这条消息和它自己的对话，不获得发送方或其他 Thread 的历史；委派只把目标的最终助手回复作为工具结果交还发起方（同时保留在目标 Thread 中）。
-- 投递结果作为发送方工具调用结果，状态集合至少包括 `delivered`（附目标 Thread/Run）、`duplicate`、`target_not_found`、`forbidden`、`invalid_target`、`unreachable`。`tool_call_id`/幂等键稳定，重复调用直接返回原结果，不再追加条目、不再触发目标 Run；并发投递/写入由目标 Thread 单写者串行化。
+- 投递结果作为发送方工具调用结果，状态集合至少包括 `delivered`（附目标 Thread/Run）、`duplicate`、`target_busy`、`target_not_found`、`forbidden`、`invalid_target`、`unreachable`。`tool_call_id`/幂等键稳定：发送方工具网关按幂等键复用既有成功结果；目标 Actor 也从自己 JSONL 的 `received_agent_message` 重建 `source_tool_call_id → 回执` 的易失索引，重复信封直接返回原回执，不再追加接收条目或触发 Run，不另建幂等表。并发投递/写入由目标 Thread Actor 串行化。
 - 删除 SQLite 的通用 `agent_messages` 表。委派 API 需要按幂等键返回原记录时，只保留仅含控制字段的委派记录（发送/目标 Agent、目标 Thread/Run、来源 Run、幂等键、状态、时间），正文仍在双方 JSONL；重复消息与投递结果不保存第二份正文。
 
 ### 2.3 其他大对象
@@ -215,6 +216,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 - 支持中文和 1–2 字符短词；不依赖 trigram；可支持多个关键词 AND。返回条目 ID、Thread/Agent、时间、命中片段和有限上下文；默认上限 20、最大 100。
 - 权限过滤必须在选择文件时完成，不能先扫描全部再裁剪结果；不暴露私有 Thread、未授权记忆或内部对象。
 - 不建持久搜索索引；如以后性能需要，可选用外部 ripgrep 加速，但只能扫描允许的文件并保持同样语义，不把全文复制回 SQLite。
+- 搜索只覆盖已提交的 Thread JSONL 和可读记忆对象，不扫描 `staging` 半成品；未完成的流式正文只在完成/取消定稿后进入搜索结果。
 
 ### 2.9 备份、恢复与清理
 
@@ -350,3 +352,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 18. **数据保护与保留：** 日志、JSONL、对象、备份按敏感数据设置权限；API 返回/搜索不泄露未授权内容；原始日志不自动清理，摘要/压缩不删原文；备份/归档由用户管理；对话/日志内容中的模型输入输出不会进入 tracing 的明文日志或审计 details。
 19. **数据库生命周期：** 未发布生产版本，V1 数据文件不做迁移兼容；V2 用新的初始迁移重建数据库，启动遇到旧 V1 schema 时明确拒绝并提示删除/重建开发数据，不自动把内联正文搬入新结构。SQLite 保留 WAL、外键、busy timeout、单写者和自动迁移；备份使用一致性快照并包含 WAL 外的完整数据。
 20. **完成定义：** 先落实本设计的 schema/日志/Worker 协议与实现，再同一分支线性提交并 push；每项功能必须有自动化测试或实际 CI 证据，Docker 镜像在 GitHub Actions 实际构建、推送并 pull/启动验证之前不得声称可用；Windows 构建/测试和 systemd 路径同样列为一等验收。
+21. **ActorManager 单实例与数据库单写者：** 同一 Thread 在任意时刻最多只有一个活 Actor；懒加载、卸载、重建由 ActorManager 串行决定，并发到达的消息不能触发两个 Actor 写同一 JSONL。Thread Actor 的 SQLite 操作统一送入进程内单一 DB writer 队列，短事务提交，网络请求不在事务内；文件追加与 SQLite 确认仍按 §2.6 意图协议对账。
+22. **直接消息的失败与崩溃窗口：** 成功投递时目标 Actor 先追加接收条目并持久化 pending Run，再回 `delivered`；发送方收到成功回执后才追加 `sent_agent_message` 和工具结果。`target_busy` 等失败只写工具结果，不伪造发送/接收历史。目标已持久化而发送方尚未收尾时崩溃，发送方 Run/工具调用按 `unknown` 收口不重发；目标 Actor 从自身 JSONL 重建 `source_tool_call_id` 幂等回执索引，重复投递不重复追加或触发，不建额外消息表。
+23. **停用、归档与排队 Run：** 停用 Agent 后拒绝新用户消息、委派和直接消息；之前已创建的 pending Run 不再启动，在开始前以明确错误标记 failed（不调用模型）；正在执行的 Run 按取消/完成状态机收口。归档 Agent/Thread 要求没有非终止 Run，否则拒绝；已归档 Thread 不再接受消息或投递。
+24. **取消排队中的 Run：** 对同一 Thread 的 pending Run 可以显式取消：Run 标 cancelled、从该 Thread 队列移除，不再启动模型；已经写入 JSONL 的用户消息保留为历史，后续 pending 消息继续按 FIFO 执行。`stream: true` 对排队消息等待它开始/结束，客户端断开不取消，取消仍只能通过显式取消接口。

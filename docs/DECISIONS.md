@@ -200,3 +200,7 @@ Worker ArtifactUpload 改为元数据/分块/完成三段式，大输出、DOM�
 ## ADR-048 取消浏览器工具抽象
 
 原需求 17 曾点名 `local_browser` 及其审批、环回例外，V1 据此实现了独立浏览器工具和配置。重新从能力模型审视：浏览器不是 Worker 的通用原语，只是 Agent 可以安装并启动的一个程序，单独抽象会把具体软件形态写进协议、配置、审批和权限模型。V2 删除 `local_browser` 工具、`browser_bin`、`host_allow`、浏览器专用环回豁免和 DOM/浏览器解析；Worker 只保留文件读取/列表/写入、shell 和 echo 原语。Agent 通过被允许的 shell 安装 Chromium/Playwright/Node 等到持久化工作目录或 home，写脚本后由 shell 启动，由 JobScope 统一捕获并清理整个进程树，输出按普通产物上传。`local_fs_write` 与 `local_shell`（含通过 shell 启动的浏览器）仍需要云端审批和命令白名单；网络限制由部署者的系统/容器网络策略负责。需求 17 的用户故事、第 5 和第 7 条已同步修订。
+
+## ADR-049 Actor 单实例、跨 Actor 投递顺序与排队 Run 边界
+
+ActorManager 负责同一 Thread 至多一个活 Actor，懒加载/卸载/重建互斥；Thread Actor 的 SQLite 操作进入全局单写者队列，JSONL 仍由该 Thread Actor 独占追加。Agent 直接消息按目标先落盘、回 delivered、发送方再追加 sent_agent_message/工具结果的顺序完成；target_busy 等拒绝只写工具失败结果；目标 Actor 从自身 JSONL 的 source_tool_call_id 重建幂等回执，不建消息/回执表；跨 Actor 崩溃窗口归入发送方 unknown，不自动重发。停用 Agent 拒绝新请求，已排队 pending Run 在开始前标 failed；归档 Agent/Thread 要求无非终止 Run；取消 pending Run 保留已写用户消息、移出队列、后续 FIFO 继续。搜索和流式正文不把 staging 半成品纳入。
