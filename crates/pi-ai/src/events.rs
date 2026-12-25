@@ -117,4 +117,3 @@ pub enum AssistantMessageEvent {
 /// so callers never need to distinguish stream errors from protocol errors.
 pub type AssistantMessageEventStream =
     Pin<Box<dyn Stream<Item = AssistantMessageEvent> + Send + 'static>>;
-

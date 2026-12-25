@@ -345,6 +345,8 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 
 ## 8. Agent Loop 内核与 Provider 层（实施基线）
 
+> **实施状态（2026-12-26）：** 首批两个库 crate 已实现，`pi-ai` 覆盖 OpenAI Chat Completions、Anthropic Messages、Google Generative AI 与环境变量 API key，`agent-loop` 提供无持久化的 PI 风格异步内核；两者均已通过本地 fixture/注入端口测试，尚未接入旧 runtime/API/Worker。它们的范围与后续持久执行层待补项见 [rust-port-contract.md](rust-port-contract.md)。
+
 ### 8.1 Agent Loop 以 PI 内核为蓝本，用 Rust 重写
 
 - **不直接引入 Bun/Node/TypeScript 运行时。** 本机核对 `@oh-my-pi/pi-agent-core`：agent-loop、agent、compaction、proxy、run-collector、telemetry 都是 TypeScript/Bun 源码，Rust 仅在 pi-natives 加速库；整包带入会违背单 Rust 二进制、跨平台和低内存目标。OMP 只参考 compaction、事件流、工具钩子和上下文管理思路，不搬运行时。

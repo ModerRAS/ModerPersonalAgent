@@ -55,20 +55,15 @@ impl Usage {
 }
 
 /// Terminal status of an assistant turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum StopReason {
+    #[default]
     Stop,
     Length,
     ToolUse,
     Error,
     Aborted,
-}
-
-impl Default for StopReason {
-    fn default() -> Self {
-        Self::Stop
-    }
 }
 
 /// One model content item. Unknown provider-specific replay state belongs in
@@ -117,7 +112,11 @@ impl ContentBlock {
     /// View a tool-call block as an owned ToolCall. Returns None for other blocks.
     pub fn as_tool_call(&self) -> Option<ToolCall> {
         match self {
-            Self::ToolCall { id, name, arguments } => Some(ToolCall {
+            Self::ToolCall {
+                id,
+                name,
+                arguments,
+            } => Some(ToolCall {
                 id: id.clone(),
                 name: name.clone(),
                 arguments: arguments.clone(),
@@ -173,7 +172,11 @@ pub struct AssistantMessage {
 
 impl AssistantMessage {
     /// Create an empty assistant accumulator with normalized model metadata.
-    pub fn empty(api: impl Into<String>, provider: impl Into<String>, model: impl Into<String>) -> Self {
+    pub fn empty(
+        api: impl Into<String>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
         Self {
             content: Vec::new(),
             api: api.into(),
@@ -201,7 +204,10 @@ impl AssistantMessage {
 
     /// All tool-call blocks in content order.
     pub fn tool_calls(&self) -> Vec<ToolCall> {
-        self.content.iter().filter_map(ContentBlock::as_tool_call).collect()
+        self.content
+            .iter()
+            .filter_map(ContentBlock::as_tool_call)
+            .collect()
     }
 
     /// Convert the terminal reason to the message form.
@@ -265,4 +271,3 @@ pub struct ToolDefinition {
     /// JSON schema for the object passed as `arguments`.
     pub parameters: Value,
 }
-

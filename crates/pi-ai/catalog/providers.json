@@ -1,0 +1,376 @@
+[
+  {
+    "id": "gpt-4o",
+    "provider": "openai",
+    "name": "GPT-4o",
+    "api": "openai-completions",
+    "baseUrl": "https://api.openai.com/v1",
+    "contextWindow": 128000,
+    "maxTokens": 16384,
+    "reasoning": false,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 2500000,
+      "outputMicrosPerMillion": 10000000,
+      "cacheReadMicrosPerMillion": 1250000,
+      "cacheWriteMicrosPerMillion": 0
+    },
+    "maxTokensField": "max_completion_tokens",
+    "streamUsage": true
+  },
+  {
+    "id": "gpt-4o-mini",
+    "provider": "openai",
+    "name": "GPT-4o mini",
+    "api": "openai-completions",
+    "baseUrl": "https://api.openai.com/v1",
+    "contextWindow": 128000,
+    "maxTokens": 16384,
+    "reasoning": false,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 150000,
+      "outputMicrosPerMillion": 600000,
+      "cacheReadMicrosPerMillion": 75000,
+      "cacheWriteMicrosPerMillion": 0
+    },
+    "maxTokensField": "max_completion_tokens",
+    "streamUsage": true
+  },
+  {
+    "id": "gpt-4.1",
+    "provider": "openai",
+    "name": "GPT-4.1",
+    "api": "openai-completions",
+    "baseUrl": "https://api.openai.com/v1",
+    "contextWindow": 1047576,
+    "maxTokens": 32768,
+    "reasoning": false,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 2000000,
+      "outputMicrosPerMillion": 8000000,
+      "cacheReadMicrosPerMillion": 500000,
+      "cacheWriteMicrosPerMillion": 0
+    },
+    "maxTokensField": "max_completion_tokens",
+    "streamUsage": true
+  },
+  {
+    "id": "gpt-4.1-mini",
+    "provider": "openai",
+    "name": "GPT-4.1 mini",
+    "api": "openai-completions",
+    "baseUrl": "https://api.openai.com/v1",
+    "contextWindow": 1047576,
+    "maxTokens": 32768,
+    "reasoning": false,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 400000,
+      "outputMicrosPerMillion": 1600000,
+      "cacheReadMicrosPerMillion": 100000,
+      "cacheWriteMicrosPerMillion": 0
+    },
+    "maxTokensField": "max_completion_tokens",
+    "streamUsage": true
+  },
+  {
+    "id": "gpt-5",
+    "provider": "openai",
+    "name": "GPT-5",
+    "api": "openai-completions",
+    "baseUrl": "https://api.openai.com/v1",
+    "contextWindow": 400000,
+    "maxTokens": 128000,
+    "reasoning": true,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "thinkingLevels": [
+      "minimal",
+      "low",
+      "medium",
+      "high"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 1250000,
+      "outputMicrosPerMillion": 10000000,
+      "cacheReadMicrosPerMillion": 125000,
+      "cacheWriteMicrosPerMillion": 0
+    },
+    "maxTokensField": "max_completion_tokens",
+    "streamUsage": true
+  },
+  {
+    "id": "gpt-5-mini",
+    "provider": "openai",
+    "name": "GPT-5 mini",
+    "api": "openai-completions",
+    "baseUrl": "https://api.openai.com/v1",
+    "contextWindow": 400000,
+    "maxTokens": 128000,
+    "reasoning": true,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "thinkingLevels": [
+      "minimal",
+      "low",
+      "medium",
+      "high"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 250000,
+      "outputMicrosPerMillion": 2000000,
+      "cacheReadMicrosPerMillion": 25000,
+      "cacheWriteMicrosPerMillion": 0
+    },
+    "maxTokensField": "max_completion_tokens",
+    "streamUsage": true
+  },
+  {
+    "id": "o3",
+    "provider": "openai",
+    "name": "o3",
+    "api": "openai-completions",
+    "baseUrl": "https://api.openai.com/v1",
+    "contextWindow": 200000,
+    "maxTokens": 100000,
+    "reasoning": true,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "thinkingLevels": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 2000000,
+      "outputMicrosPerMillion": 8000000,
+      "cacheReadMicrosPerMillion": 500000,
+      "cacheWriteMicrosPerMillion": 0
+    },
+    "maxTokensField": "max_completion_tokens",
+    "streamUsage": true
+  },
+  {
+    "id": "o4-mini",
+    "provider": "openai",
+    "name": "o4-mini",
+    "api": "openai-completions",
+    "baseUrl": "https://api.openai.com/v1",
+    "contextWindow": 200000,
+    "maxTokens": 100000,
+    "reasoning": true,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "thinkingLevels": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 1100000,
+      "outputMicrosPerMillion": 4400000,
+      "cacheReadMicrosPerMillion": 275000,
+      "cacheWriteMicrosPerMillion": 0
+    },
+    "maxTokensField": "max_completion_tokens",
+    "streamUsage": true
+  },
+  {
+    "id": "claude-opus-4-5",
+    "provider": "anthropic",
+    "name": "Claude Opus 4.5",
+    "api": "anthropic-messages",
+    "baseUrl": "https://api.anthropic.com",
+    "contextWindow": 200000,
+    "maxTokens": 64000,
+    "reasoning": true,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "thinkingLevels": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 5000000,
+      "outputMicrosPerMillion": 25000000,
+      "cacheReadMicrosPerMillion": 500000,
+      "cacheWriteMicrosPerMillion": 6250000
+    }
+  },
+  {
+    "id": "claude-sonnet-4-5",
+    "provider": "anthropic",
+    "name": "Claude Sonnet 4.5",
+    "api": "anthropic-messages",
+    "baseUrl": "https://api.anthropic.com",
+    "contextWindow": 200000,
+    "maxTokens": 64000,
+    "reasoning": true,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "thinkingLevels": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 3000000,
+      "outputMicrosPerMillion": 15000000,
+      "cacheReadMicrosPerMillion": 300000,
+      "cacheWriteMicrosPerMillion": 3750000
+    }
+  },
+  {
+    "id": "claude-haiku-4-5",
+    "provider": "anthropic",
+    "name": "Claude Haiku 4.5",
+    "api": "anthropic-messages",
+    "baseUrl": "https://api.anthropic.com",
+    "contextWindow": 200000,
+    "maxTokens": 64000,
+    "reasoning": true,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "thinkingLevels": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 1000000,
+      "outputMicrosPerMillion": 5000000,
+      "cacheReadMicrosPerMillion": 100000,
+      "cacheWriteMicrosPerMillion": 1250000
+    }
+  },
+  {
+    "id": "gemini-2.5-pro",
+    "provider": "google",
+    "name": "Gemini 2.5 Pro",
+    "api": "google-generative-ai",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "contextWindow": 1048576,
+    "maxTokens": 65536,
+    "reasoning": true,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "thinkingLevels": [
+      "minimal",
+      "low",
+      "medium",
+      "high"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 1250000,
+      "outputMicrosPerMillion": 10000000,
+      "cacheReadMicrosPerMillion": 125000,
+      "cacheWriteMicrosPerMillion": 0,
+      "tiers": [
+        {
+          "inputTokensAbove": 200000,
+          "inputMicrosPerMillion": 2500000,
+          "outputMicrosPerMillion": 15000000,
+          "cacheReadMicrosPerMillion": 250000,
+          "cacheWriteMicrosPerMillion": 0
+        }
+      ]
+    }
+  },
+  {
+    "id": "gemini-2.5-flash",
+    "provider": "google",
+    "name": "Gemini 2.5 Flash",
+    "api": "google-generative-ai",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "contextWindow": 1048576,
+    "maxTokens": 65536,
+    "reasoning": true,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "thinkingLevels": [
+      "minimal",
+      "low",
+      "medium",
+      "high"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 300000,
+      "outputMicrosPerMillion": 2500000,
+      "cacheReadMicrosPerMillion": 30000,
+      "cacheWriteMicrosPerMillion": 0
+    }
+  },
+  {
+    "id": "gemini-2.5-flash-lite",
+    "provider": "google",
+    "name": "Gemini 2.5 Flash-Lite",
+    "api": "google-generative-ai",
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "contextWindow": 1048576,
+    "maxTokens": 65536,
+    "reasoning": true,
+    "tools": true,
+    "input": [
+      "text",
+      "image"
+    ],
+    "thinkingLevels": [
+      "minimal",
+      "low",
+      "medium",
+      "high"
+    ],
+    "pricing": {
+      "inputMicrosPerMillion": 100000,
+      "outputMicrosPerMillion": 400000,
+      "cacheReadMicrosPerMillion": 10000,
+      "cacheWriteMicrosPerMillion": 0
+    }
+  }
+]
