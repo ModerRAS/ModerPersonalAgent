@@ -50,3 +50,13 @@
 - 测试实际执行 `cargo test --offline -p <package>`；还须通过 `cargo fmt --check`（仅自己的 crate）与 `cargo clippy --offline -p <package> --all-targets -- -D warnings`，MSRV 1.85。
 - 保留上游 MIT 版权归属说明；可参考行为和重写，不把上游整套源码逐字搬入。说明哪些语义来自 PI/OMP 观察，哪些是项目新增。
 - 完成后报告：公开 API、已实现/未实现项、测试与 lint 的实际结果、任何与其他 crate 接口相关的限制。不要提交或推送。
+
+## 与 V2 持久执行层的边界（2026-12-26 定稿）
+
+- `personal-agent-agent-loop` 是纯内存异步内核，不保存程序计数器、不持久化等待、也不要求工具端口返回可挂起的 Future。它在进程内正常等待模型流、审批型工具和 Worker 工具；硬崩溃时在途 loop 和未完整输出的流丢失。
+- 驱动层在完整消息结束的事件边界提交已完成的 user/assistant/toolResult 消息。已提交历史是恢复日志；只需在模型请求派发、审批消费、Worker 派发、跨 Agent 投递等外部副作用边界另记轻量尝试。
+- 恢复不复活旧 loop。后续模型轮次用已提交历史新建 continuation；末尾必须有 user 或 toolResult。对 assistant 已提交但缺少结果且尚未派发的工具调用，由驱动在审批/执行一次并提交 toolResult 后再继续；已派发的调用按尝试终态决定，`unknown` 不重发。
+- `staging` 只是实时缓冲，硬崩溃丢弃，不据它再追加一条 cancelled/failed 终态。活跃进程内的取消/超时仍由 loop 收口并提交带部分文本的完整消息。
+- `Provider` 目前把认证/配置/HTTP/SSE/协议错误都包成首个 `Start` 后的终态 `Error` 事件；外层驱动必须结合发送前校验与模型尝试状态判断是否真的派发过，不能把所有 `Error` 直接映射为 `failed`。`agent-loop` 对 `ToolOutcome::Unknown` 停止本次 run，外层不得把它当普通工具错误自动 `continue`。
+- Worker 是 Agent 显式选择的命名执行机器。`agent-loop` 只管工具端口；`worker_id` 的选择、按目标排队和审批绑定均在工具调用参数/网关与控制面实现，不在 loop 内自动选机或重试。
+- 已知未完成：审批等待、预算/并发预留、Run 租约与驱动重组、工具 `unknown` 终态持久化适配器均属于后续 V2 运行时实现，不属于这两个库 crate 的首批交付。

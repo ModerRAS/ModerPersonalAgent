@@ -216,3 +216,11 @@ Provider 接入按 PI pi-ai 的分层实现，而不是每个供应商写一套�
 ## ADR-052 PI Provider 与 Agent Loop 拆为两个独立 Rust crate
 
 为让 Provider 层与 Agent Loop 能并行实现、各自以假端口测试并避免循环依赖，首批实现拆为 `personal-agent-pi-ai`（`crates/pi-ai`）与 `personal-agent-agent-loop`（`crates/agent-loop`）：前者拥有规范模型消息、流事件、Provider 目录/认证抽象与协议适配器；后者只依赖前者的规范类型，通过模型流、工具执行、上下文和事件端口运行，不依赖 HTTP、SQLite、Worker 或 Actor。旧 `model-gateway` 与 `agent-runtime` 暂时保持可用，后续通过适配层接入或替换，不做破坏性迁移。此决定只调整 ADR-050 中 loop 代码的落点，不改变 PI 风格内核、可取消部分文本和 Actor 留在 Thread 外层的语义；首批工作边界见 `specs/personal-agent/rust-port-contract.md`。
+
+## ADR-053 恢复以已提交完整消息为界，外部副作用另记尝试
+
+回读 PI 1.5.0：`Agent`/`agentLoop` 只维护内存消息与工具状态；产品外壳仅在完整消息结束时写会话 JSONL，流中 token 不持久化。重启时重建上下文并空闲，`continue` 只从末尾 user/toolResult 边界发起新模型调用；孤立 tool call 仅由 pi-ai 在请求转换层临时补 `isError` 结果，OMP 则从模型投影中剥离，均不把它当持久工具结果。因此 V2 不把 loop 改成可挂起工作流引擎，不要求检查点或 Deferred 工具端口；每个 Run 固定分支与输入前缀，恢复时不复活旧 loop。审批等待且未派发时，审批通过后由驱动执行一次并提交真实 toolResult，再新建 continuation；有已提交 toolResult 且无在途模型尝试时可安全继续；模型请求或 Worker `JobStart` 已发出而无终态则 `unknown`，不重发。`staging` 只是实时缓冲，硬崩溃丢弃；活跃进程内取消/超时仍保留部分文本并正常提交。虽然 PI 的提示性补洞保持协议可回放，它不能证明外部副作用是否发生，故 V2 在模型派发、审批消费、Worker 派发和跨 Agent 投递边界记录轻量尝试与唯一终态；不能用供应商原始 `tool_call_id` 当全局幂等键。Run 驱动持有租约，持久等待有唤醒条件或截止时间，使任务 panic/被杀不会永远留在 running。
+
+## ADR-054 Worker 是 Agent 显式选择的执行机器
+
+Worker 代表不同的可执行机器和持久工作区，不是可互换的调度资源。Brain 向 Agent 暴露 Worker 清单（ID、在线状态、平台、允许目录与用途），Agent 通过工具参数（或自身配置的明确默认目标）选择 `worker_id`；Brain 仅做鉴权、按目标排队、派发与接收结果，不按空闲情况分配 Worker，不做负载均衡、透明改派或自动故障转移。目标忙时调用进入该 Worker 的持久 FIFO 队列并受自身 deadline 限制，可显式取消；离线或策略不允许时返回明确失败，由 Agent 决定稍后新调用重试或显式改用另一台机器。需要审批的调用绑定目标 Worker、工作目录、参数、payload hash 与策略版本；审批不会因目标不可用而漂移到另一机器。跨 Worker 的工作环境迁移由 Agent 自己的文件/产物操作显式完成，不属于调度器职责。

@@ -106,6 +106,14 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 - **Actor 是懒加载的工作集，不是常驻线程**：没有活跃 Run 且 mailbox 已排空的空闲 Thread Actor 可以从内存卸载，下次请求时从 JSONL + SQLite 状态重建；有活跃 Run、staging 流或待处理队列的 Actor 保持在内存。这样大量历史 Thread 不会各占一个常驻 Tokio task/上下文缓存，满足单进程内存目标。
 - **每 Thread 至多一个活 Actor，SQLite 仍是单写者**：ActorManager 串行决定创建、复用或卸载，两个并发请求不能给同一 Thread 创建两个写者，消息到达正在卸载的 Actor 时等待卸载完成后重建或复用。Thread Actor 不各自打开并发写连接，SQLite 写操作进入进程内单一 DB writer 队列并保持短事务；文件追加由各 Thread Actor 串行执行，两者仍用 §2.6 的意图/恢复规则对账。
 
+### 1.2 恢复与提交：完整消息是恢复点，loop 本身不持久化
+
+- **Agent Loop 是纯内存异步内核，不理解数据库、重启或恢复。** 它不保存程序计数器，也不要求工具端口返回“稍后可恢复的 Future”；输入是历史与 prompt，输出是完整消息和事件。进程存活时的取消/超时由该 loop 协作收口并保留部分文本；硬崩溃时在途流直接丢失。
+- **已提交的完整对话消息就是恢复日志。** `staging/<run_id>.jsonl` 只是实时缓冲：正常完成或活跃进程内取消/超时，由 loop 收口为完整消息再提交；进程硬崩溃则丢弃 staging，不据它补造终态。恢复程序从对话尾部与少量控制记录推导下一步：已提交 assistant 中尚无结果的 tool call 是待办清单，已有结果的不再执行。
+- **恢复不复活旧 loop，而是新建 continuation。** 每个 Run 固定分支和输入前缀（`base_entry_id/base_seq`），loop 只消费该前缀及本 Run 自己提交的条目，运行中新到消息留给后续 Run。恢复规则：等待审批且尚未派发的动作，批准后由驱动执行一次、提交真实 toolResult，再以末尾为 toolResult 的新调用继续；工具结果已提交且没有在途模型尝试，可安全新建 `continue_run`；模型请求或 Worker `JobStart` 已发出但没有唯一终态，则记 `unknown`，保留占用与费用敞口，不重发也不自动续跑。
+- **只有外部副作用边界需要轻量尝试账本，不是每步写检查点。** 模型请求、审批消费、Worker 派发、Agent 消息投递等在提交/发送前持久化尝试记录（唯一 attempt/幂等身份、目标、状态、固定输入或 payload 哈希）；结果/明确终态先提交再 ACK，重复回执按终态身份幂等。取消与完成竞争由唯一终态裁决；`unknown` 保存迟到证据供对账，但不被自动改写成成功。普通对话条目的追加仍只需覆盖半行的意图恢复，不能从“JSONL 中出现结果”反推外部动作成功。
+- **Run 不会靠内存永远停在 running。** 每个 pending/running/waiting Run 都有持久唤醒条件或截止时间，以及一个驱动租约；等待由状态与等待代次 CAS 推进。顶层 supervisor 捕获 loop panic/异常退出，启动与周期巡检把没有活驱动租约的孤儿 Run 收口为可安全继续、failed 或 unknown；重启只从已提交事实重建，不重放协作者闭包。
+
 ## 2. 数据布局
 
 `data_dir`（默认见配置）下分四类：
@@ -128,7 +136,7 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 - `id/parent_id` 形成树：正常对话是线性链，Sibling 分支可以以后追加；压缩、分支摘要、编辑上下文都用新条目表示，旧条目永不改写或删除。
 - 已提交条目只追加、不 UPDATE、不 DELETE。文件尾部若因崩溃留下没有换行的半行或无法解析的最后一行，恢复时截断到最后一条完整条目；中间完整行损坏则报告档案损坏，不静默跳过。
 - 在线读取/搜索只消费到读取开始时的最后一个换行符为止；追加中的尾部半行不等于已提交消息。新文件先写 header 并 fsync，再提交 SQLite thread；启动恢复清理/接管无对应 thread 的空文件，缺少 header 的非法文件报错。
-- 流式生成时增量写 `staging/<run_id>.jsonl`，不写 Thread JSONL。正常完成、取消、超时或恢复时，把已生成的部分整理成一条完整消息条目（`complete`、`cancelled` 或 `failed`）追加到 Thread，再删除 staging；取消必须保留已生成正文。
+- 流式生成时增量只写 `staging/<run_id>.jsonl` 作为实时缓冲，不写 Thread JSONL。正常完成、活跃进程内取消或超时，由 loop 收口为一条完整消息条目（`complete`、`cancelled` 或 `failed`）追加到 Thread，再删除 staging；取消必须保留已生成正文。硬崩溃直接丢弃 staging，不根据它恢复或再追加终态，Run 按 §1.2 的尝试状态收口。
 
 示例：
 
@@ -143,12 +151,12 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 - 采用 Grok Bot 的模型：**Agent 直接发消息就是双方对话记录里的一等消息条目，不是独立信箱、不是跨文件引用，也不建通用 `agent_messages` 表。** Grok Bot 的 `SendToAgent` 工具参数是 `tool_call_id`、目标 Agent、消息、投递方式和可选的标题/模型/追踪任务；发送方记录 `sent_agent_message(recipient, text)`，接收方记录 `received_agent_message(sender, text)`，工具结果直接返回投递状态（送达、重复、目标不存在、禁止、不可达、无效目标）。
 - 本系统的 `send_agent_message` / `delegate` 是云端工具：投递成功时，接收方目标 Thread JSONL 直接追加 `received_agent_message` 条目（发送方身份、正文、附件引用、来源 `tool_call_id`），发送方当前 Thread JSONL 追加 `sent_agent_message` 条目（目标 Agent/Thread、发送方 Run、`tool_call_id`/幂等键、正文与附件引用）。两侧各自在自己的 JSONL 中保存正文，不再用 mailbox 文件、内容哈希或 `thread_entry_id` 把接收条目指回首条目。
 - 两种工具的 Thread 落点固定：`delegate` 按需求 10 每次为任务新建目标私有 Thread，并把最终助手回复作为工具结果交还发起方；`send_agent_message` 投递到目标 Agent 专属的 `agent_inbox` Thread（每个 Agent 懒创建一个，`owner_agent_id` 是该 Agent，`metadata_json.purpose=agent_inbox`），用于长期、多轮、异步的直接交流。`send_agent_message` 的结果只表示已投递入目标档案；目标回复时同样调用 `send_agent_message` 回到发送方的对应 Thread，不自动把目标所有助手文本都回灌给发送方。
-- 发送顺序：发送方 Actor 先向目标 Thread Actor 发送 `DeliverAgentMessage` 信封（若目标是新建委派 Thread，则由 Agent 路由器创建 Thread Actor 后投递）；目标 Actor 在 mailbox 中串行检查目标状态/并发/幂等，成功后先追加接收条目、持久化 pending Run/状态并返回 `delivered` 回执；发送方 Actor 收到成功回执后才追加 `sent_agent_message` 条目和工具结果。`target_busy`、`forbidden`、`target_not_found`、`invalid_target`、`unreachable` 只写工具调用失败结果，不写 `sent_agent_message` 或接收条目。发送方在目标已持久化、自己尚未写完这两条记录时崩溃，发送方工具调用/Run 按既有规则进入 `unknown`，不自动重发；目标留下的接收条目是已投递事实，不能因此重复触发。
+- 发送顺序：每次调用由工具网关生成全局唯一 `delivery_id`，并把发送方 Run/tool call、发送方 Agent 幂等键、目标 Agent/Thread、payload 哈希写入只含控制字段的 `agent_deliveries`（不存正文）；模型或供应商的 `tool_call_id` 只在所属 Run 内有效，不能单独作全局幂等键。发送方 Actor 向目标 Thread Actor 发送携带 `delivery_id` 的 `DeliverAgentMessage` 信封（新建委派 Thread 由 Agent 路由器幂等创建）；目标 Actor 串行检查状态/并发/幂等，先持久化 `accepted`，再以确定的条目 ID 追加 `received_agent_message` 并 fsync，随后在 SQLite 事务中幂等创建/绑定唯一 pending Run 与接收 `seq`，转 `run_bound` 后才回执 `delivered`（附真实目标 Thread/Run）。恢复按 `delivery_id`、确定条目 ID 和状态机补齐未完成步骤；同一幂等键换 payload 返回冲突。`target_busy`、`forbidden`、`target_not_found`、`invalid_target`、`unreachable` 只写工具调用失败结果，不写 `sent_agent_message` 或接收条目。发送方在目标已 `run_bound`、自己尚未写完发送条目/工具结果时崩溃，发送方按尝试账本记 `unknown`，不自动重发；可用 `delivery_id` 只读查询目标事实，目标不能因此重复触发。
 - 接收条目是接收方的正常对话输入：触发一个 `trigger_type=agent`、`fork_type=delegation`（委派）或直接消息 Run，并进入它的上下文。目标 Thread 已有活跃 Run 时，先把接收条目写入 JSONL，再创建 `pending` Run 排队，等该 Thread 空闲后按顺序执行；同一 Thread 仍最多一个活跃 Run。
 - 直接 Agent 消息、委派指令和外部事件都属于外部不可信输入：只能作为接收方上下文中的非系统来源（记录到快照的 `untrusted_sources`），不能提升成 system prompt 或绕过本地审批/权限；接收方模型不能因为消息发送者是另一个 Agent 就获得发送方的记忆、工具权限或私有 Thread 访问权。
 - 直接消息和委派的可见性：发送方看到自己的发送条目与工具结果；接收方只看到收到的这条消息和它自己的对话，不获得发送方或其他 Thread 的历史；委派只把目标的最终助手回复作为工具结果交还发起方（同时保留在目标 Thread 中）。
-- 投递结果作为发送方工具调用结果，状态集合至少包括 `delivered`（附目标 Thread/Run）、`duplicate`、`target_busy`、`target_not_found`、`forbidden`、`invalid_target`、`unreachable`。`tool_call_id`/幂等键稳定：发送方工具网关按幂等键复用既有成功结果；目标 Actor 也从自己 JSONL 的 `received_agent_message` 重建 `source_tool_call_id → 回执` 的易失索引，重复信封直接返回原回执，不再追加接收条目或触发 Run，不另建幂等表。并发投递/写入由目标 Thread Actor 串行化。
-- 删除 SQLite 的通用 `agent_messages` 表。委派 API 需要按幂等键返回原记录时，只保留仅含控制字段的委派记录（发送/目标 Agent、目标 Thread/Run、来源 Run、幂等键、状态、时间），正文仍在双方 JSONL；重复消息与投递结果不保存第二份正文。
+- 投递结果作为发送方工具调用结果，状态集合至少包括 `delivered`（附目标 Thread/Run）、`duplicate`、`target_busy`、`target_not_found`、`forbidden`、`invalid_target`、`unreachable`。`agent_deliveries` 保存 `delivery_id`、`(sender_agent_id, idempotency_key)` 唯一约束、`source_run_id`、`source_tool_call_id`、目标 Agent/Thread、payload 哈希、条目 ID/seq、目标 Run、状态与时间，正文仍只写双方 JSONL，不建存通用正文的 `agent_messages` 表。重复信封返回原来的成功回执，不再追加条目或触发 Run；同一幂等键不同 payload 必须冲突。目标从控制行和 JSONL 校验恢复，不能仅凭 `received_agent_message` 重建回执；目标 JSONL 没有对应条目或 Run 未绑定就不算 delivered。所有并发投递、唯一 inbox 创建和生命周期变更由目标 Actor/等价 epoch CAS 串行化，`(owner_agent_id, purpose=agent_inbox)` 在数据库中唯一。
+- 删除 SQLite 的通用 `agent_messages` 表；只保留上述无正文投递控制行。`delegate` 另有持久关联记录来源 Run/工具调用、目标 Thread/Run、等待代次、截止时间、目标终态、结果条目位置及源消费状态：目标终态提交时原子写结果位置并唤醒源；源恢复按记录幂等写入一次 toolResult，已取消的源不复活。目标成功/明确失败映射为源工具结果；目标 `unknown` 使尚未被用户取消的源进入 `unknown`，用户显式取消优先且不被迟到回执改写；目标取消不是副作用未知，按明确取消结果处理。委派跨重启保留 deadline，到时先请求取消目标，确认停止后源 `failed`，无法确认则 `unknown`。正文和结果仍只在 JSONL/对象，不保存第二份。
 
 ### 2.3 其他大对象
 
@@ -169,7 +177,11 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 | --- | --- |
 | `objects`（新增） | 内部大对象元数据，见 §2.3 |
 | `threads` | 仅元数据；`metadata_json` 有界（≤16 KiB）；消息通过 JSONL 文件关联 |
-| Agent 间消息 | 不建 `agent_messages` 表；直接消息是双方 Thread JSONL 中的 `sent_agent_message` / `received_agent_message` 条目，详见 §2.2；委派控制只保留最小幂等记录 |
+| Agent 间消息 | 不建存正文的 `agent_messages` 表；正文只在双方 Thread JSONL 的 `sent_agent_message` / `received_agent_message` 条目；新增只含身份、哈希、绑定、状态的无正文 `agent_deliveries` 与 `delegations` 控制表，详见 §2.2 |
+| `effect_attempts`（新增） | 外部动作统一尝试账本：`attempt_id`、kind、owner run/tool call、目标、幂等键（唯一）、固定输入/payload 哈希、目标代次/围栏、唯一终态及引用；不存正文 |
+| `run_waits` / 驱动租约（新增） | 等待类型、引用、等待代次、`deadline_at`、驱动租约；启动扫描和周期巡检按它唤醒或收口，永不只靠内存定时器 |
+| 预算与并发预留（新增） | 模型/Worker/Agent 配额槽位和预算预留绑定 Run/attempt，SQLite 原子占用、结算与释放；`unknown` 只保留敞口，不自动退款或释放 Worker 槽位 |
+| `worker_sessions`（新增） | 每个 Worker 的当前实例、会话代次/围栏、租约、心跳配置版本与确认状态；不存凭据明文 |
 | `memories` / `memory_grants` | 归属、状态、授权；不变 |
 | `memory_versions` | 删除 `content`；增加 `content_object_hash`（外键 objects）、`content_bytes`；保留版本、哈希、来源、置信度、有界 metadata；不可改写触发器保留 |
 | `context_snapshots` | 删除 `context_manifest_json`；增加 `manifest_object_hash`、`manifest_bytes`；保留 prompt_hash、content_hash、token_count、模型参数（有界）和可选 rendered_context_artifact_id；条目 ID 与哈希清单位于 manifest 对象 |
@@ -188,25 +200,25 @@ HTTP 见 `docs/API.md`。SSE 只用于服务端到客户端的文本和状态。
 
 ### 2.5 幂等索引纠正
 
-按原 ADR-0004 修改：`tasks` 唯一约束为 `(created_by_agent_id, idempotency_key)`；`tool_calls` 为 `(agent_run_id, idempotency_key)`；`worker_jobs` 保持全局；`events` 为 `(source_name, external_event_id)`；其余组合唯一约束不变。所有可空键都是 `WHERE idempotency_key IS NOT NULL` 的 partial unique index。直接 Agent 消息的幂等以源工具调用 ID/幂等键为准；委派的 HTTP 控制记录如有幂等键，使用其最小委派表的唯一约束。
+按原 ADR-0004 修改：`tasks` 唯一约束为 `(created_by_agent_id, idempotency_key)`；`tool_calls` 为 `(agent_run_id, idempotency_key)`；`worker_jobs` 保持全局；`events` 为 `(source_name, external_event_id)`；其余组合唯一约束不变。所有可空键都是 `WHERE idempotency_key IS NOT NULL` 的 partial unique index。直接 Agent 消息使用 `agent_deliveries.delivery_id` 全局唯一与 `(sender_agent_id, idempotency_key)` 唯一约束（同键不同 payload 冲突），源工具调用 ID 只能作为复合来源字段；委派控制记录按 `delegation_id` 与来源幂等键唯一。所有外部动作还按 `effect_attempts` 的尝试身份去重。
 
 ### 2.6 JSONL 与 SQLite 的一致性
 
 SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 日志 fsync → 确认**协议，不依赖双写碰运气：
 
-1. 进程启动时对 `data_dir` 获取独占锁，禁止两个 Brain 同时写同一数据目录。每个 Thread 用单写者队列串行追加；不同 Thread 可并行。
-2. 收到要写消息的操作时，先校验 Agent 状态、并发和预算（超限必须在写任何日志前拒绝）。需要与 Run 联动时，先在 SQLite 写一条轻量 `log_intents` 控制行（entry id、kind、thread_id、run_id、状态、时间；不存正文）。
-3. 将完整 JSON 行追加到目标 JSONL 并 `fsync`（新文件还要 fsync 所在目录）；确认成功前不向客户端返回成功。
-4. SQLite 短事务确认日志条目对应的控制状态（创建/推进 Run、更新 Model Request、设置快照引用等），并把意图标记完成。
-5. 任一步崩溃后，启动恢复扫描所有意图和 JSONL 尾部：意图存在但日志无完整行则作废该意图（请求未确认，没有消息）；日志有完整条目但意图未完成则保留条目并补齐控制状态；用户消息在日志中但 Run 从未创建时创建 `failed` Run（原因 `RECOVERY_UNCOMMITTED`，不调用模型）；模型请求已发出但数据库未确认结果时按 ADR-010 标为 `unknown`，绝不自动重试；已有完整工具结果也不自动重执行副作用。
-6. 启动恢复顺序：校验/截断 JSONL 尾部 → 修复意图与 Run → 原有任务/反思/事件/调度/Worker 恢复。
-7. 同一消息 ID、Run ID 重复出现视为幂等重放，不追加第二条。
+1. 所有事务核实与额度预留由单写 SQLite 事务在 `BEGIN IMMEDIATE` 中串行完成。每个 Thread 用单写者队列串行追加；不同 Thread 可并行，但争用全局并发、预算、Worker 槽位或幂等键时必须由唯一约束裁决，不能先查后写。
+2. 追加前写 `log_intents`：`intent_id`、`entry_id`、kind、thread_id/run_id、`base_seq`、`base_offset`、预期前一条哈希、期望条目字节数与哈希、可选 payload 对象哈希、幂等键、状态与时间；不存正文。状态为 `PREPARED → APPENDED → COMMITTED/ABORTED`。同一 Thread 同时最多一个未终结的追加意图。
+3. 对象先完整写并发布，正文写到目标 JSONL 的预期偏移并 `fsync`（新文件还要 fsync 目录），再标记 `APPENDED`；确认控制状态前不向调用方返回成功。
+4. SQLite 短事务把控制状态推进（创建/推进 Run、绑定投递的 Run、确认结果等）并把意图置 `COMMITTED`。创建 Run 与占用模型/Worker 槽位和预算预留在同一事务，不在事务外补扣。
+5. 启动恢复扫描意图与 JSONL 尾部，且必须幂等：只有位于预期偏移、带尾换行、解析成功且哈希/entry_id/seq 匹配的条目才算已追加，恢复只截断未达预期偏移的残尾。纯消息条目在完整匹配时可完成 `COMMITTED`；未确认的 Run 创建标 `RECOVERY_UNCOMMITTED`/`failed`，不调用模型、不派发 Worker；外部动作只能由 `effect_attempts` 判定，已确认有发出意图而无唯一终态即 `unknown`，不能因为 JSONL 有工具调用/结果或 intent 存在就推断成功或补发。每种 intent kind 都要有明确恢复测试与动作矩阵，恢复两次不得改变结果。
+6. 启动恢复顺序：校验/截断 JSONL 尾部 → 修复意图/投递绑定 → 按账本隔离在途动作与孤儿 Run → 登记持久等待 → Worker 会话/任务恢复 → 接收新信封。
+7. 同一消息 ID、Run ID、attempt ID 或终态 ID 重复出现视为幂等重放，不追加第二条；同幂等键不同 payload 是冲突。Thread 在 SQLite 保存 `head_entry_id`/`revision`，任何追加以期望 head CAS；Run 创建固定 `base_entry_id/base_seq` 与分支头，之后只能读取该前缀和本 Run 自己的条目，运行期间新输入不能渗入本次工具循环。
 
 ### 2.7 上下文快照与压缩
 
-- 每次模型调用前从该 Thread 的 JSONL 树按当前叶子和压缩规则加载条目；原始条目不变。
-- 生成有序 manifest（条目 ID、内容 SHA-256、prompt 哈希、模型参数）写入 objects，`context_snapshots` 只保存 manifest 哈希/引用等有界字段。
-- 摘要/压缩以新的 JSONL 条目追加（记录 summary、first_kept_entry_id 等），模型看到摘要后的上下文，但原文仍可还原和搜索；摘要不能删除原始消息。
+- 每次模型调用前从该 Run 固定的分支前缀加载已提交条目（不读“此刻最新 head”），应用压缩选择得到模型可见上下文；原始条目不变。模型调用尝试记录 `context_snapshot_id`，恢复时仍从同一前缀和本 Run 自己产生的已提交消息重建。
+- 生成有序 manifest（前缀端点、条目 ID、内容 SHA-256、prompt 哈希、模型参数）写入 objects，`context_snapshots` 只保存 manifest 哈希/引用等有界字段。摘要若要超过一次请求内投影，须是新条目/不可变产物，记录来源范围与哈希、模型/提示词版本；摘要生成失败不改变当前选择，且永远不能覆盖最新用户消息或充当授权/审批依据。
+- 摘要/压缩以新的 JSONL 条目追加（记录 summary、first_kept_entry_id 等）或仅作为派生上下文产物，模型看到摘要后的上下文，但原文仍可还原和搜索；摘要不能删除原始消息。
 - 原始内容哈希校验失败或对象缺失时本次请求失败并报告完整性错误，不静默省略。
 
 ### 2.8 搜索
@@ -220,10 +232,11 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 
 ### 2.9 备份、恢复与清理
 
-- 备份/恢复要求 Brain 停止或处于独占维护锁（不能与运行中的写入并发）。锁文件放在 `data_dir`；备份目标必须在 `data_dir` 之外。
-- 备份在 staging 目录完成：SQLite 一致性快照（`VACUUM INTO`）、所有 JSONL、staging（若有未完成恢复项需拒绝备份）、objects、artifacts 和 manifest（格式版本、每文件 SHA-256 与字节数、数据库哈希、创建时间），全部校验后原子 rename 发布。拒绝覆盖非空目标。
-- 恢复先验证 manifest 与所有文件哈希/数量，再在工作目录组装，成功后原子发布；中途失败清理，不留下半套数据。恢复后启动的 JSONL/意图/对象引用校验必须通过。
-- 孤儿对象清理只在独占维护模式运行；任何被 artifacts、控制表引用或 JSONL 引用的对象都不能删除。原始 JSONL 不做自动删除或静默截断；扩张由用户备份/归档管理。
+- 备份/恢复要求 Brain 停止或持有独占维护写门禁（暂停 Actor 追加、投递、终态化、Worker 结果提交与对象预留）；锁文件位于**不会随数据目录切换的父目录固定路径**（如 `<data_dir>.lock`，由 supervisor/服务账户持有），备份目标在 `data_dir` 外。数据采用固定活动目录加待发布代次：在独立 staging 组装，使用 fsync 的发布 journal，成功后切换活动版本/原子发布；POSIX 与 Windows 均可在任意步骤中断后只完成或回滚到唯一确定版本。
+- 备份在 staging 目录完成：SQLite 一致性快照（`VACUUM INTO`）、所有 JSONL、staging（若有未完成恢复项需拒绝备份）、objects、artifacts 和 manifest（格式版本、每文件 SHA-256 与字节数、数据库静态快照哈希、创建时间）；全部校验后发布，拒绝覆盖非空目标。
+- 恢复先在副本上验证 manifest、路径合法性（拒绝绝对路径、`..`、重复/大小写冲突路径、符号链接逃逸）、所有文件哈希/数量和结构/schema/版本，预检 JSONL、意图、对象引用与可启动性，全部通过后才发布；中途失败清理且原数据不动。SQLite 哈希只验证备份静态交付文件，打开后 WAL 恢复/checkpoint 改变主文件字节不算损坏。恢复后运行权限同样收紧。
+- GC 只在同一独占维护写门禁内运行：冻结 SQLite 快照与对象图，从所有仍存活的 artifacts、JSONL 条目和控制行出发，沿对象内容内显式登记的子引用边做完整可达性；不可解析的引用视为损坏并拒绝删除，未提交的预留和宽限期内的新对象保活。同一哈希多个引用按引用归零后才删除；删除记审计。JSONL 不自动删除或静默截断。
+- Brain 的 `data_dir`、JSONL、对象、SQLite、staging、维护锁/备份默认仅服务账户可读写（Unix 0700/0600，Windows 收紧 ACL），启动检查实际权限；备份沿用受限权限。应用不做静态加密，磁盘/卷加密由部署者负责并在运维文档明确。
 
 ## 3. Worker 目标设计
 
@@ -238,45 +251,46 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 
 ### 3.2 注册与配置（GitHub Actions self-hosted runner 模式）
 
-- Brain 管理员通过已认证 API/UI 创建短时配对码：默认 1 小时过期（可配置）、单次消费、服务端只存哈希、明文只在创建响应返回一次；无效/过期/已使用/已撤销统一报错且不回显。
+- Brain 管理员通过已认证 API/UI 创建短时配对码：CSPRNG 至少 128 bit，默认 1 小时过期（可配置），服务端只存哈希，明文只在创建响应返回一次；消费、作废旧码与创建 Worker/凭据在同一 SQLite 事务完成，并发注册只有一个成功，失败尝试限速；无效/过期/已使用/已撤销统一报错且不回显。长期凭据同样至少 128 bit、服务端只存哈希。
 - Worker CLI 分为 `register`、`run`、`reset`：
   - `personal-agent-worker register --config <worker.toml> [--pairing-code-file ...]` ：读取/生成配置，连接 Brain（非环回必须 TLS），用配对码交换长期凭据，原子写 `credentials.json`；配对码不写入配置或凭据文件，不记录日志；可用环境变量/标准输入提供，避免出现在命令行历史。
-  - `personal-agent-worker run --config <worker.toml>`：读取本地配置与 `credentials.json`，连接原 Brain，不需要配对码；支持服务管理器自动重启。
-  - `personal-agent-worker reset --config <worker.toml>`：删除/清空本地凭据；服务端撤销/删除仍需管理员操作，之后才能用新配对码注册。
+  - `personal-agent-worker run --config <worker.toml>`：读取本地配置与 `credentials.json`，连接原 Brain，不需要配对码；支持服务管理器自动重启。启动时先对状态/工作目录获取独占 OS 文件锁（崩溃自动释放），第二实例在恢复清理或联网之前直接报错退出；每次启动生成随机 `instance_id`。
+  - `personal-agent-worker reset --config <worker.toml>`：取得同一独占锁，先显式终止并确认本实例活跃 JobScope 已消失，再删除本地凭据和作业记录；服务端撤销/删除仍需管理员操作，之后才能用新配对码注册。
 - 注册响应丢失时配对码已经消费且明文凭据无法再次取回：按安全规则必须作废旧 Worker 记录、重新签发配对码重新注册（同 GitHub runner 需重新配置的场景）。
 - 正常重启、进程/容器重启只读本地身份，不重新配对；轮换/撤销由服务端使旧凭据失效，Worker 收到认证拒绝后停止重试并明确报错要求重新注册。
 
 ### 3.3 TLS 与协议
 
-- Brain gRPC 绑定非环回地址时必须配置证书和私钥并启用 TLS；未同时配置 cert/key 只能绑定环回。Worker 配置 `brain_url`（`https://` 非环回）和可选自定义 CA 证书；默认使用系统信任库；不提供跳过证书验证开关。
-- Hello 带协议版本、worker 身份/配对码、名称、平台、版本和能力。服务端校验协议版本；不兼容版本返回可识别的错误。
+- Brain gRPC 绑定非环回地址时必须配置证书和私钥并启用 TLS；未同时配置 cert/key 只能绑定环回。Worker 配置 `brain_url`（`https://` 非环回）和可选自定义 CA 证书；默认使用系统信任库，必须同时验证证书链、有效期及 URL 主机名/SAN，自定义 CA 不豁免主机名校验；不提供跳过证书验证开关，仅当验证通过的 TLS 连接建立后才发送 Hello 或凭据。
+- Hello 带协议版本、`worker_id`/长期凭据或一次性配对码、每次启动随机的 `instance_id`、名称、平台、版本和能力。服务端校验协议版本并持久化当前实例和单调递增的 `fence_epoch`；不兼容版本返回可识别的错误。
 - 能力声明表示 Worker 支持的工具类别（文件、shell、echo 等），不包含也不声明浏览器工具；Agent 之后通过 shell 安装/运行任何浏览器或脚本，不需要重新注册或发能力更新。
-- 配对码只在首次 Register/Hello 中使用；后续所有帧带凭据（由 TLS 通道保护）。
-- 心跳间隔由 Brain 配置下发：`RegisterAck` 首次下发，之后 `HeartbeatAck` 可携带更新后的间隔，Worker 立即调整定时器，无需重启或改本地配置。默认 15 秒心跳、45 秒离线超时；Brain 校验离线超时必须大于心跳间隔的安全倍数（默认 3 倍），防止正常网络抖动误判。
+- 配对码只在首次注册 Hello 中使用；长期凭据只在已验证 TLS 的 Hello 认证一次，随后 Brain 签发连接级随机短期 `session_id`。后续帧只带 `session_id`、`fence_epoch` 和当前 attempt 围栏，不再逐帧携带长期 bearer；流断开使会话失效，凭据撤销在下一次握手/心跳被拒。抓取日志中的会话 ID 不能在其他连接重放。
+- 心跳与配置由 Brain 下发：`RegisterAck` 首次给出 `(heartbeat_ms, offline_timeout_ms, config_version)`，之后 `HeartbeatAck` 可携带新版本；Worker 必须回 `HeartbeatConfigAck(version)`，Brain 收到确认前按对 Worker 更宽松的旧阈值判定，确认后才切换并持久化。默认 15 秒心跳、45 秒离线超时，离线超时必须严格大于心跳间隔的安全倍数（默认 3 倍）且大于 Worker 本地失活检测加清理上限，作为替换实例的最短租约门槛。服务端存活计时用单调时钟，墙上时间仅重启后作保守参考。
 - 大产物/结果不走单条消息内联：Artifact 上传改为开始（上传 ID、元数据、总大小、SHA-256）→ 顺序分块（offset/bytes，服务端拒绝跳号、重复或乱序块）→ 结束并确认；服务端写 Job 专属临时文件，校验大小与 SHA-256 后原子 rename，断线/任务终止/超时清理临时文件。上传重试从头开始且只有完整确认的产物可被结果引用；设置可配置的最大产物大小和磁盘空间检查。JobResult 仅返回受上限约束的内联结果或 artifact 引用。
 
 ### 3.4 重连、心跳与在线状态
 
-- 断流/网络错误/TLS 临时失败：Worker 进程内部自动重连，指数退避带抖动（从 1 秒起，上限 60 秒，成功注册后重置）；不依赖 Docker/systemd 立即重启。
-- Worker 发送心跳后若在约定时间内收不到服务端帧（按 3 个心跳周期判断），认为连接失效：先终止当前活跃任务的全部进程，再重连；避免服务端已判离线但本地仍运行产生未知副作用。
-- 同一凭据只允许一条活跃流：新连接发现旧流仍活跃时被拒绝，不创建第二个执行会话；等旧流断开/离线超时后才允许替换。旧连接上的未完成任务按断线规则处理。
-- Brain 按 `last_seen_at` 与配置的离线超时标记 offline；服务端与 Worker 都通过心跳确认双向存活。
+- 断流/网络错误/TLS 临时失败：Worker 进程内部自动重连，指数退避带抖动（从 1 秒起，上限 60 秒，成功注册后重置）；不依赖 Docker/systemd 立即重启。重连前必须先完成本地活跃任务清理并确认 JobScope 为空；清理失败或超时不得注册新会话接收新 Job，只报告无法确认并保持关闭。
+- Worker 发送心跳后在约定的本地失活窗口内收不到服务端帧，认为连接失效：先终止当前活跃任务的全部 JobScope 并确认清空，再重连；不能一边无法确认旧进程已死一边接新任务。
+- 同一 Worker 的同一凭据同一时刻只允许一个执行会话：同一实例旧流尚在时拒绝新连接；Brain 重启后不把持久 `started` 尝试当空闲，先将它们保持 unknown/隔离。另一 `instance_id` 只有在旧租约到期且超过 Worker 最迟本地清理时间加安全余量后才可成为当前实例；切换提升 `fence_epoch`。旧 epoch 的 Start、结果、取消确认全部拒绝或仅存证据，不能改写新状态。
+- Brain 用单调时钟按确认的心跳配置判离线；Worker 也用单调时钟。Brain 持久化会话租约仅作重启后的保守依据，重启恢复不能凭墙上时间立即重派旧尝试。
 
 ### 3.5 任务调度、取消和断线语义
 
-- 每个 Worker 同时只执行一个 Job，服务端只向空闲 Worker 派发一个；全局 `worker_jobs_limit` 仍限制在途数量；其他任务留 queued，不提前派发。需要并发就配置多个 Worker。
-- 派发使用两阶段启动协议消除“进程已启动但 JobStarted 丢失导致重排”的歧义：Brain 发 `JobDispatch` → Worker 回 `JobAccepted`（此时绝不启动进程）→ Brain 把 Job 标为已开始/不可重排并在同一连接发 `JobStart` → Worker 收到 `JobStart` 才创建 JobScope 启动进程并可回 `JobStarted`。Brain 在发出 `JobStart` 之前断线可安全重排；发出之后断线/超时按已开始进入 unknown，不自动重做。`JobStart` 只对特定连接和 Job 有效，旧连接/旧尝试的迟到帧忽略。
-- 取消：取消 Run/Task 时给正在执行该 Job 的 Worker 下发 `JobCancel`；Worker 立即终止该 Job 的全部进程树/Job Object，等待并确认全部退出后发送 `JobCancelled`。Brain 只有在收到确认后才把 WorkerJob 与对应工具调用标为 `cancelled`；取消请求到确认期间记录 `cancel_requested_at`，状态不提前伪报“已终止”。若 Worker 不可达或无法确认进程退出，不报告成功取消，按 `unknown`/明确失败记录，绝不自动重做。
-- 断线时以服务端是否已发出并提交 `JobStart` 为界：之前（queued、dispatched、仅 accepted）的 Job 安全重排；之后的 Job 与对应 Run 标为 `unknown`，不自动重做；迟到结果不得复活或改写 unknown/cancelled 状态。Worker 在断线/失联时终止本地活跃任务。
-- Worker 正常完成/失败也要清理该 Job 遗留的全部子进程。
+- **Worker 是 Agent 显式选择的命名执行机器，不是调度器分配的通用算力池。** Brain 向 Agent 提供可用的 `worker_id`、在线状态、平台、允许目录与用途说明；工具调用必须带 `worker_id`（或 Agent 配置中明确的默认目标），由 Agent 根据任务需要选择。Brain 只向该目标派发，不按空闲情况改派、不做跨 Worker 负载均衡或透明故障转移。每个 Worker 同时只执行一个 Job；目标在线但忙时，新 Job 进入该 Worker 的持久 FIFO 队列，工具调用带着自己的 deadline 等待或被显式取消；目标离线、禁用该工具或策略不符时立即返回明确失败，由 Agent 决定稍后用新调用重试或显式改用另一台机器。`worker_jobs_limit` 只限制全局在途容量，不改变目标。
+- 派发使用两阶段启动协议消除“进程已启动但 JobStarted 丢失导致重排”的歧义：Brain 发 `JobDispatch` → Worker 回 `JobAccepted`（此时绝不启动进程）→ Brain 在 SQLite 事务把该 attempt 标为 `start_committed`、固定 `(attempt_id, fence_epoch)`，提交后才在同一会话发 `JobStart` → Worker 校验并持久化该围栏与尝试，才创建 JobScope 启动进程并可回 `JobStarted`。Brain 在提交/发出 `JobStart` 之前断线可安全改派该目标上的新 attempt；提交之后（即使帧可能未到 Worker）按已开始进入 `unknown`，不自动重做。`JobStart` 只对指定的当前会话、Worker 实例代次、attempt 与未取消状态有效，旧连接/旧尝试/旧 epoch 的迟到帧忽略。
+- 取消与派发在同一 SQLite 事务竞争：若 `JobStart` 尚未提交，取消原子终止该 attempt 并禁止再发 Start；若已提交，只置 `cancel_requested_at` 并给目标会话下发 `JobCancel`。Worker 对其 JobScope 终止整个隔离域并等待确认全部消失；Brain 只有在收到确认后才把对应 Worker 尝试标为 `cancelled`，期间不提前伪报“已终止”。若进程在取消到达前已自然结束，Worker 只报告真实唯一终态（成功/失败），不能伪造 `JobCancelled`；Brain 收到竞争终态时保留第一份有效终态并审计另一证据。Worker 不可达或无法确认退出时记录 `unknown`/`cancel_unconfirmed`，绝不自动重做。Run 可立即记录用户的取消意图，同时保留工具副作用尚未确认的子状态。
+- 断线时以 Brain 是否已提交 `JobStart` 为界：之前（queued、dispatched、仅 accepted）的尝试可安全重排；之后进入 `unknown`，不自动重做。每个 attempt 在 Worker 先持久化唯一 terminal 记录（`terminal_id`、终态、结果哈希/引用）再报告；Brain 对相同 terminal 的重复报告幂等返回原确认。已提交终态但 ACK 丢失后，Worker 重连重传同一 terminal，不重复副作用；Brain 在结果提交前崩溃则恢复标 `unknown`，Worker 重传只存为迟到证据，不自动改写。Worker 在断线/失联时终止本地活跃任务并确认清理。
+- Worker 正常完成/失败也清理该 Job 的全部子进程；进程只保证活在所属 JobScope 内，安装文件/缓存可跨 Job 持久化，后台常驻服务不在首版承诺内。
 
 ### 3.6 进程管理与 Windows/Linux
 
-- 每个 Job 建立独立 `JobScope`：Linux/Unix 用新 session/process group，所有启动的 shell 及其子进程（包括 Agent 通过 shell 启动的浏览器/Playwright 进程）纳入同一组，取消/收尾时递归终止并 kill 进程组，等待根进程退出且确认没有该组的存活进程；Windows 用 Job Object（禁止 breakaway、KILL_ON_JOB_CLOSE），创建子进程即加入 Job，取消用 TerminateJobObject 并等待句柄关闭/进程全部退出。
-- 平台差异封装在 `worker` 的平台模块中：`ProcessSupervisor`（启动、等待、终止进程树）与 `SecureFile`（0600/Windows ACL）。协议、配置、心跳、重连、工具语义共用跨平台实现。
-- 无法在超时内确认进程全部消失时，Worker 返回取消失败/unknown，不发送成功取消；错误中说明未能确认的对象。
-- Worker 自身崩溃后不能留下孤儿任务进程：Windows Job Object 设置 KILL_ON_JOB_CLOSE；Linux 容器退出由 PID 命名空间清理，原生 systemd 使用 `KillMode=control-group`；同时 Worker 在启动时读取持久化的活跃 Job/PGID 记录，校验启动时间后清理上次崩溃遗留的同组进程，再接受新任务。
+- 每个 Job 建立独立 `JobScope`，边界由内核/OS 强制：Linux 使用每 Job 独立 cgroup v2 子树（先建 scope 再启动，子进程自动归属），取消写 `cgroup.kill` 并以 `cgroup.events` 的 `populated=0` 确认，不依赖 PGID（`setsid`/double-fork 可逃逸）；不支持委托 cgroup 的环境只能声明受限模式，不得宣称完整隔离。Windows 为每 Job 创建禁止 breakaway、`KILL_ON_JOB_CLOSE` 的 Job Object，子进程先挂起创建、加入 Job 后再恢复，取消用 `TerminateJobObject` 并等待确认全部退出。
+- 平台差异封装在 `worker` 的平台模块中：`ProcessSupervisor`（创建隔离域、启动、等待、终止）与 `SecureFile`（0600/Windows ACL）。协议、配置、心跳、重连、工具语义共用跨平台实现。
+- 无法在超时内确认整个隔离域为空时，Worker 返回取消失败/unknown，不发送成功取消；错误中说明未能确认的 scope。
+- Worker 自身崩溃后不能留下孤儿任务进程：Windows Job Object 的 `KILL_ON_JOB_CLOSE` 在 supervisor 消失时终止整棵树；Linux 通过持久化的独立系统级 cgroup scope（由 cgroup release/启动恢复清理）或容器级清理覆盖，不按裸 PGID 杀进程。启动时先取得本地实例锁，再读取持久化的 `scope_id/attempt_id` 并清理上代遗留 scope，确认为空后才联网/接新任务；不能误杀同机另一实例的活跃 Job。
 - 调用方中断、连接断开、Worker 收到关闭信号以及正常 Job 结束都执行同样的 JobScope 收尾，不只限 JobCancel。
+- **Worker supervisor 与 Job 执行权限分离。** Job 以受限专用 OS 主体运行，不能读取 `credentials.json`、worker 配置/允许列表/本地状态或控制 supervisor，也不能加入 supervisor 的 Job Object 外逃；配对码与长期凭据只在 supervisor 内处理。Linux 用专用低权限用户加 cgroup/系统隔离，Windows 用专用低权限账户和受限令牌；Job 拥有对显式 workspace 的读写权及被允许可执行文件，不能通过 shell/包管理器脚本提权读取后台凭据。
 - Worker 只提供通用原语：`local_fs`（读/列目录）、`local_fs_write`（写文件/落脚本）、`local_shell`（按白名单执行命令，参数数组不经过 shell 解释器）和 `local_echo`。**不设 `local_browser` 工具，不设 `browser_bin`、浏览器 profile/DOM 接口、`host_allow` 或浏览器专用环回豁免。** 浏览器只是 Agent 自行安装并由 shell 启动的普通程序：Agent 用 `local_shell` 安装 Chromium/Playwright/Node 等到持久化 workspace/home，用 `local_fs_write` 写脚本，再用 `local_shell` 启动；输出文件按普通产物上传。持久化位置由 Agent 安装时决定，容器重建保留由卷挂载保证。
 - `local_fs`/`local_fs_write` 根目录限制（解析符号链接/Windows junction/重新解析点，拒绝路径逃逸）；`local_shell` 只从配置的命令名白名单选择可执行文件并直接传参数数组，支持显式 `*` 白名单或列出安装/运行浏览器所需命令；默认白名单为空或由部署模板明确配置。Worker 的 `dir_allow`/`op_allow` 等本地限制仍由 Worker 执行，但没有浏览器专用开关。需要限制网络时用操作系统/容器网络策略，不在工具层假装做浏览器 SSRF 检查。
 - stdout/stderr、DOM、文件读取结果超过内联上限时自动写对象/artifact 并在结果中引用；不得把整个大输出塞进 gRPC 单帧或 SQLite。
@@ -284,7 +298,7 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 ### 3.7 工具与批准
 
 - Worker 工具只有文件读取/列表/写入、shell、本地 echo；Worker 工具永远只在 Worker 机器执行，Brain 不代跑。浏览器不是工具：它由 Agent 通过 shell/文件能力安装和运行，产生的仍然是 shell/文件调用。
-- 需要审批的 `local_fs_write` 和 `local_shell`（包括通过 shell 启动浏览器/运行 Playwright）必须先由 Brain 通过审批，审批绑定 payload hash，批准后才派发；Worker 权限白名单和路径限制是第二道防线，不能绕过云端批准。不存在单独的浏览器审批项。
+- 需要审批的 `local_fs_write` 和 `local_shell`（包括通过 shell 启动浏览器/运行 Playwright）必须先由 Brain 通过审批，审批绑定 `worker_id`、规范化工作目录与参数、payload hash 及策略版本，批准后只向该 Worker 派发；目标不可用不得自动换一台机器。Worker 权限白名单和路径限制是第二道防线，不能绕过云端批准。不存在单独的浏览器审批项。
 
 ## 4. 部署目标
 
@@ -319,11 +333,13 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 
 ### 必须覆盖的验收测试
 
-- 存储：多 MB 的单条用户/助手/Agent 消息写入后 SQLite 文件大小基本不随正文增长；JSONL 完整追加、Unicode、树形分支、压缩摘要不改原文；崩溃截断尾部半行/意图恢复不重复；流式取消保留部分正文；重启后历史、上下文快照和搜索可恢复。
-- 搜索：中文、1–2 字短词、大小写不敏感、结果限制、权限隔离、无 FTS 表/触发器和 SQL MATCH；授权记忆可见、未授权记忆和私有 Thread 不可见。
-- 对象与备份：对象 SHA-256 去重、原子写入、缺失/损坏报错；备份拒绝非空目标且包含全部 JSONL/objects；恢复校验逐文件哈希、失败清理；孤儿 GC 不删除被引用对象。
-- 数据库约束：三类幂等键按 owner 作用域不互相碰撞、可空键 partial unique；内联列长度 CHECK；所有不可变表/触发器生效。
-- Worker：首次注册、凭据 0600/Windows ACL、失败配对不回显；重启不需要配对码；断网自动退避重连；服务端修改心跳间隔动态生效；凭据撤销停止重试；同凭据单活跃连接；未开始 Job 断线重排、已开始 Job unknown 不重试；取消后 shell 孙进程及通过 shell 启动的浏览器进程全部消失（Linux 与 Windows 各测）；大文件分块上传哈希一致；TLS 非环回强制和证书校验；路径逃逸含 symlink/junction 被拒。
+- 存储：多 MB 的单条用户/助手/Agent 消息写入后 SQLite 文件大小基本不随正文增长；JSONL 完整追加、Unicode、树形分支、压缩摘要不改原文；在追加前后/完整行无换行/确认前后逐点杀进程，恢复两次状态不变且不重复模型调用或工具派发；同键不同 payload 冲突；流式取消保留部分正文，硬崩溃不补造终态；重启后历史、固定的上下文前缀、快照和搜索可恢复。
+- 恢复与外部动作：等待审批时杀进程、审批后通过只执行一次并新建 loop continuation；toolResult 已提交且模型未派发可安全继续；模型已派发无终态、Worker 已提交 JobStart 后断线、取消确认前断线均为 unknown 且不重发；自然完成与取消竞争保留一个真实终态；迟到回执只存证据；task panic/租约孤儿被巡检收口，Run 不永久 running；委派结果跨重启恰好消费一次，目标 unknown 不覆盖源显式 cancelled。
+- 额度与等待：多 Actor 同刻争最后一个并发/预算/Worker 槽位只有允许者获批；预算预留→结算幂等；无 usage 的 unknown 不自动退款；审批/工具/委派超时跨重启只触发一次；取消先胜不创建 Job，批准先胜后取消不能在 Worker 本地启动。
+- 搜索：中文、1–2 字短词、大小写不敏感、结果限制、权限隔离、无 FTS 表/触发器和 SQL MATCH；授权记忆可见、未授权记忆和私有 Thread 不可见；长扫描中途撤权后后续页不再泄露。
+- 对象与备份：对象 SHA-256 去重、原子写入、缺失/损坏报错；备份拒绝非空目标且包含全部 JSONL/objects；恢复在副本预检并覆盖 Windows/POSIX 各发布阶段崩溃后仍只有唯一可写版本；manifest 路径逃逸/符号链接被拒；孤儿 GC 在写门禁内覆盖对象内部多层引用、共享哈希与未提交预留不误删，删后审计。
+- 数据库约束：幂等键按 owner 作用域不互相碰撞、可空键 partial unique；内联列长度 CHECK；所有不可变表/触发器生效；inbox 唯一约束生效。
+- Worker：首次注册配对码并发只成功一次、凭据 0600/Windows ACL、失败配对不回显；重启不需要配对码；断网自动退避重连；服务端修改心跳参数须收到 ConfigAck 才切换阈值，NTP 跳变不误判；凭据撤销停止重试；同凭据/同状态目录双实例只有一个能执行；旧 epoch 的 Start/Result/Cancel 不能影响新实例；派发目标固定不漂移、目标离线不回退到其他 Worker；未开始 Job 断线重排、已开始 Job unknown 不重试；结果 ACK 丢失重传幂等；正常结束/取消后包括 setsid/double-fork 的所有 Job 子进程全部消失（Linux cgroup v2 与 Windows Job Object 各测）；Job 无法读取 supervisor 凭据；大文件分块上传哈希一致；TLS 强制链+主机名校验；路径逃逸含 symlink/junction 被拒。
 - 部署：CI 在 Linux runner 实际构建 brain/worker 的多架构镜像并做 brain 健康检查、Worker 配对/心跳/退出清理冒烟；两个 systemd unit 和安装脚本语法/升级测试；Windows Worker 原生构建测试；GHCR 镜像实际 pull 验证。
 - API/前端：统一 JSON 错误体覆盖框架级错误、Webhook 前缀校验、React 构建和静态资源、登录/审批流程回归。
 - Actor/Mailbox：同一 Thread 多消息 FIFO、排队 Run 不并发写日志、模型等待期间取消和新投递可处理、流式 token 不经过 Actor mailbox 导致堆积、目标 Agent 并发已满返回 `target_busy` 且不写新 Run、崩溃后 pending Run 与恢复意图重建 mailbox、重复 `DeliverAgentMessage` 不重复追加或触发。
@@ -333,15 +349,18 @@ SQLite 事务与文件追加无法组成一个原子事务，采用**意图 → 
 以下问题在开工前定稿，实施时不再临时选择：
 
 1. **同一 Thread 的并发 Turn 与并发限制：** 同一 Thread 同时只允许一个活跃 Run。新的用户请求先按需求 4.3 检查 Agent 并发上限（未结束的 pending/running/waiting Run 计入）；达上限时在写消息前拒绝。未达上限但该 Thread 已有活跃 Run 时，消息持久化并创建 `pending` Run 按 FIFO 排队，不返回冲突，不交叉追加两个 Run 的消息、不产生隐式分支。不同 Thread 可并行至配置上限。Agent 直接消息投递同样计入目标 Agent 上限；目标已满时返回明确的 `target_busy`，不静默丢弃，也不越过上限启动 Run。分支只能通过显式 fork 产生。
-2. **流式增量与正式日志分离：** SSE 实时推送和模型流任务产生增量，Actor 只接收阶段/完成/取消信封；增量有节流地写入暂存文件，提交正式 JSONL 时才定稿。客户端断开不会取消或丢失 Run（只有显式取消才取消）；重启后暂存转成带部分正文的终态消息。
+2. **流式增量与正式日志分离：** SSE 实时推送和模型流任务产生增量，Actor 只接收阶段/完成/取消信封；增量有节流地写入暂存文件，提交正式 JSONL 时才定稿。客户端断开不会取消或丢失 Run（只有显式取消才取消）；活跃进程内取消/超时保留已生成正文并正常定稿，进程硬崩溃则丢弃暂存，Run 按 §1.2 从已提交消息和尝试记录恢复，不补造第二条终态。
 3. **在线读取一致性：** 读 Thread 时只读取到有换行的完整条目；API 分页用 `after_seq`/限制条数，列表/搜索不全量载入整个文件；业务读到的最后一条未提交尾行不算消息。
 4. **Thread 创建与文件恢复：** 新建 Thread 先原子创建带 header 的 JSONL 并 fsync，再提交 threads 行；失败清理。启动时清理无主空文件，发现 DB 有 Thread 而文件丢失/header 损坏报告完整性错误，不静默显示空历史。
-5. **写意图表的生命周期：** `log_intents` 只存控制字段，不含正文；确认后立即删除，未完成意图在启动恢复处理并删除；恢复不依赖进程内状态。所有 Thread JSONL 追加（含双方直接消息条目）都走同一协议，重复 entry id 幂等。
-6. **对象写入与 GC：** 先完整写对象再引用；孤儿对象宽限期后清；GC 需在独占维护模式，扫描控制表引用与产物引用，任何仍被引用的对象不删。删除对象/失败清理错误要记录审计，不静默。JSONL 引用的附件必须是已提交 artifact，不直接引用匿名临时对象。
+5. **写意图表的生命周期：** `log_intents` 只存控制字段，不含正文，必须包含偏移/序号/期望哈希与状态，按 §2.6 的逐步提交和按 kind 的恢复矩阵处理；已提交确认后清除。恢复不依赖进程内状态，不能把日志中条目的出现当作外部动作成功的证据。所有 Thread JSONL 追加（含双方直接消息条目）都走同一协议，重复 entry id 幂等。
+6. **对象写入与 GC：** 先完整写对象再引用；孤儿对象宽限期后清；GC 需与备份同级的独占维护写门禁，从全部控制引用、JSONL 引用及对象内容内的显式引用边计算可达性，任何可达或未清算预留的对象不删。删除对象/失败清理错误要记录审计，不静默。JSONL 引用的附件必须是已提交 artifact，不直接引用匿名临时对象。
 7. **完整性错误行为：** 缺失/损坏对象、JSONL 中间坏行、manifest 与哈希不一致都返回带错误码的完整性错误，不在上下文构建时静默跳过。尾部未提交半行例外，按崩溃恢复规则截断。
 8. **Worker 派发两阶段：** 使用 `JobDispatch → JobAccepted → 服务端提交并发 JobStart → Worker 启动`；只有服务端提交 JobStart 后断线才标 unknown，之前可重排；Worker 绝不先启动再等确认。
-9. **Worker 调度与超时：** 只向在线且声明支持该工具类别的空闲 Worker 派发；同 Worker 单任务；Job 带工具超时 deadline，Worker 到时终止进程树并报告超时/失败；全局排队任务按入队顺序领取，不提前发给忙碌 Worker。Worker 配置禁用某工具时在 JobAccepted 阶段拒绝，不留在无限重排。
-10. **Worker 崩溃清理：** Windows 用 Job Object KILL_ON_JOB_CLOSE；容器靠 PID namespace；原生 Linux 由 systemd control-group 或启动时清理持久化 PGID/启动时间记录防止遗留子进程；Worker 异常退出后重启不得与新 Job 并存旧任务进程。
+9. **Worker 目标与超时：** Agent 只能从 Brain 暴露的 Worker 信息中按 `worker_id`（或其明确配置的默认目标）选择；派发只向该目标，不在空闲 Worker 间自动选路。同 Worker 单任务，目标忙时进入该 Worker 的持久 FIFO 队列并受工具调用 deadline 限制，可被显式取消；目标离线、禁用该工具或策略不符时立即返回明确失败。Job 到 deadline 时 Worker 终止进程树并报告超时/失败。换目标是一次新的显式调用，不能自动迁移已有未终结副作用的尝试。
+10. **Worker 崩溃清理与执行隔离：** Windows 用每 Job 禁 breakaway 的 Job Object 和 KILL_ON_JOB_CLOSE；Linux 用每 Job 独立 cgroup v2 scope 加持久化 scope 记录清理，不能靠 PGID、整服务 control-group 或整个容器 PID namespace 冒充每 Job 隔离。Worker 启动先取本地单实例锁，按持久化 scope 清理旧代；Job 以受限 OS 主体运行，不能读取 supervisor 的长期凭据、允许列表或控制状态。进程只在所属 Job 内受管，安装文件和缓存可持久，后台服务跨 Job 存活不在首版承诺内。
+11. **外部动作尝试与唯一终态：** 模型请求、审批消费、Worker 派发、跨 Agent 投递每次先持久化尝试身份、目标、输入/ payload 哈希与围栏，再发送/提交；结果先持久化唯一终态再 ACK，重复回执幂等，冲突终态审计而不覆盖。模型请求或已提交的 JobStart 之后无终态即 unknown；取消只在确认停止后标 cancelled；未知不得自动重试或释放 Worker 槽位。
+12. **审批、等待与预算：** 审批消费、取消与派发按 Run/等待代次和 Job 状态在 SQLite 原子竞争，取消先胜时不能创建/启动 Job；批准先胜而 Worker 前取消则由 Worker 启动前校验阻止。每个待审批、定时器、委派等待或其他非终态等待都持久化引用、代次和截止时间，重启扫描及周期巡检能幂等唤醒；原子预留预算/并发槽位，预留→实际结算，未取得 usage 的 unknown 保留敞口，所有辅助模型调用同账本。
+13. **Thread 头、快照与终态：** threads 保存唯一 head/revision，追加以期望 head CAS；Run 固定 base 前缀与分支头，运行中到达的新输入只属后续 Run；纯消息硬崩溃不产生第二条终态，恢复依据 §1.2 与 §2.6。上下文快照/摘要不得越出所选前缀或吞掉最新用户消息，安全授权每次从权威控制记录重新检查。
 
 ## 8. Agent Loop 内核与 Provider 层（实施基线）
 
