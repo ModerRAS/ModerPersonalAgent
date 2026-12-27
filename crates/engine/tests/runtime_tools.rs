@@ -300,7 +300,7 @@ fn tool_results(messages: &[personal_agent_engine::MessageEntry]) -> Vec<(String
 
 #[tokio::test]
 async fn successful_tool_call_persists_result_and_feeds_next_model_turn() {
-    let (_dir, engine, _agent, thread_id) = setup().await;
+    let (dir, engine, _agent, thread_id) = setup().await;
     engine
         .submit_user_message(&thread_id, "please use the echo tool")
         .await
@@ -354,6 +354,11 @@ async fn successful_tool_call_persists_result_and_feeds_next_model_turn() {
             text: "echo: hello tool".into()
         }]
     );
+    assert_eq!(
+        tool_message.details,
+        Some(serde_json::json!({ "tool": "echo" })),
+        "structured diagnostics survive the historical replay into the next model turn"
+    );
 
     // Durable transcript: user, assistant tool call, tool result, final answer.
     let messages = engine.read_thread_messages(&thread_id).await.unwrap();
@@ -383,6 +388,7 @@ async fn successful_tool_call_persists_result_and_feeds_next_model_turn() {
             }],
             is_error: false,
             outcome: Some("succeeded".into()),
+            details: Some(serde_json::json!({ "tool": "echo" })),
         }]
     );
     assert_eq!(messages[3].role, MessageRole::Assistant);
@@ -429,6 +435,27 @@ async fn successful_tool_call_persists_result_and_feeds_next_model_turn() {
         .is_none());
     assert_eq!(backend.call_count(), 1);
     assert_eq!(model.call_count(), 2);
+
+    // Structured diagnostics are durable, not only an in-memory replay aid.
+    // Reopening the Engine reads the same non-secret Worker correlation fields
+    // (for example job_id/artifact provenance) through the canonical transcript.
+    drop(engine);
+    let reopened = Engine::open(EngineOptions::new(dir.path())).await.unwrap();
+    let reopened_messages = reopened.read_thread_messages(&thread_id).await.unwrap();
+    assert_eq!(
+        reopened_messages[2].content[0],
+        ContentPart::ToolResult {
+            tool_call_id: "call-1".into(),
+            tool_name: "echo".into(),
+            content: vec![ContentPart::Text {
+                text: "echo: hello tool".into()
+            }],
+            is_error: false,
+            outcome: Some("succeeded".into()),
+            details: Some(serde_json::json!({ "tool": "echo" })),
+        }
+    );
+    assert_eq!(backend.call_count(), 1);
 }
 
 #[tokio::test]
@@ -485,7 +512,8 @@ async fn failed_tool_result_is_an_error_entry_and_the_loop_still_completes() {
     assert!(entry.metadata.is_none());
     assert!(matches!(
         &entry.content[0],
-        ContentPart::ToolResult { is_error: true, outcome: Some(outcome), .. } if outcome == "failed"
+        ContentPart::ToolResult { is_error: true, outcome: Some(outcome), details: Some(details), .. }
+            if outcome == "failed" && details == &serde_json::json!({ "kind": "definitive" })
     ));
 
     // The next model turn received the error result, not a silent retry.
@@ -500,6 +528,10 @@ async fn failed_tool_result_is_an_error_entry_and_the_loop_still_completes() {
     let seen = seen.expect("model must receive the failed tool result");
     assert_eq!(seen.tool_call_id, "call-fail");
     assert!(seen.is_error);
+    assert_eq!(
+        seen.details,
+        Some(serde_json::json!({ "kind": "definitive" }))
+    );
     assert_eq!(
         messages.last().unwrap().plain_text(),
         "the tool failed, here is my answer"

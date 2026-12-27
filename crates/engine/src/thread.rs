@@ -85,6 +85,13 @@ pub enum ContentPart {
         is_error: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<String>,
+        /// Structured diagnostics from the tool gateway/backend (for example a
+        /// Worker job id and verified artifact provenance). Persisted for
+        /// operator/control-plane diagnosis and restart reconciliation; provider
+        /// adapters do not send it as model text. Existing transcripts without
+        /// this optional field decode as `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<serde_json::Value>,
     },
     Json {
         value: serde_json::Value,
@@ -692,5 +699,53 @@ mod tests {
             log.append_message(&bad),
             Err(EngineError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn tool_result_details_are_optional_on_disk_and_round_trip() {
+        let legacy_json = serde_json::json!({
+            "type": "tool_result",
+            "tool_call_id": "call-1",
+            "tool_name": "echo",
+            "content": [{"type": "text", "text": "ok"}],
+            "is_error": false,
+            "outcome": "succeeded"
+        });
+        let legacy: ContentPart = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(
+            legacy,
+            ContentPart::ToolResult {
+                tool_call_id: "call-1".into(),
+                tool_name: "echo".into(),
+                content: vec![ContentPart::text("ok")],
+                is_error: false,
+                outcome: Some("succeeded".into()),
+                details: None,
+            }
+        );
+        // Existing JSONL without details decodes as None and a new None writes
+        // exactly the old shape (no null placeholder field).
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), legacy_json);
+
+        let diagnostics = serde_json::json!({
+            "worker_id": "worker-a",
+            "job_id": "engine-worker-123",
+            "artifact": {"artifact_id": "artifact-1", "sha256_hex": "ab"},
+            "cancel_requested": false
+        });
+        let with_details = ContentPart::ToolResult {
+            tool_call_id: "call-2".into(),
+            tool_name: "echo".into(),
+            content: vec![ContentPart::text("ok")],
+            is_error: false,
+            outcome: Some("succeeded".into()),
+            details: Some(diagnostics.clone()),
+        };
+        let encoded = serde_json::to_value(&with_details).unwrap();
+        assert_eq!(encoded["details"], diagnostics);
+        assert_eq!(
+            serde_json::from_value::<ContentPart>(encoded).unwrap(),
+            with_details
+        );
     }
 }

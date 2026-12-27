@@ -3161,6 +3161,7 @@ fn message_to_draft(run_id: &str, message: &Message) -> Result<MessageDraft, Eng
                     }
                     .into(),
                 ),
+                details: result.details.clone(),
             }],
             metadata: None,
         },
@@ -3239,6 +3240,7 @@ fn entry_to_message(entry: &MessageEntry) -> Result<Option<Message>, EngineError
                 tool_name,
                 content,
                 is_error,
+                details,
                 ..
             }) = entry
                 .content
@@ -3254,7 +3256,7 @@ fn entry_to_message(entry: &MessageEntry) -> Result<Option<Message>, EngineError
                 tool_call_id: tool_call_id.clone(),
                 tool_name: tool_name.clone(),
                 content: parts_to_blocks(content),
-                details: None,
+                details: details.clone(),
                 is_error: *is_error,
                 timestamp: entry.timestamp.max(0) as u64,
                 provider_meta: None,

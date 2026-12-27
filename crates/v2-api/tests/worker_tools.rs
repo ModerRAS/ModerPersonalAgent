@@ -772,6 +772,36 @@ async fn real_worker_tool_approval_survives_full_restart_and_executes_once() {
         )]
     );
     assert_eq!(messages[3].plain_text(), "approved worker done");
+    // The approved Worker result's structured routing/diagnostics are durable
+    // in canonical transcript, not only in the process-local ToolExecutionResult.
+    // After the full restart an operator can correlate this Engine tool effect
+    // with the real Brain job id and attempt without replaying the effect.
+    let durable_details = match &messages[2].content[0] {
+        ContentPart::ToolResult {
+            details: Some(details),
+            is_error: false,
+            outcome: Some(outcome),
+            ..
+        } => {
+            assert_eq!(outcome, "succeeded");
+            details
+        }
+        other => panic!("expected successful canonical tool result with details, got {other:?}"),
+    };
+    assert_eq!(durable_details["worker_id"], "worker-tools");
+    assert_eq!(durable_details["result_kind"], "inline_json");
+    assert_eq!(durable_details["content_delivered"], true);
+    assert_eq!(durable_details["attempt_no"], 1);
+    assert_eq!(
+        durable_details["job_id"]
+            .as_str()
+            .map(|id| id.starts_with("engine-worker-")),
+        Some(true),
+        "durable details carry the real Brain job identifier for reconciliation"
+    );
+    assert!(durable_details["attempt_id"].as_str().is_some());
+    assert!(durable_details["terminal_id"].as_str().is_some());
+    assert!(!durable_details.to_string().contains("exit_code"));
 
     // A completed persisted Run is inert, even when asked again after restart.
     assert!(resumed_driver
