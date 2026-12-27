@@ -1,0 +1,902 @@
+//! Injected [ToolBackend] for explicitly targeted V2 Workers.
+//!
+//! This is a library adapter, not a default application configuration. A
+//! caller declares a closed set of model-facing tool names; every declaration
+//! names one Worker, one timeout and an approval policy. Tool arguments never
+//! choose or change the Worker. The model cannot call an undeclared tool, and
+//! the adapter passes only the declared tool name and JSON arguments to a real
+//! BrainGrpcHandle.
+//!
+//! The Engine records a durable effect before calling
+//! [ToolBackend::execute] and never calls it twice for that effect. This
+//! adapter never retries an enqueued job. A definitive Worker Completed inline
+//! result becomes one model text block. A verified artifact result becomes a
+//! successful, bounded metadata descriptor: its bytes are checked by
+//! BrainGrpcHandle::resolved_job_result but are deliberately not inlined into
+//! model content. Locally observed failure to enqueue is a definite tool
+//! failure; loss of a trustworthy terminal outcome, verification failure, or
+//! expiry of the caller's timeout is conservative Unknown, never a retry and
+//! never a fabricated cancellation.
+//!
+//! Security boundary: this adapter is an execution port, not an authorization
+//! decision point of its own. The Engine calls approval_requirement before
+//! dispatch and only invokes execute for a pre-authorized or durably approved
+//! invocation. These tools should stay approval-required unless the operator
+//! explicitly trusts the schema and target: arguments are forwarded as the
+//! Worker job's arguments_json, which the real Worker process runner interprets
+//! as OS command coordinates. The backend never adds an executable template or
+//! interprets arguments itself; the configured declarations are the allowlist.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use personal_agent_agent_loop::{CancelToken, ToolInvocation};
+use personal_agent_engine::{ApprovalRequirement, Run, ToolBackend, ToolExecutionResult};
+use personal_agent_pi_ai::{ContentBlock, ToolDefinition};
+use personal_agent_worker_v2::grpc::BrainGrpcHandle;
+use personal_agent_worker_v2::job_result_resolution::{
+    JobResultResolutionError, ResolvedJobResult,
+};
+use personal_agent_worker_v2::routing::{
+    AttemptRecord, JobResultPayload, JobSpec, TerminalOutcome,
+};
+use serde_json::json;
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Upper bound for a configured per-invocation Worker tool timeout (24 hours).
+pub const MAX_WORKER_TOOL_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether an invocation of a configured Worker tool needs durable approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerToolApproval {
+    /// Require a durable operator approval bound to the configured Worker.
+    Required,
+    /// Explicitly pre-authorize this configured tool.
+    NotRequired,
+}
+
+/// One model-facing tool bound to exactly one Worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerTool {
+    /// Name, description and parameter schema offered to the model.
+    pub definition: ToolDefinition,
+    /// Explicit Worker target. Model arguments never override this value.
+    pub target_worker_id: String,
+    /// Positive per-invocation timeout in milliseconds, at most
+    /// [MAX_WORKER_TOOL_TIMEOUT_MS], used for the Brain job and the adapter's
+    /// own bounded wait. The Worker protocol does not itself enforce this
+    /// deadline once a process has started.
+    pub timeout_ms: u64,
+    /// Approval behavior.
+    pub approval: WorkerToolApproval,
+    /// Stable policy version bound into approval when approval is required.
+    pub policy_version: String,
+}
+
+impl WorkerTool {
+    /// Declare an approval-required tool for one explicit Worker.
+    pub fn requiring_approval(
+        definition: ToolDefinition,
+        target_worker_id: impl Into<String>,
+        timeout_ms: u64,
+        policy_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            definition,
+            target_worker_id: target_worker_id.into(),
+            timeout_ms,
+            approval: WorkerToolApproval::Required,
+            policy_version: policy_version.into(),
+        }
+    }
+
+    /// Explicitly make this particular configured tool pre-authorized.
+    ///
+    /// Use only when the model arguments are already constrained and trusted:
+    /// model arguments are forwarded as Worker job arguments, not as a fixed
+    /// command template.
+    pub fn without_approval(mut self) -> Self {
+        self.approval = WorkerToolApproval::NotRequired;
+        self
+    }
+}
+
+/// Invalid static configuration of [WorkerToolBackend].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WorkerToolConfigError {
+    #[error("at least one Worker tool must be configured")]
+    NoTools,
+    #[error("Worker tool name at index {index} is empty or whitespace")]
+    EmptyToolName { index: usize },
+    #[error("Worker tool {name:?} has an empty target Worker id")]
+    EmptyWorkerId { name: String },
+    #[error("Worker tool {name:?} has timeout_ms == 0")]
+    ZeroTimeout { name: String },
+    #[error("Worker tool {name:?} timeout_ms exceeds the supported maximum of {max_ms} ms")]
+    TimeoutTooLarge { name: String, max_ms: u64 },
+    #[error("Worker tool {name:?} requires approval but has an empty policy version")]
+    EmptyPolicyVersion { name: String },
+    #[error("Worker tool name {name:?} is declared more than once")]
+    DuplicateToolName { name: String },
+}
+
+/// Closed, statically configured set of Worker tools using one Brain handle.
+///
+/// The backend is cheap to share as Arc<dyn ToolBackend> through
+/// V2Service::with_tools or a RunDriver. It performs no I/O in definitions or
+/// approval_requirement; only execute talks to the Brain.
+pub struct WorkerToolBackend {
+    handle: BrainGrpcHandle,
+    tools: BTreeMap<String, WorkerTool>,
+}
+
+impl fmt::Debug for WorkerToolBackend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkerToolBackend")
+            .field("tool_names", &self.tools.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkerToolBackend {
+    /// Validate and install a non-empty closed set of tool declarations.
+    pub fn new(
+        handle: BrainGrpcHandle,
+        tools: impl IntoIterator<Item = WorkerTool>,
+    ) -> Result<Self, WorkerToolConfigError> {
+        let mut configured = BTreeMap::new();
+        for (index, tool) in tools.into_iter().enumerate() {
+            let name = tool.definition.name.clone();
+            if name.trim().is_empty() {
+                return Err(WorkerToolConfigError::EmptyToolName { index });
+            }
+            if tool.target_worker_id.trim().is_empty() {
+                return Err(WorkerToolConfigError::EmptyWorkerId { name });
+            }
+            if tool.timeout_ms == 0 {
+                return Err(WorkerToolConfigError::ZeroTimeout { name });
+            }
+            if tool.timeout_ms > MAX_WORKER_TOOL_TIMEOUT_MS {
+                return Err(WorkerToolConfigError::TimeoutTooLarge {
+                    name,
+                    max_ms: MAX_WORKER_TOOL_TIMEOUT_MS,
+                });
+            }
+            if tool.approval == WorkerToolApproval::Required
+                && tool.policy_version.trim().is_empty()
+            {
+                return Err(WorkerToolConfigError::EmptyPolicyVersion { name });
+            }
+            if configured.contains_key(&name) {
+                return Err(WorkerToolConfigError::DuplicateToolName { name });
+            }
+            configured.insert(name, tool);
+        }
+        if configured.is_empty() {
+            return Err(WorkerToolConfigError::NoTools);
+        }
+        Ok(Self {
+            handle,
+            tools: configured,
+        })
+    }
+
+    /// The immutable declaration for name, if configured.
+    pub fn tool(&self, name: &str) -> Option<&WorkerTool> {
+        self.tools.get(name)
+    }
+
+    async fn await_terminal(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        timeout_ms: u64,
+        cancel: &CancelToken,
+    ) -> ToolExecutionResult {
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(timeout_ms);
+        let mut cancel_accepted = false;
+        loop {
+            if let Some(attempt) = self.handle.attempt(job_id).await {
+                if let Some(terminal) = attempt.terminal.clone() {
+                    return self.classify_terminal(attempt, terminal).await;
+                }
+            }
+            if cancel.is_cancelled() && !cancel_accepted {
+                // The Brain accepts cancellation for a running attempt. Before
+                // that it may return Ok(false); retry while waiting so a queued
+                // job is not executed uncancelled merely because it started late.
+                if matches!(
+                    self.handle
+                        .cancel_job(job_id, "engine tool cancelled")
+                        .await,
+                    Ok(true)
+                ) {
+                    cancel_accepted = true;
+                }
+            }
+            if Instant::now() >= deadline {
+                // Best effort only. The eventual Worker terminal frame remains
+                // authoritative and no outcome is invented at this deadline.
+                let _ = self.handle.cancel_job(job_id, "engine tool timeout").await;
+                let details = json!({
+                    "worker_id": worker_id,
+                    "job_id": job_id,
+                    "cancel_requested": cancel.is_cancelled(),
+                    "cancel_frame_accepted_before_timeout": cancel_accepted,
+                    "backend_timeout_ms": timeout_ms,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                });
+                return ToolExecutionResult::Unknown {
+                    message: format!(
+                        "worker job {job_id:?} on {worker_id:?} did not reach a trusted terminal outcome within {timeout_ms} ms; it was not retried"
+                    ),
+                    details: Some(details),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn classify_terminal(
+        &self,
+        attempt: AttemptRecord,
+        terminal: TerminalOutcome,
+    ) -> ToolExecutionResult {
+        let base = json!({
+            "worker_id": attempt.target_worker_id,
+            "job_id": attempt.job_id,
+            "attempt_id": attempt.attempt_id,
+            "attempt_no": attempt.attempt_no,
+            "fence_epoch": attempt.fence_epoch,
+        });
+        match terminal {
+            TerminalOutcome::Completed { terminal_id } => {
+                let resolved = self.handle.resolved_job_result(&attempt.job_id).await;
+                completed_tool_result(&attempt, terminal_id, resolved)
+            }
+            TerminalOutcome::Failed {
+                code,
+                message,
+                retryable,
+            } => {
+                let mut details = base;
+                details["failure_code"] = json!(code);
+                details["retryable"] = json!(retryable);
+                ToolExecutionResult::Failed {
+                    message: format!("worker job {} failed ({code}): {message}", attempt.job_id),
+                    details: Some(details),
+                }
+            }
+            TerminalOutcome::Cancelled => ToolExecutionResult::Cancelled {
+                message: format!(
+                    "worker job {:?} was cancelled with confirmed termination",
+                    attempt.job_id
+                ),
+                details: Some(base),
+            },
+            TerminalOutcome::Unknown { reason } => ToolExecutionResult::Unknown {
+                message: format!(
+                    "worker job {:?} on {:?} has an unknown outcome ({reason:?}); it was not retried",
+                    attempt.job_id, attempt.target_worker_id
+                ),
+                details: Some(base),
+            },
+        }
+    }
+}
+
+/// Pure mapping from an already verified completed payload to Engine output.
+fn completed_tool_result(
+    attempt: &AttemptRecord,
+    terminal_id: String,
+    resolved: Result<ResolvedJobResult, JobResultResolutionError>,
+) -> ToolExecutionResult {
+    let mut details = json!({
+        "worker_id": attempt.target_worker_id,
+        "job_id": attempt.job_id,
+        "attempt_id": attempt.attempt_id,
+        "attempt_no": attempt.attempt_no,
+        "fence_epoch": attempt.fence_epoch,
+        "terminal_id": terminal_id,
+    });
+    match resolved {
+        Ok(ResolvedJobResult::InlineJson { record }) => {
+            let JobResultPayload::InlineJson { inline_json } = record.payload else {
+                unreachable!("inline resolved record carries an inline payload")
+            };
+            details["result_kind"] = json!("inline_json");
+            details["content_delivered"] = json!(true);
+            ToolExecutionResult::Success {
+                content: vec![ContentBlock::Text { text: inline_json }],
+                details: Some(details),
+            }
+        }
+        Ok(ResolvedJobResult::Artifact {
+            record,
+            content_type,
+            bytes,
+            upload,
+        }) => {
+            let JobResultPayload::Artifact {
+                artifact_id,
+                size_bytes,
+                sha256_hex,
+            } = record.payload
+            else {
+                unreachable!("artifact resolved record carries an artifact payload")
+            };
+            details["result_kind"] = json!("artifact");
+            details["content_delivered"] = json!(false);
+            details["artifact"] = json!({
+                "artifact_id": artifact_id,
+                "size_bytes": size_bytes,
+                "sha256_hex": sha256_hex,
+                "content_type": content_type,
+                "upload": {
+                    "upload_id": upload.upload_id,
+                    "job_id": upload.job_id,
+                    "attempt_id": upload.attempt_id,
+                    "attempt_no": upload.attempt_no,
+                    "fence_epoch": upload.fence_epoch,
+                },
+            });
+            ToolExecutionResult::Success {
+                content: vec![ContentBlock::Text {
+                    text: format!(
+                        "Worker completed job {:?} with verified artifact {:?} ({} bytes, {}, content_type {:?}). The verified bytes are not inlined in model content; retrieve them through the Brain handle using this job id.",
+                        attempt.job_id, artifact_id, bytes.len(), sha256_hex, content_type
+                    ),
+                }],
+                details: Some(details),
+            }
+        }
+        Err(error) => ToolExecutionResult::Unknown {
+            message: format!(
+                "worker job {:?} completed but its terminal result could not be verified: {error}",
+                attempt.job_id
+            ),
+            details: Some(details),
+        },
+    }
+}
+
+#[async_trait]
+impl ToolBackend for WorkerToolBackend {
+    async fn definitions(&self, _run: &Run) -> Result<Vec<ToolDefinition>, String> {
+        Ok(self
+            .tools
+            .values()
+            .map(|tool| tool.definition.clone())
+            .collect())
+    }
+
+    async fn approval_requirement(
+        &self,
+        _run: &Run,
+        call: &ToolInvocation,
+    ) -> Result<Option<ApprovalRequirement>, String> {
+        let tool = self
+            .tools
+            .get(&call.tool_name)
+            .ok_or_else(|| format!("worker tool {:?} is not configured", call.tool_name))?;
+        Ok(match tool.approval {
+            WorkerToolApproval::Required => Some(
+                ApprovalRequirement::new(&tool.policy_version).with_worker(&tool.target_worker_id),
+            ),
+            WorkerToolApproval::NotRequired => None,
+        })
+    }
+
+    async fn execute(&self, call: &ToolInvocation, cancel: &CancelToken) -> ToolExecutionResult {
+        let Some(tool) = self.tools.get(&call.tool_name) else {
+            return ToolExecutionResult::Failed {
+                message: format!(
+                    "worker tool {:?} is not configured; nothing was dispatched",
+                    call.tool_name
+                ),
+                details: Some(json!({"enqueued": false})),
+            };
+        };
+        if !call.arguments.is_object() {
+            return ToolExecutionResult::Failed {
+                message: format!(
+                    "worker tool {:?} arguments must be a JSON object; nothing was dispatched",
+                    call.tool_name
+                ),
+                details: Some(json!({"worker_id": tool.target_worker_id, "enqueued": false})),
+            };
+        }
+        if cancel.is_cancelled() {
+            return ToolExecutionResult::Cancelled {
+                message: format!(
+                    "worker tool {:?} was cancelled before enqueue; nothing was dispatched",
+                    call.tool_name
+                ),
+                details: Some(json!({"worker_id": tool.target_worker_id, "enqueued": false})),
+            };
+        }
+        let arguments_json = match serde_json::to_string(&call.arguments) {
+            Ok(value) => value,
+            Err(error) => {
+                return ToolExecutionResult::Failed {
+                    message: format!("worker tool arguments could not be serialized: {error}"),
+                    details: Some(json!({"worker_id": tool.target_worker_id})),
+                };
+            }
+        };
+        let job_id = format!("engine-worker-{}", Uuid::now_v7());
+        let record = match self
+            .handle
+            .enqueue_job(JobSpec::new(
+                &job_id,
+                &tool.target_worker_id,
+                &call.tool_name,
+                arguments_json,
+                tool.timeout_ms,
+            ))
+            .await
+        {
+            Ok(record) => record,
+            Err(error) => {
+                return ToolExecutionResult::Failed {
+                    message: format!(
+                        "worker job was not enqueued for {:?}: {error}",
+                        tool.target_worker_id
+                    ),
+                    details: Some(json!({
+                        "worker_id": tool.target_worker_id,
+                        "job_id": job_id,
+                        "enqueued": false,
+                    })),
+                };
+            }
+        };
+        self.await_terminal(
+            &record.target_worker_id,
+            &record.job_id,
+            tool.timeout_ms,
+            cancel,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use personal_agent_engine::RunStatus;
+    use personal_agent_worker_v2::grpc::{BrainGrpcConfig, BrainGrpcServer};
+    use personal_agent_worker_v2::job_result_resolution::ArtifactUploadProvenance;
+    use personal_agent_worker_v2::routing::{
+        AttemptState, BrainState, JobResultRecord, TerminalOutcome,
+    };
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    fn handle() -> BrainGrpcHandle {
+        BrainGrpcServer::new(BrainState::new(7), BrainGrpcConfig::new())
+            .expect("dummy in-memory Brain")
+            .handle()
+    }
+
+    fn definition(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_owned(),
+            description: format!("test tool {name}"),
+            parameters: json!({"type": "object", "properties": {"argv": {"type": "array"}}}),
+        }
+    }
+
+    fn tool(name: &str, worker: &str, timeout_ms: u64, policy: &str) -> WorkerTool {
+        WorkerTool::requiring_approval(definition(name), worker, timeout_ms, policy)
+    }
+
+    fn run() -> Run {
+        Run {
+            id: "run-1".into(),
+            thread_id: "thread-1".into(),
+            status: RunStatus::Running,
+            trigger_type: "user".into(),
+            prompt_entry_id: None,
+            base_entry_id: None,
+            base_seq: 0,
+            lease_owner: None,
+            lease_expires_at: None,
+            wait_kind: None,
+            wait_ref: None,
+            wait_generation: 0,
+            wait_deadline_at: None,
+            cancel_requested: false,
+            terminal_reason: None,
+            terminal_entry_id: None,
+            created_at: 1,
+            updated_at: 1,
+            started_at: Some(1),
+            finished_at: None,
+        }
+    }
+
+    fn invocation(name: &str, arguments: Value) -> ToolInvocation {
+        ToolInvocation {
+            turn: 1,
+            tool_call_id: "call-1".into(),
+            tool_name: name.into(),
+            arguments,
+        }
+    }
+
+    fn attempt(result: Option<JobResultRecord>) -> AttemptRecord {
+        AttemptRecord {
+            job_id: "engine-worker-job".into(),
+            attempt_id: "engine-worker-job#e7#a1".into(),
+            attempt_no: 1,
+            fence_epoch: 7,
+            target_worker_id: "worker-alpha".into(),
+            tool_name: "echo".into(),
+            arguments_json: "{}".into(),
+            timeout_ms: 5000,
+            state: AttemptState::Terminal,
+            start_token: Some(9),
+            start_sent: true,
+            cancel_requested: false,
+            deadline_unix_ms: None,
+            terminal: Some(TerminalOutcome::Completed {
+                terminal_id: "terminal-1".into(),
+            }),
+            result,
+        }
+    }
+
+    #[test]
+    fn invalid_static_configurations_are_rejected() {
+        assert_eq!(
+            WorkerToolBackend::new(handle(), Vec::new()).unwrap_err(),
+            WorkerToolConfigError::NoTools
+        );
+        let empty_name = WorkerTool {
+            definition: definition("   "),
+            ..tool("ignored", "worker-a", 1, "policy")
+        };
+        assert_eq!(
+            WorkerToolBackend::new(handle(), [empty_name]).unwrap_err(),
+            WorkerToolConfigError::EmptyToolName { index: 0 }
+        );
+        assert_eq!(
+            WorkerToolBackend::new(handle(), [tool("echo", " ", 1, "policy")]).unwrap_err(),
+            WorkerToolConfigError::EmptyWorkerId {
+                name: "echo".into()
+            }
+        );
+        assert_eq!(
+            WorkerToolBackend::new(handle(), [tool("echo", "worker-a", 0, "policy")]).unwrap_err(),
+            WorkerToolConfigError::ZeroTimeout {
+                name: "echo".into()
+            }
+        );
+        assert_eq!(
+            WorkerToolBackend::new(handle(), [tool("echo", "worker-a", u64::MAX, "policy")])
+                .unwrap_err(),
+            WorkerToolConfigError::TimeoutTooLarge {
+                name: "echo".into(),
+                max_ms: MAX_WORKER_TOOL_TIMEOUT_MS,
+            }
+        );
+        assert!(WorkerToolBackend::new(
+            handle(),
+            [tool(
+                "echo",
+                "worker-a",
+                MAX_WORKER_TOOL_TIMEOUT_MS + 1,
+                "policy"
+            )]
+        )
+        .is_err());
+        assert!(WorkerToolBackend::new(
+            handle(),
+            [tool(
+                "echo",
+                "worker-a",
+                MAX_WORKER_TOOL_TIMEOUT_MS,
+                "policy"
+            )]
+        )
+        .is_ok());
+        assert_eq!(
+            WorkerToolBackend::new(handle(), [tool("echo", "worker-a", 1, " ")]).unwrap_err(),
+            WorkerToolConfigError::EmptyPolicyVersion {
+                name: "echo".into()
+            }
+        );
+        let duplicate = [
+            tool("echo", "worker-a", 1, "policy"),
+            tool("echo", "worker-b", 1, "policy"),
+        ];
+        assert_eq!(
+            WorkerToolBackend::new(handle(), duplicate).unwrap_err(),
+            WorkerToolConfigError::DuplicateToolName {
+                name: "echo".into()
+            }
+        );
+        // A pre-authorized tool has no policy to bind; empty policy is fine.
+        assert!(WorkerToolBackend::new(
+            handle(),
+            [tool("echo", "worker-a", 1, "").without_approval()]
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn declarations_are_closed_sorted_and_approval_binds_the_configured_worker() {
+        let backend = WorkerToolBackend::new(
+            handle(),
+            [
+                tool("zeta", "worker-z", 5000, "policy-z").without_approval(),
+                tool("alpha", "worker-a", 6000, "policy-a"),
+            ],
+        )
+        .unwrap();
+        let definitions = backend.definitions(&run()).await.unwrap();
+        let names: Vec<_> = definitions.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "zeta"]);
+        assert_eq!(backend.tool("alpha").unwrap().target_worker_id, "worker-a");
+        let required = backend
+            .approval_requirement(&run(), &invocation("alpha", json!({})))
+            .await
+            .unwrap()
+            .expect("alpha requires approval");
+        assert_eq!(required.worker_id.as_deref(), Some("worker-a"));
+        assert_eq!(required.policy_version, "policy-a");
+        assert_eq!(required.working_dir, None);
+        assert_eq!(required.expires_at, None);
+        assert_eq!(
+            backend
+                .approval_requirement(&run(), &invocation("zeta", json!({})))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(backend
+            .approval_requirement(&run(), &invocation("not-declared", json!({})))
+            .await
+            .unwrap_err()
+            .contains("not configured"));
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_undeclared_malformed_and_pre_cancelled_calls_locally() {
+        let backend =
+            WorkerToolBackend::new(handle(), [tool("echo", "worker-a", 1000, "policy")]).unwrap();
+        let cancel = CancelToken::new();
+        match backend
+            .execute(&invocation("not-declared", json!({})), &cancel)
+            .await
+        {
+            ToolExecutionResult::Failed { message, details } => {
+                assert!(message.contains("not configured"));
+                assert_eq!(details.unwrap()["enqueued"], false);
+            }
+            other => panic!("undeclared call returned {other:?}"),
+        }
+        match backend
+            .execute(&invocation("echo", json!(["not-an-object"])), &cancel)
+            .await
+        {
+            ToolExecutionResult::Failed { message, details } => {
+                assert!(message.contains("JSON object"));
+                assert_eq!(details.unwrap()["enqueued"], false);
+            }
+            other => panic!("malformed arguments returned {other:?}"),
+        }
+        cancel.cancel();
+        match backend
+            .execute(&invocation("echo", json!({})), &cancel)
+            .await
+        {
+            ToolExecutionResult::Cancelled { message, details } => {
+                assert!(message.contains("before enqueue"));
+                assert_eq!(details.unwrap()["worker_id"], "worker-a");
+            }
+            other => panic!("pre-cancelled call returned {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_job_timeout_is_unknown_and_leaves_the_remote_job_nonterminal() {
+        let handle = handle();
+        let backend = WorkerToolBackend::new(
+            handle.clone(),
+            [tool("echo", "worker-offline", 90, "policy")],
+        )
+        .unwrap();
+        let result = backend
+            .execute(
+                &invocation("echo", json!({"argv": ["echo", "hi"]})),
+                &CancelToken::new(),
+            )
+            .await;
+        let details = match result {
+            ToolExecutionResult::Unknown { message, details } => {
+                assert!(message.contains("did not reach a trusted terminal outcome"));
+                assert!(message.contains("not retried"));
+                details.expect("unknown details")
+            }
+            other => panic!("queued timeout returned {other:?}"),
+        };
+        assert_eq!(details["worker_id"], "worker-offline");
+        assert_eq!(details["backend_timeout_ms"], 90);
+        assert_eq!(details["cancel_requested"], false);
+        let job_id = details["job_id"].as_str().expect("job id");
+        assert!(job_id.starts_with("engine-worker-"));
+        let attempt = handle
+            .attempt(job_id)
+            .await
+            .expect("job was really enqueued");
+        assert_eq!(attempt.state, AttemptState::Queued);
+        assert!(attempt.terminal.is_none());
+        assert!(handle.job_result(job_id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_of_a_queued_offline_job_does_not_fabricate_cancelled() {
+        let handle = handle();
+        let backend = Arc::new(
+            WorkerToolBackend::new(
+                handle.clone(),
+                [tool("echo", "worker-offline", 250, "policy")],
+            )
+            .unwrap(),
+        );
+        let cancel = CancelToken::new();
+        let signal = cancel.clone();
+        let worker_backend = backend.clone();
+        let task = tokio::spawn(async move {
+            worker_backend
+                .execute(
+                    &invocation("echo", json!({"argv": ["echo", "hi"]})),
+                    &cancel,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        signal.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("bounded backend wait")
+            .expect("backend task joined");
+        let details = match result {
+            ToolExecutionResult::Unknown { message, details } => {
+                assert!(message.contains("not retried"));
+                details.expect("unknown details")
+            }
+            other => panic!("cancelled queued job returned {other:?}, not confirmed Cancelled"),
+        };
+        assert_eq!(details["cancel_requested"], true);
+        assert_eq!(details["cancel_frame_accepted_before_timeout"], false);
+        let job_id = details["job_id"].as_str().expect("job id");
+        let attempt = handle
+            .attempt(job_id)
+            .await
+            .expect("queued attempt remains");
+        assert_eq!(attempt.state, AttemptState::Queued);
+        assert!(!attempt.cancel_requested);
+    }
+
+    #[test]
+    fn completed_inline_result_becomes_model_text_without_leaking_into_details() {
+        let inline_json = "{\"secret_marker\":\"from-inline\",\"ok\":true}";
+        let record = JobResultRecord {
+            job_id: "engine-worker-job".into(),
+            attempt_id: "engine-worker-job#e7#a1".into(),
+            attempt_no: 1,
+            fence_epoch: 7,
+            target_worker_id: "worker-alpha".into(),
+            start_token: 9,
+            terminal_id: "terminal-1".into(),
+            payload: JobResultPayload::InlineJson {
+                inline_json: inline_json.into(),
+            },
+        };
+        let out = completed_tool_result(
+            &attempt(Some(record.clone())),
+            "terminal-1".into(),
+            Ok(ResolvedJobResult::InlineJson { record }),
+        );
+        match out {
+            ToolExecutionResult::Success { content, details } => {
+                assert_eq!(
+                    content,
+                    vec![ContentBlock::Text {
+                        text: inline_json.into()
+                    }]
+                );
+                let details = details.expect("metadata");
+                assert_eq!(details["result_kind"], "inline_json");
+                assert_eq!(details["content_delivered"], true);
+                assert_eq!(details["terminal_id"], "terminal-1");
+                assert_eq!(details["worker_id"], "worker-alpha");
+                assert!(!details.to_string().contains("secret_marker"));
+            }
+            other => panic!("inline completed result mapped to {other:?}"),
+        }
+    }
+
+    #[test]
+    fn completed_artifact_result_exposes_verified_metadata_but_never_inlines_bytes() {
+        let secret = b"DO_NOT_INLINE_THIS_BINARY_PAYLOAD";
+        let record = JobResultRecord {
+            job_id: "engine-worker-job".into(),
+            attempt_id: "engine-worker-job#e7#a1".into(),
+            attempt_no: 1,
+            fence_epoch: 7,
+            target_worker_id: "worker-alpha".into(),
+            start_token: 9,
+            terminal_id: "terminal-1".into(),
+            payload: JobResultPayload::Artifact {
+                artifact_id: "artifact-output".into(),
+                size_bytes: secret.len() as u64,
+                sha256_hex: "ab".repeat(32),
+            },
+        };
+        let out = completed_tool_result(
+            &attempt(Some(record.clone())),
+            "terminal-1".into(),
+            Ok(ResolvedJobResult::Artifact {
+                record,
+                content_type: "application/octet-stream".into(),
+                bytes: secret.to_vec(),
+                upload: ArtifactUploadProvenance {
+                    upload_id: "upload-origin".into(),
+                    job_id: "older-job".into(),
+                    attempt_id: "older-job#e3#a1".into(),
+                    attempt_no: 1,
+                    fence_epoch: 3,
+                },
+            }),
+        );
+        match out {
+            ToolExecutionResult::Success { content, details } => {
+                let [ContentBlock::Text { text }] = content.as_slice() else {
+                    panic!("expected one text summary");
+                };
+                assert!(text.contains("artifact-output"));
+                assert!(text.contains("not inlined"));
+                assert!(!text.contains("DO_NOT_INLINE"));
+                let details = details.expect("metadata");
+                assert_eq!(details["result_kind"], "artifact");
+                assert_eq!(details["content_delivered"], false);
+                assert_eq!(details["artifact"]["artifact_id"], "artifact-output");
+                assert_eq!(details["artifact"]["size_bytes"], secret.len());
+                assert_eq!(
+                    details["artifact"]["content_type"],
+                    "application/octet-stream"
+                );
+                assert_eq!(details["artifact"]["upload"]["job_id"], "older-job");
+                assert_eq!(details["artifact"]["upload"]["fence_epoch"], 3);
+                assert!(!details.to_string().contains("DO_NOT_INLINE"));
+            }
+            other => panic!("artifact completed result mapped to {other:?}"),
+        }
+    }
+
+    #[test]
+    fn completed_result_that_cannot_be_verified_is_unknown_not_success() {
+        let error = JobResultResolutionError::ArtifactUnavailable {
+            job_id: "engine-worker-job".into(),
+            artifact_id: "missing".into(),
+        };
+        let out = completed_tool_result(&attempt(None), "terminal-1".into(), Err(error));
+        match out {
+            ToolExecutionResult::Unknown { message, details } => {
+                assert!(message.contains("could not be verified"));
+                assert!(message.contains("missing"));
+                assert_eq!(details.unwrap()["terminal_id"], "terminal-1");
+            }
+            other => panic!("unverifiable result mapped to {other:?}"),
+        }
+    }
+}

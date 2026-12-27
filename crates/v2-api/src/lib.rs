@@ -27,6 +27,14 @@
 //!   `PA_V2_*`, validate bind/auth policy, bind, serve and stop on Ctrl-C.
 //! - [`build_provider`] / [`build_provider_with_env`] — real pi-ai provider
 //!   from bundled presets or a custom OpenAI-/Anthropic-compatible endpoint.
+//! - [`WorkerToolBackend`] / [`WorkerTool`] — opt-in, statically configured
+//!   Engine [`ToolBackend`] adapter over one Brain handle. It binds each tool
+//!   name to an explicit Worker and approval policy, awaits real Worker jobs
+//!   without retry, maps definitive inline success/failure/cancellation, and
+//!   reports unknown on unconfirmed timeouts or unverifiable results. It is not
+//!   wired automatically by run_from_env or any default deployment.
+//!
+//! [`ToolBackend`]: personal_agent_engine::ToolBackend
 //!
 //! ## HTTP routes
 //!
@@ -147,6 +155,7 @@ pub mod events;
 pub mod http;
 pub mod provider;
 pub mod service;
+pub mod worker_tools;
 
 pub use auth::{
     system_clock, LoginRequest, LoginResponse, LogoutResponse, SessionClock, SessionResponse,
@@ -163,4 +172,8 @@ pub use service::{
     init_tracing, run_from_env, serve, serve_from_env, serve_with_shutdown, V2App, V2Config,
     V2ServerConfig, V2Service, DEFAULT_BIND, DEFAULT_SYSTEM_PROMPT, ENV_API_TOKEN, ENV_BIND,
     ENV_DATA_DIR, ENV_SYSTEM_PROMPT,
+};
+pub use worker_tools::{
+    WorkerTool, WorkerToolApproval, WorkerToolBackend, WorkerToolConfigError,
+    MAX_WORKER_TOOL_TIMEOUT_MS,
 };

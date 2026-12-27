@@ -52,6 +52,14 @@ Lower-level pieces for tests/embedders:
 - `serve(service, addr)`, `serve_with_shutdown(service, listener, shutdown_future)`, `serve_from_env()`.
 - `build_provider(settings)`, `build_provider_with_env(settings, &MemoryEnv)`, `ProviderSettings`.
 
+### Optional Worker tool backend (injected library adapter)
+
+`WorkerToolBackend::new(BrainGrpcHandle, impl IntoIterator<Item = WorkerTool>) -> Result<Self, WorkerToolConfigError>` implements the Engine `ToolBackend`; inject `Arc::new(backend)` using `V2Service::with_tools` or `RunDriver::with_tools`. `new`/`from_config`/`run_from_env` do **not** construct it automatically: the caller must supply a live Brain handle and an explicit closed allowlist of tools. Each `WorkerTool` fixes the model-facing `ToolDefinition`, one explicit `target_worker_id`, `timeout_ms` in 1..=`MAX_WORKER_TOOL_TIMEOUT_MS` (24 h), `WorkerToolApproval::{Required,NotRequired}`, and a non-empty `policy_version` when approval is required. Duplicate/empty names, empty Worker ids, zero/unbounded timeouts and missing policy versions are rejected. Declarations are cloned in deterministic name order and never depend on model arguments.
+
+`approval_requirement` returns `ApprovalRequirement::new(policy_version).with_worker(target_worker_id)` for required tools (the existing Engine binds exact run/tool/payload and re-vets after restart); `without_approval` is an explicit opt-out for a fixed trusted schema. This port is not its own authorization gate: `execute` trusts the Engine to have dispatched only after approval. Arguments must be a JSON object and are forwarded as the Worker job's `arguments_json`; the real V2 process runner interprets those as OS command coordinates. There is no fixed command template here, so keep approval required unless that target/schema is trusted. Model arguments cannot change the configured Worker/tool name/timeout/policy.
+
+`execute` allocates a fresh `engine-worker-<uuid>` job id, enqueues it once on the Brain, and polls for an authoritative terminal outcome. It never retries. Inline `Completed` content becomes one `ContentBlock::Text` containing the exact bounded JSON text, with metadata in `details`. Verified `Artifact` content becomes a `Success` text summary and `details.artifact` metadata (id/size/hash/content_type/original upload provenance) with `content_delivered=false`; the perhaps-binary bytes are **not** placed in model content and remain retrievable through the Brain job id. Completed-but-unverifiable results and local timeout expiry become `Unknown`. A running job is asked to cancel cooperatively; `Cancelled` is returned only for a confirmed terminal cancellation. Local malformed/undeclared calls fail and pre-cancelled calls cancel without enqueue. A queued offline job that cannot be cancelled stays nonterminal and reaches conservative `Unknown`, never fabricated cancellation. Backend timeouts call `cancel_job` best-effort but do not wait for confirmation or alter the Brain's terminal state.
+
 ## Routes (JSON + SSE: committed state and ephemeral deltas)
 
 | Method | Path | Request | Success |
@@ -530,12 +538,17 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **52 tests**: the previous 45
-(15 original integration tests, 12 real-HTTP/SSE integration tests in
-`tests/api.rs` (9 committed-state SSE + 3 ephemeral-delta SSE), 16 real-HTTP
-session-auth integration tests in `tests/auth.rs`, and 2 unit tests in
-`src/events.rs` for cursor precedence/validation and default config) plus 7
-pagination tests in `tests/pagination.rs`. The pagination tests cover bounded
+`cargo test --offline -p personal-agent-v2-api` — **63 tests** in the current
+package run: 10 lib unit tests (2 `events` cursor/config + 8 `worker_tools`
+allowlist/approval/error/timeout/pure-mapping tests), 27 real-HTTP/SSE tests in
+`tests/api.rs`, 18 real-HTTP session-auth tests in `tests/auth.rs`, 7
+pagination tests in `tests/pagination.rs`, and 1 real Brain gRPC + real Worker
+process test in `tests/worker_tools.rs`. The worker-tools integration test uses
+the actual Worker runner and OS processes for inline success (zero exit),
+definitive failure (nonzero exit), and cancellation only after confirmed process
+exit; it also checks the `Arc<dyn ToolBackend>` injection type. It does not claim
+the HTTP binary configures Worker tools by default or exercises a full
+model->approval->Worker HTTP run. The pagination tests cover bounded
 `after_seq`/`limit` message pages (multi-page walk, non-contiguous and exact
 boundary cursors, empty/terminal pages, mid-walk append, trailing partial line,
 malformed middle line -> `500 integrity_error`, strict 400 validation), default
