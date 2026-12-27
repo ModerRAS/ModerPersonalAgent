@@ -8,17 +8,23 @@
 pub mod actor;
 pub mod engine;
 pub mod error;
+pub mod maintenance;
 pub mod model;
 pub mod objects;
 pub mod runtime;
 pub mod thread;
 pub mod tools;
 
-pub use tools::{ToolBackend, ToolExecutionResult};
+pub use tools::{ApprovalRequirement, ToolBackend, ToolExecutionResult};
 
 pub use actor::{ActorManager, ThreadActor};
 pub use engine::{payload_hash, sha256_json, Engine, EngineOptions};
 pub use error::EngineError;
+pub use maintenance::{
+    backup_engine, collect_garbage, restore_backup, verify_backup, BackupFile, BackupManifest,
+    BackupReport, GcObject, GcOptions, GcReport, RestoreReport, BACKUP_FORMAT_VERSION,
+    BACKUP_MANIFEST_NAME, OBJECT_GRAPH_SCHEMA,
+};
 pub use model::*;
 pub use objects::{ObjectRef, ObjectStore};
 pub use runtime::{DriveOutcome, NoTools, ProviderModelClient, RunDriver};

@@ -4,8 +4,9 @@
 //! spawns a real process and owns no clock. The caller supplies a
 //! `ConnectionGeneration` from `begin_connection` and a mutable
 //! `ProcessSupervisor`. `InMemorySupervisor` is the deterministic fake used by
-//! tests (and usable by higher-level integration tests before real isolation
-//! exists).
+//! unit tests; `crate::process_supervisor::OsProcessSupervisor` is the real
+//! OS-backed implementation (Windows Job Objects / Unix process-group
+//! fallback) that can be injected in its place without changing this module.
 //!
 //! Rules enforced here:
 //!
@@ -38,9 +39,10 @@
 //!   attempt has termination requested and exit confirmed, or remains pending.
 //!
 //! Not implemented here: reconnecting the session's transport, authentication,
-//! job timeouts/deadlines enforcement, real spawn/kill/Job Objects/cgroups,
-//! persisting terminal history, and artifact upload frames (see
-//! `crate::artifact_upload` for the receiver state machine).
+//! job timeouts/deadlines enforcement, persisting terminal history, and
+//! artifact upload frames (see `crate::artifact_upload` for the receiver state
+//! machine). Real spawn/kill/exit confirmation lives in
+//! `crate::process_supervisor` behind the `ProcessSupervisor` trait.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -159,10 +161,12 @@ pub enum SupervisorError {
 
 /// Minimal process supervision interface injected into the session state machine.
 ///
-/// Real implementations (next round) must put each job in its own Linux cgroup
-/// v2 subtree / Windows Job Object and must only return `Ok(ExitEvidence)` from
-/// `terminate_and_confirm` after every process in that scope is gone. This crate
-/// ships only the in-memory fake.
+/// Implementations must put each job in its own OS scope and must only return
+/// `Ok(ExitEvidence)` from `terminate_and_confirm` after every process in that
+/// scope is gone. This crate ships two implementations: the real
+/// [`crate::process_supervisor::OsProcessSupervisor`] (one Windows Job Object per
+/// attempt; Unix process-group fallback, not cgroup v2) and the deterministic
+/// in-memory [`InMemorySupervisor`] fake used by tests.
 pub trait ProcessSupervisor {
     /// Start the job process (tree). Returns a handle that identifies the whole
     /// scope for later termination.

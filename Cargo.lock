@@ -1429,12 +1429,15 @@ name = "personal-agent-worker-v2"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
  "prost",
+ "serde_json",
  "sha2",
  "thiserror 1.0.69",
  "tokio-stream",
  "tonic",
  "tonic-build",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

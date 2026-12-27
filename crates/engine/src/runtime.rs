@@ -6,8 +6,9 @@
 //! finalizes the Run. A dispatched attempt without an observed terminal event is
 //! never retried: its effect and Run become `unknown`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -19,15 +20,20 @@ use personal_agent_agent_loop::{
 };
 use personal_agent_pi_ai::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, CancelSignal,
-    CompletionRequest, ContentBlock, ErrorReason, Message, Provider, StopReason, ToolDefinition,
-    ToolResultMessage, UserMessage,
+    CompletionRequest, ContentBlock, ErrorReason, Message, Provider, StopReason, ToolCall,
+    ToolDefinition, ToolResultMessage, UserMessage,
 };
 
 use crate::engine::{sha256_json, Engine};
 use crate::error::EngineError;
-use crate::model::{EffectKind, EffectOutcome, EffectStatus, MessageDraft, Run, RunStatus};
-use crate::thread::{AssistantMetadata, ContentPart, EntryStatus, MessageEntry, MessageRole};
-use crate::tools::{ToolBackend, ToolExecutionResult};
+use crate::model::{
+    Approval, ApprovalStatus, EffectAttempt, EffectKind, EffectOutcome, EffectStatus, MessageDraft,
+    Run, RunStatus, WaitKind,
+};
+use crate::thread::{
+    now_ms, AssistantMetadata, ContentPart, EntryStatus, MessageEntry, MessageRole,
+};
+use crate::tools::{ApprovalRequirement, ToolBackend, ToolExecutionResult};
 
 const DEFAULT_LEASE_MS: i64 = 30_000;
 
@@ -182,6 +188,65 @@ pub(crate) struct GatewayToolExecutor {
     run: Run,
     backend: Arc<dyn ToolBackend>,
     tracker: Arc<ToolTaskTracker>,
+    /// Number of already-recorded model attempts when this memory loop started.
+    /// The loop restarts turn numbers at 1 for every continuation, so the
+    /// gateway rebases them onto a Run-wide, 1-based assistant-turn ordinal to
+    /// keep effect keys and approval payload hashes stable across restarts.
+    turn_offset: u32,
+    halt: Arc<HaltState>,
+    /// Approval preflight is executed at most once per assistant turn before
+    /// any call of that turn is dispatched. The async mutex also orders the
+    /// first calls of a parallel tool group.
+    preflight: tokio::sync::Mutex<PreflightState>,
+}
+
+/// Shared between the gateway executor and the persisting event sink.
+#[derive(Default)]
+struct HaltState {
+    /// Set before the in-memory loop token is cancelled because the gateway
+    /// parked the Run on approval. Once set, the sink drops every later
+    /// in-memory message commit: the loop's synthetic cancelled tool result is
+    /// never written to the Thread JSONL.
+    halted: AtomicBool,
+    /// A hard failure while parking (for example the lease was lost). The
+    /// driver turns this into a failed Run instead of leaving it running.
+    failure: Mutex<Option<String>>,
+}
+
+impl HaltState {
+    fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::SeqCst)
+    }
+
+    fn set_failure(&self, message: String) {
+        let mut slot = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(message);
+        }
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+#[derive(Default)]
+struct PreflightState {
+    /// Absolute assistant turn whose calls were already preflighted.
+    checked_turn: Option<u32>,
+    /// Per-call policy failures discovered during that preflight. They are
+    /// returned to the loop as real error tool results (fail closed, no
+    /// dispatch) rather than synthesizing messages in the driver.
+    policy_failures: HashMap<String, String>,
+}
+
+enum PreflightVerdict {
+    Proceed,
+    Failed(String),
+    Halted,
 }
 
 impl GatewayToolExecutor {
@@ -190,13 +255,234 @@ impl GatewayToolExecutor {
         run: Run,
         backend: Arc<dyn ToolBackend>,
         tracker: Arc<ToolTaskTracker>,
+        turn_offset: u32,
+        halt: Arc<HaltState>,
     ) -> Self {
         Self {
             engine,
             run,
             backend,
             tracker,
+            turn_offset,
+            halt,
+            preflight: tokio::sync::Mutex::new(PreflightState::default()),
         }
+    }
+
+    fn halted_outcome(&self, tool_name: &str) -> ToolOutcome {
+        ToolOutcome::Cancelled {
+            message: format!(
+                "tool '{tool_name}' was not executed because its approval is still pending"
+            ),
+            details: None,
+        }
+    }
+
+    /// Stop this in-memory loop without committing any tool result. The Run is
+    /// already durably Waiting (or cancellation is racing); the driver decides
+    /// the real outcome from committed state.
+    fn halt(&self, cancel: &CancelToken, failure: Option<String>) {
+        if let Some(message) = failure {
+            self.halt.set_failure(message);
+        }
+        self.halt.halted.store(true, Ordering::SeqCst);
+        cancel.cancel();
+    }
+
+    /// Durably park the leased Run on approval and halt the memory loop.
+    async fn park_for_approvals(
+        &self,
+        first: &Approval,
+        deadline: Option<i64>,
+        cancel: &CancelToken,
+    ) -> PreflightVerdict {
+        let Some(owner) = self.run.lease_owner.clone() else {
+            self.halt(
+                cancel,
+                Some(format!(
+                    "run {} has no lease owner; cannot wait for approval",
+                    self.run.id
+                )),
+            );
+            return PreflightVerdict::Halted;
+        };
+        match self
+            .engine
+            .wait_run(
+                &self.run.id,
+                &owner,
+                WaitKind::Approval,
+                Some(&first.id),
+                deadline,
+            )
+            .await
+        {
+            Ok(_) => {
+                self.halt(cancel, None);
+                PreflightVerdict::Halted
+            }
+            Err(error) => {
+                self.halt(
+                    cancel,
+                    Some(format!(
+                        "could not park run {} waiting for approval {}: {error}",
+                        self.run.id, first.id
+                    )),
+                );
+                PreflightVerdict::Halted
+            }
+        }
+    }
+
+    /// Approval preflight for one whole assistant turn. Every call of the turn
+    /// is evaluated before ANY call executes. If any call needs an approval,
+    /// all required approval rows are created (or, defensively, an already
+    /// existing row is waited on) and the Run is parked before dispatch.
+    async fn preflight_turn(
+        &self,
+        state: &mut PreflightState,
+        current: &ToolInvocation,
+        cancel: &CancelToken,
+    ) -> PreflightVerdict {
+        let (turn, pending) = match pending_tool_calls(&self.engine, &self.run).await {
+            Ok(value) => value,
+            Err(error) => {
+                return PreflightVerdict::Failed(format!(
+                    "approval preflight for tool '{}' could not load committed history: {error}",
+                    current.tool_name
+                ));
+            }
+        };
+        if pending.is_empty() {
+            state.checked_turn = Some(turn);
+            state.policy_failures.clear();
+            return PreflightVerdict::Proceed;
+        }
+        let approvals = match self.engine.approvals_for_run(&self.run.id).await {
+            Ok(approvals) => approvals,
+            Err(error) => {
+                return PreflightVerdict::Failed(format!(
+                    "approval preflight for tool '{}' could not load approvals: {error}",
+                    current.tool_name
+                ));
+            }
+        };
+        let by_id: HashMap<&str, &Approval> = approvals
+            .iter()
+            .map(|approval| (approval.tool_call_id.as_str(), approval))
+            .collect();
+        // A call with an existing approval row is owned by RunDriver's resume
+        // path; the live loop never dispatches it. If one is seen here anyway
+        // (for example an operator raced the parked Run), wait again instead of
+        // executing: resume_waiting re-validates the binding.
+        let existing: Vec<&Approval> = pending
+            .iter()
+            .filter_map(|call| by_id.get(call.call_id.as_str()).copied())
+            .collect();
+        if let Some(first) = existing.first() {
+            let deadline = existing.iter().filter_map(|a| a.expires_at).min();
+            return self.park_for_approvals(first, deadline, cancel).await;
+        }
+        let mut policy_failures: HashMap<String, String> = HashMap::new();
+        let mut wait_rows: Vec<Approval> = Vec::new();
+        let now = now_ms();
+        for pending_call in &pending {
+            let invocation = pending_call.invocation();
+            let evaluated =
+                AssertUnwindSafe(self.backend.approval_requirement(&self.run, &invocation))
+                    .catch_unwind()
+                    .await;
+            let requirement = match evaluated {
+                Ok(Ok(requirement)) => requirement,
+                Ok(Err(message)) => {
+                    policy_failures.insert(
+                        pending_call.call_id.clone(),
+                        format!(
+                            "approval policy check failed for tool '{}': {message}",
+                            pending_call.name
+                        ),
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    policy_failures.insert(
+                        pending_call.call_id.clone(),
+                        format!(
+                            "approval policy check panicked for tool '{}'",
+                            pending_call.name
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let Some(requirement) = requirement else {
+                continue;
+            };
+            if requirement
+                .expires_at
+                .is_some_and(|deadline| deadline <= now)
+            {
+                policy_failures.insert(
+                    pending_call.call_id.clone(),
+                    format!(
+                        "approval for tool '{}' expired before it could be requested",
+                        pending_call.name
+                    ),
+                );
+                continue;
+            }
+            let hash = match sha256_json(&invocation) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    policy_failures.insert(
+                        pending_call.call_id.clone(),
+                        format!(
+                            "could not hash the invocation of tool '{}' for approval: {error}",
+                            pending_call.name
+                        ),
+                    );
+                    continue;
+                }
+            };
+            match self
+                .engine
+                .request_approval(
+                    &self.run.id,
+                    &pending_call.call_id,
+                    &pending_call.name,
+                    requirement.worker_id.as_deref(),
+                    requirement.working_dir.as_deref(),
+                    &hash,
+                    &requirement.policy_version,
+                    requirement.expires_at,
+                )
+                .await
+            {
+                Ok(approval) => wait_rows.push(approval),
+                Err(error) => {
+                    policy_failures.insert(
+                        pending_call.call_id.clone(),
+                        format!(
+                            "could not request approval for tool '{}': {error}",
+                            pending_call.name
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(first) = wait_rows.first() {
+            let deadline = wait_rows.iter().filter_map(|a| a.expires_at).min();
+            return self.park_for_approvals(first, deadline, cancel).await;
+        }
+        state.checked_turn = Some(turn);
+        if let Some(message) = policy_failures.get(&current.tool_call_id).cloned() {
+            // This is the first call of the turn: fail it closed immediately
+            // instead of leaving the policy failure for a later call to read.
+            state.policy_failures = policy_failures;
+            return PreflightVerdict::Failed(message);
+        }
+        state.policy_failures = policy_failures;
+        PreflightVerdict::Proceed
     }
 }
 
@@ -226,7 +512,41 @@ impl ToolExecutor for GatewayToolExecutor {
         _progress: ToolProgressSink,
         cancel: CancelToken,
     ) -> ToolOutcome {
+        // Rebase the loop-local turn onto the Run-wide absolute turn.
+        let call = ToolInvocation {
+            turn: self.turn_offset.saturating_add(call.turn),
+            ..call
+        };
         let tool_name = call.tool_name.clone();
+        if self.halt.is_halted() || cancel.is_cancelled() {
+            return self.halted_outcome(&tool_name);
+        }
+        let verdict = {
+            let mut state = self.preflight.lock().await;
+            if self.halt.is_halted() || cancel.is_cancelled() {
+                PreflightVerdict::Halted
+            } else if state.checked_turn == Some(call.turn) {
+                match state.policy_failures.get(&call.tool_call_id) {
+                    Some(message) => PreflightVerdict::Failed(message.clone()),
+                    None => PreflightVerdict::Proceed,
+                }
+            } else {
+                self.preflight_turn(&mut state, &call, &cancel).await
+            }
+        };
+        match verdict {
+            PreflightVerdict::Halted => return self.halted_outcome(&tool_name),
+            PreflightVerdict::Failed(message) => {
+                return ToolOutcome::Failed {
+                    message,
+                    details: None,
+                };
+            }
+            PreflightVerdict::Proceed => {}
+        }
+        if self.halt.is_halted() || cancel.is_cancelled() {
+            return self.halted_outcome(&tool_name);
+        }
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let engine = self.engine.clone();
         let run_id = self.run.id.clone();
@@ -267,7 +587,7 @@ async fn execute_and_settle_tool(
     // The turn and call id keep calls distinct across turns of one Run and
     // across multiple calls in one assistant message. The Run id scopes
     // idempotency to this Run even when providers reuse call ids.
-    let key = format!("tool:{run_id}:{}:{}", call.turn, call.tool_call_id);
+    let key = tool_effect_key(run_id, call.turn, &call.tool_call_id);
     let payload_hash = match sha256_json(&call) {
         Ok(hash) => hash,
         Err(error) => {
@@ -417,6 +737,112 @@ async fn execute_and_settle_tool(
     }
     outcome
 }
+/// One committed assistant tool call of this Run that has no committed tool
+/// result yet.
+#[derive(Debug, Clone)]
+struct PendingToolCall {
+    /// Run-wide, 1-based assistant-turn ordinal.
+    turn: u32,
+    call_id: String,
+    name: String,
+    arguments: serde_json::Value,
+}
+
+impl PendingToolCall {
+    fn invocation(&self) -> ToolInvocation {
+        ToolInvocation {
+            turn: self.turn,
+            tool_call_id: self.call_id.clone(),
+            tool_name: self.name.clone(),
+            arguments: self.arguments.clone(),
+        }
+    }
+
+    fn tool_call(&self) -> ToolCall {
+        ToolCall {
+            id: self.call_id.clone(),
+            name: self.name.clone(),
+            arguments: self.arguments.clone(),
+        }
+    }
+}
+
+/// Raw committed tool-call payload while rebuilding pending calls.
+type CommittedToolCall = (String, String, serde_json::Value);
+
+/// Effect idempotency key for a tool call. The turn is the Run-wide absolute
+/// assistant-turn ordinal so a restarted loop cannot collide with an earlier
+/// segment's tool calls that happen to reuse a provider call id.
+fn tool_effect_key(run_id: &str, turn: u32, tool_call_id: &str) -> String {
+    format!("tool:{run_id}:{turn}:{tool_call_id}")
+}
+
+/// Rebuild the still-unresolved tool calls of this Run from committed Thread
+/// JSONL. The last committed assistant message with tool calls is authoritative;
+/// its calls are matched to later committed tool results by id (in order, so
+/// duplicate call ids are handled). A result appended by the driver for a
+/// partial approval decision therefore removes exactly that call from the
+/// pending set. Returns the absolute turn ordinal of that assistant message.
+async fn pending_tool_calls(
+    engine: &Engine,
+    run: &Run,
+) -> Result<(u32, Vec<PendingToolCall>), EngineError> {
+    let entries = engine.read_thread_messages(&run.thread_id).await?;
+    let own: Vec<&MessageEntry> = entries
+        .iter()
+        .filter(|entry| entry.run_id.as_deref() == Some(run.id.as_str()))
+        .collect();
+    let mut assistant_turn: u32 = 0;
+    let mut last_calls: Option<(u32, Vec<CommittedToolCall>)> = None;
+    for entry in &own {
+        if entry.role != MessageRole::Assistant || entry.status != EntryStatus::Complete {
+            continue;
+        }
+        assistant_turn = assistant_turn.saturating_add(1);
+        let calls: Vec<CommittedToolCall> = entry
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => Some((id.clone(), name.clone(), arguments.clone())),
+                _ => None,
+            })
+            .collect();
+        if !calls.is_empty() {
+            last_calls = Some((assistant_turn, calls));
+        }
+    }
+    let Some((turn, calls)) = last_calls else {
+        return Ok((assistant_turn, Vec::new()));
+    };
+    let mut committed_results: HashMap<String, usize> = HashMap::new();
+    for entry in &own {
+        for part in &entry.content {
+            if let ContentPart::ToolResult { tool_call_id, .. } = part {
+                *committed_results.entry(tool_call_id.clone()).or_default() += 1;
+            }
+        }
+    }
+    let mut pending = Vec::new();
+    for (call_id, name, arguments) in calls {
+        let remaining = committed_results.entry(call_id.clone()).or_default();
+        if *remaining > 0 {
+            *remaining -= 1;
+            continue;
+        }
+        pending.push(PendingToolCall {
+            turn,
+            call_id,
+            name,
+            arguments,
+        });
+    }
+    Ok((turn, pending))
+}
+
 #[derive(Debug, Default)]
 struct Tracker {
     next_call: std::sync::atomic::AtomicU32,
@@ -617,6 +1043,9 @@ struct PersistingSink {
     tracker: Arc<Tracker>,
     current_turn: Arc<Mutex<u32>>,
     error: Arc<Mutex<Option<String>>>,
+    /// Shared with the gateway: once the Run is parked on approval, the loop's
+    /// synthetic cancelled/error results for that turn are never committed.
+    halt: Arc<HaltState>,
 }
 
 impl PersistingSink {
@@ -643,6 +1072,12 @@ impl EventSink for PersistingSink {
                 self.tracker.note_turn_event(turn, event);
             }
             AgentEvent::MessageEnd { message } => {
+                if self.halt.is_halted() {
+                    // The gateway parked the Run on approval (or lost its
+                    // lease/cancelled while doing so). Nothing after that
+                    // point in this in-memory loop is a committed message.
+                    return;
+                }
                 if self
                     .error
                     .lock()
@@ -764,6 +1199,92 @@ impl RunDriver {
         Ok(Some(result))
     }
 
+    /// Claim a Run that is durably waiting for tool approval and drive it to
+    /// its next durable boundary.
+    ///
+    /// Preconditions and return value:
+    /// - `Ok(None)` when the Run is not `Waiting` on `WaitKind::Approval`,
+    ///   has cancellation requested, no relevant approval is decided/expired yet
+    ///   (nothing to do until an operator decides or a deadline elapses), or a
+    ///   concurrent driver won the CAS on `wait_generation`.
+    /// - `Ok(Some(outcome))` when this driver claimed the wait generation and
+    ///   processed it. `outcome.run.status` is `Waiting` again when another
+    ///   call of the same assistant turn still has an undecided approval (call
+    ///   this method again after the next decision/deadline), otherwise the
+    ///   driver executed every approved/pre-authorized pending call through the
+    ///   effect ledger, appended real tool results (including `is_error` results
+    ///   for denied/expired/stale approvals) and started a fresh continuation
+    ///   with `continue_run`. Terminal runs (Completed, Failed, Cancelled,
+    ///   Unknown) are returned as stored; no old in-memory loop is revived.
+    /// - An `Err` is an engine/CAS-independent storage error; the Run remains
+    ///   leased or waiting as recorded and a later call can inspect it.
+    ///
+    /// The wait generation is read from the Run and passed to
+    /// `resume_waiting_run`, so a stale caller cannot claim a newer wait.
+    pub async fn resume_waiting(&self, run_id: &str) -> Result<Option<DriveOutcome>, EngineError> {
+        let observed = self.engine.get_run(run_id).await?;
+        if observed.status != RunStatus::Waiting
+            || observed.wait_kind != Some(WaitKind::Approval)
+            || observed.cancel_requested
+        {
+            return Ok(None);
+        }
+        // A pending approval whose deadline elapsed is expired even without an
+        // explicit decision; expiry is what makes this wait actionable.
+        let now = now_ms();
+        let _ = self.engine.expire_due_approvals(now).await?;
+        let (_, pending) = pending_tool_calls(&self.engine, &observed).await?;
+        let approvals = self.engine.approvals_for_run(run_id).await?;
+        let pending_ids: HashSet<&str> = pending.iter().map(|c| c.call_id.as_str()).collect();
+        let relevant: Vec<&Approval> = approvals
+            .iter()
+            .filter(|approval| pending_ids.contains(approval.tool_call_id.as_str()))
+            .collect();
+        let actionable = if pending.is_empty() || relevant.is_empty() {
+            // Nothing left to approve, or the parked Run has pending calls
+            // without approval rows (policy/state drift): let the resume path
+            // reconcile it deterministically.
+            true
+        } else {
+            relevant
+                .iter()
+                .any(|approval| approval.status != ApprovalStatus::Pending)
+                || relevant
+                    .iter()
+                    .any(|approval| approval.expires_at.is_some_and(|deadline| deadline <= now))
+        };
+        if !actionable {
+            return Ok(None);
+        }
+        // Claim with compare-and-set on the observed wait generation. A lost
+        // race is not an error: the winner drives this generation.
+        let claimed = match self
+            .engine
+            .resume_waiting_run(
+                run_id,
+                observed.wait_generation,
+                &self.lease_owner,
+                self.lease_ms,
+            )
+            .await
+        {
+            Ok(run) => run,
+            Err(EngineError::Conflict(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let cancel = CancelToken::new();
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(claimed.id.clone(), cancel.clone());
+        let outcome = self.resume_claimed(claimed, cancel).await;
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&outcome.run_id);
+        Ok(Some(outcome))
+    }
+
     async fn drive_claimed(&self, run: Run, cancel: CancelToken) -> DriveOutcome {
         let base = DriveOutcome {
             run_id: run.id.clone(),
@@ -792,6 +1313,7 @@ impl RunDriver {
             tracker: Arc::clone(&tracker),
         });
         let sink_error = Arc::new(Mutex::new(None));
+        let halt = Arc::new(HaltState::default());
         let sink = PersistingSink {
             engine: self.engine.clone(),
             run_id: run.id.clone(),
@@ -799,6 +1321,7 @@ impl RunDriver {
             tracker: Arc::clone(&tracker),
             current_turn: Arc::new(Mutex::new(0)),
             error: Arc::clone(&sink_error),
+            halt: Arc::clone(&halt),
         };
         let tool_tasks = Arc::new(ToolTaskTracker::default());
         let tools: Arc<dyn ToolExecutor> = Arc::new(GatewayToolExecutor::new(
@@ -806,6 +1329,8 @@ impl RunDriver {
             run.clone(),
             Arc::clone(&self.tools),
             Arc::clone(&tool_tasks),
+            existing_model_calls,
+            Arc::clone(&halt),
         ));
         let agent_loop = AgentLoop::new(tracked_model, tools, Arc::new(sink)).with_context(
             Arc::new(StaticContext {
@@ -818,7 +1343,7 @@ impl RunDriver {
         // real Succeeded/Failed/Unknown/Cancelled result is recorded first.
         tool_tasks.wait().await;
         let model_calls = tracker.calls().len();
-        let loop_status = Some(format!("{:?}", loop_result.status));
+        let mut loop_status = Some(format!("{:?}", loop_result.status));
         let loop_error = loop_result.error.as_ref().map(|e| e.to_string());
         // A missing/ill-formed provider terminal is not a definitive provider
         // rejection: the request was already dispatched, so settle it as unknown.
@@ -934,11 +1459,61 @@ impl RunDriver {
             }
         }
         let persistence_error = sink_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let persistence_failed = persistence_error.is_some();
         if let Some(error) = persistence_error {
             terminal = RunStatus::Unknown;
             reason = Some(format!(
                 "history persistence failed after dispatch: {error}"
             ));
+        }
+        // Approval-parked loop: the synthetic in-memory cancellation is not a
+        // Run outcome. Decide from durable state instead; the parked Run stays
+        // `waiting` until RunDriver::resume_waiting claims it again.
+        let durable = match self.engine.get_run(&run.id).await {
+            Ok(current) => current,
+            Err(error) => {
+                return self
+                    .fail_run(run, error.to_string(), model_calls, loop_status)
+                    .await
+            }
+        };
+        if !any_unknown
+            && !persistence_failed
+            && durable.status == RunStatus::Waiting
+            && durable.wait_kind == Some(WaitKind::Approval)
+        {
+            loop_status = Some("waiting".into());
+            return DriveOutcome {
+                run_id: run.id.clone(),
+                thread_id: run.thread_id.clone(),
+                run: durable,
+                model_calls,
+                loop_status,
+                error: None,
+            };
+        }
+        if durable.status.is_terminal() {
+            // Cancellation raced the park/wait and request_cancel already
+            // settled the Run directly. Do not try to finish it again.
+            return DriveOutcome {
+                run_id: run.id.clone(),
+                thread_id: run.thread_id.clone(),
+                error: if durable.status == RunStatus::Cancelled {
+                    None
+                } else {
+                    durable.terminal_reason.clone()
+                },
+                run: durable,
+                model_calls,
+                loop_status,
+            };
+        }
+        if !durable.cancel_requested && durable.status == RunStatus::Running {
+            if let Some(failure) = halt.failure() {
+                return self
+                    .fail_run(durable, failure, model_calls, loop_status)
+                    .await;
+            }
         }
         let finish = self
             .engine
@@ -960,6 +1535,805 @@ impl RunDriver {
                 loop_status,
                 ..base
             },
+        }
+    }
+
+    async fn resume_claimed(&self, run: Run, cancel: CancelToken) -> DriveOutcome {
+        let base = DriveOutcome {
+            run_id: run.id.clone(),
+            thread_id: run.thread_id.clone(),
+            run: run.clone(),
+            model_calls: 0,
+            loop_status: None,
+            error: None,
+        };
+        match self.resolve_pending_calls(&run, &cancel).await {
+            Ok(PendingResolution::Continue(active)) => self.drive_claimed(active, cancel).await,
+            Ok(PendingResolution::Waiting(waiting)) => DriveOutcome {
+                run: waiting,
+                loop_status: Some("waiting".into()),
+                ..base
+            },
+            Ok(PendingResolution::Terminal(status, reason)) => {
+                self.finalize_resumed(run, status, reason).await
+            }
+            Err(error) => self.fail_run(run, error.to_string(), 0, None).await,
+        }
+    }
+
+    /// Driver-side processing of the committed tool calls of the current
+    /// assistant turn. Rebuilds pending calls from JSONL on every pass, so a
+    /// crash/restart at any committed boundary is equivalent to an in-process
+    /// pause. Approved (or pre-authorized) calls execute at most once through
+    /// the shared effect ledger; denied, expired, cancelled or stale approvals
+    /// never invoke the backend and become real error tool results.
+    async fn resolve_pending_calls(
+        &self,
+        run: &Run,
+        cancel: &CancelToken,
+    ) -> Result<PendingResolution, EngineError> {
+        loop {
+            let current = self.engine.get_run(&run.id).await?;
+            if current.status.is_terminal() {
+                return Ok(PendingResolution::Terminal(
+                    current.status,
+                    terminal_error(&current),
+                ));
+            }
+            // Enforce deadlines at every pass: an approval whose expires_at
+            // elapsed is expired even if nobody called decide_approval.
+            let _ = self.engine.expire_due_approvals(now_ms()).await?;
+            let (_, pending) = pending_tool_calls(&self.engine, &current).await?;
+            if pending.is_empty() {
+                if current.cancel_requested || cancel.is_cancelled() {
+                    return Ok(PendingResolution::Terminal(RunStatus::Cancelled, None));
+                }
+                return Ok(PendingResolution::Continue(current));
+            }
+            let approvals = self.engine.approvals_for_run(&run.id).await?;
+            let by_id: HashMap<&str, &Approval> = approvals
+                .iter()
+                .map(|approval| (approval.tool_call_id.as_str(), approval))
+                .collect();
+            let effects = self.engine.effects_for_run(&run.id).await?;
+            let mut progressed = false;
+            let mut waiting = false;
+            for call in &pending {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let invocation = call.invocation();
+                let key = tool_effect_key(&run.id, call.turn, &call.call_id);
+                let existing_approval = by_id.get(call.call_id.as_str()).copied();
+                let existing_effect = effects.iter().find(|effect| {
+                    effect.kind == EffectKind::Tool && effect.idempotency_key == key
+                });
+                let evaluated =
+                    AssertUnwindSafe(self.tools.approval_requirement(&current, &invocation))
+                        .catch_unwind()
+                        .await;
+                let requirement = match evaluated {
+                    Ok(Ok(requirement)) => requirement,
+                    Ok(Err(error)) => {
+                        let message = format!(
+                            "approval policy check failed for tool '{}': {error}",
+                            call.name
+                        );
+                        match self
+                            .reject_pending(
+                                &current,
+                                call,
+                                existing_effect,
+                                message,
+                                "approval_policy_error",
+                            )
+                            .await?
+                        {
+                            CallResolution::Done => progressed = true,
+                            CallResolution::Unknown(reason) => {
+                                return Ok(PendingResolution::Terminal(
+                                    RunStatus::Unknown,
+                                    Some(reason),
+                                ));
+                            }
+                            CallResolution::Cancelled => {
+                                return Ok(PendingResolution::Terminal(RunStatus::Cancelled, None));
+                            }
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        let message =
+                            format!("approval policy check panicked for tool '{}'", call.name);
+                        match self
+                            .reject_pending(
+                                &current,
+                                call,
+                                existing_effect,
+                                message,
+                                "approval_policy_error",
+                            )
+                            .await?
+                        {
+                            CallResolution::Done => progressed = true,
+                            CallResolution::Unknown(reason) => {
+                                return Ok(PendingResolution::Terminal(
+                                    RunStatus::Unknown,
+                                    Some(reason),
+                                ));
+                            }
+                            CallResolution::Cancelled => {
+                                return Ok(PendingResolution::Terminal(RunStatus::Cancelled, None));
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let Some(requirement) = requirement else {
+                    // Current policy says this invocation is pre-authorized.
+                    if let Some(approval) = existing_approval {
+                        let message = format!(
+                            "approval {} for tool '{}' is stale: current policy no longer requires approval for this invocation",
+                            approval.id, call.name
+                        );
+                        match self
+                            .reject_pending(
+                                &current,
+                                call,
+                                existing_effect,
+                                message,
+                                "stale_approval",
+                            )
+                            .await?
+                        {
+                            CallResolution::Done => progressed = true,
+                            CallResolution::Unknown(reason) => {
+                                return Ok(PendingResolution::Terminal(
+                                    RunStatus::Unknown,
+                                    Some(reason),
+                                ));
+                            }
+                            CallResolution::Cancelled => {
+                                return Ok(PendingResolution::Terminal(RunStatus::Cancelled, None));
+                            }
+                        }
+                        continue;
+                    }
+                    match self
+                        .execute_pending_call(&current, call, existing_effect, cancel)
+                        .await?
+                    {
+                        CallResolution::Done => progressed = true,
+                        CallResolution::Unknown(reason) => {
+                            return Ok(PendingResolution::Terminal(
+                                RunStatus::Unknown,
+                                Some(reason),
+                            ));
+                        }
+                        CallResolution::Cancelled => {
+                            return Ok(PendingResolution::Terminal(RunStatus::Cancelled, None));
+                        }
+                    }
+                    continue;
+                };
+                let now = now_ms();
+                if requirement
+                    .expires_at
+                    .is_some_and(|deadline| deadline <= now)
+                {
+                    let _ = self.engine.expire_due_approvals(now).await?;
+                    let message = format!(
+                        "approval for tool '{}' expired at {} before it could be granted",
+                        call.name,
+                        requirement.expires_at.unwrap_or(now)
+                    );
+                    match self
+                        .reject_pending(
+                            &current,
+                            call,
+                            existing_effect,
+                            message,
+                            "approval_expired",
+                        )
+                        .await?
+                    {
+                        CallResolution::Done => progressed = true,
+                        CallResolution::Unknown(reason) => {
+                            return Ok(PendingResolution::Terminal(
+                                RunStatus::Unknown,
+                                Some(reason),
+                            ));
+                        }
+                        CallResolution::Cancelled => {
+                            return Ok(PendingResolution::Terminal(RunStatus::Cancelled, None));
+                        }
+                    }
+                    continue;
+                }
+                let payload_hash = match sha256_json(&invocation) {
+                    Ok(hash) => hash,
+                    Err(error) => {
+                        let message = format!(
+                            "could not hash the invocation of tool '{}' for approval: {error}",
+                            call.name
+                        );
+                        match self
+                            .reject_pending(
+                                &current,
+                                call,
+                                existing_effect,
+                                message,
+                                "approval_policy_error",
+                            )
+                            .await?
+                        {
+                            CallResolution::Done => progressed = true,
+                            CallResolution::Unknown(reason) => {
+                                return Ok(PendingResolution::Terminal(
+                                    RunStatus::Unknown,
+                                    Some(reason),
+                                ));
+                            }
+                            CallResolution::Cancelled => {
+                                return Ok(PendingResolution::Terminal(RunStatus::Cancelled, None));
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if let Some(approval) = existing_approval {
+                    if !approval_matches(&current, call, approval, &payload_hash, &requirement) {
+                        let message = format!(
+                            "approval {} for tool '{}' is stale: its binding does not match this run, tool call, invocation hash or current policy",
+                            approval.id, call.name
+                        );
+                        match self
+                            .reject_pending(
+                                &current,
+                                call,
+                                existing_effect,
+                                message,
+                                "stale_approval",
+                            )
+                            .await?
+                        {
+                            CallResolution::Done => progressed = true,
+                            CallResolution::Unknown(reason) => {
+                                return Ok(PendingResolution::Terminal(
+                                    RunStatus::Unknown,
+                                    Some(reason),
+                                ));
+                            }
+                            CallResolution::Cancelled => {
+                                return Ok(PendingResolution::Terminal(RunStatus::Cancelled, None));
+                            }
+                        }
+                        continue;
+                    }
+                    match approval.status {
+                        ApprovalStatus::Pending => {
+                            if approval
+                                .expires_at
+                                .is_some_and(|deadline| deadline <= now_ms())
+                            {
+                                let _ = self.engine.expire_due_approvals(now_ms()).await?;
+                                let message = format!(
+                                    "approval {} for tool '{}' expired before dispatch",
+                                    approval.id, call.name
+                                );
+                                match self
+                                    .reject_pending(
+                                        &current,
+                                        call,
+                                        existing_effect,
+                                        message,
+                                        "approval_expired",
+                                    )
+                                    .await?
+                                {
+                                    CallResolution::Done => progressed = true,
+                                    CallResolution::Unknown(reason) => {
+                                        return Ok(PendingResolution::Terminal(
+                                            RunStatus::Unknown,
+                                            Some(reason),
+                                        ));
+                                    }
+                                    CallResolution::Cancelled => {
+                                        return Ok(PendingResolution::Terminal(
+                                            RunStatus::Cancelled,
+                                            None,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                waiting = true;
+                            }
+                        }
+                        ApprovalStatus::Approved => {
+                            match self
+                                .execute_pending_call(&current, call, existing_effect, cancel)
+                                .await?
+                            {
+                                CallResolution::Done => progressed = true,
+                                CallResolution::Unknown(reason) => {
+                                    return Ok(PendingResolution::Terminal(
+                                        RunStatus::Unknown,
+                                        Some(reason),
+                                    ));
+                                }
+                                CallResolution::Cancelled => {
+                                    return Ok(PendingResolution::Terminal(
+                                        RunStatus::Cancelled,
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                        ApprovalStatus::Denied => {
+                            let by = approval.decided_by.as_deref().unwrap_or("an operator");
+                            let message = format!(
+                                "tool '{}' was not executed: approval {} was denied by {by}",
+                                call.name, approval.id
+                            );
+                            match self
+                                .reject_pending(
+                                    &current,
+                                    call,
+                                    existing_effect,
+                                    message,
+                                    "approval_denied",
+                                )
+                                .await?
+                            {
+                                CallResolution::Done => progressed = true,
+                                CallResolution::Unknown(reason) => {
+                                    return Ok(PendingResolution::Terminal(
+                                        RunStatus::Unknown,
+                                        Some(reason),
+                                    ));
+                                }
+                                CallResolution::Cancelled => {
+                                    return Ok(PendingResolution::Terminal(
+                                        RunStatus::Cancelled,
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                        ApprovalStatus::Expired | ApprovalStatus::Cancelled => {
+                            let state = if approval.status == ApprovalStatus::Expired {
+                                "expired"
+                            } else {
+                                "cancelled"
+                            };
+                            let message = format!(
+                                "tool '{}' was not executed: approval {} is {state}",
+                                call.name, approval.id
+                            );
+                            let code = if approval.status == ApprovalStatus::Expired {
+                                "approval_expired"
+                            } else {
+                                "approval_cancelled"
+                            };
+                            match self
+                                .reject_pending(&current, call, existing_effect, message, code)
+                                .await?
+                            {
+                                CallResolution::Done => progressed = true,
+                                CallResolution::Unknown(reason) => {
+                                    return Ok(PendingResolution::Terminal(
+                                        RunStatus::Unknown,
+                                        Some(reason),
+                                    ));
+                                }
+                                CallResolution::Cancelled => {
+                                    return Ok(PendingResolution::Terminal(
+                                        RunStatus::Cancelled,
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // No approval row yet for this invocation: create the
+                    // durable binding and wait for its decision.
+                    match self
+                        .engine
+                        .request_approval(
+                            &run.id,
+                            &call.call_id,
+                            &call.name,
+                            requirement.worker_id.as_deref(),
+                            requirement.working_dir.as_deref(),
+                            &payload_hash,
+                            &requirement.policy_version,
+                            requirement.expires_at,
+                        )
+                        .await
+                    {
+                        Ok(approval) => {
+                            if approval.status == ApprovalStatus::Pending {
+                                waiting = true;
+                            } else {
+                                // A row already existed in a non-pending state
+                                // (unexpected here); reload and handle it on the
+                                // next pass.
+                                progressed = true;
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!(
+                                "could not request approval for tool '{}': {error}",
+                                call.name
+                            );
+                            match self
+                                .reject_pending(
+                                    &current,
+                                    call,
+                                    existing_effect,
+                                    message,
+                                    "approval_request_failed",
+                                )
+                                .await?
+                            {
+                                CallResolution::Done => progressed = true,
+                                CallResolution::Unknown(reason) => {
+                                    return Ok(PendingResolution::Terminal(
+                                        RunStatus::Unknown,
+                                        Some(reason),
+                                    ));
+                                }
+                                CallResolution::Cancelled => {
+                                    return Ok(PendingResolution::Terminal(
+                                        RunStatus::Cancelled,
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Re-read durable state: cancellation or a concurrent terminal
+            // decision wins over any further dispatch.
+            let after = self.engine.get_run(&run.id).await?;
+            if after.status.is_terminal() {
+                return Ok(PendingResolution::Terminal(
+                    after.status,
+                    terminal_error(&after),
+                ));
+            }
+            if cancel.is_cancelled()
+                || after.cancel_requested
+                || after.status == RunStatus::Cancelling
+            {
+                return Ok(PendingResolution::Terminal(RunStatus::Cancelled, None));
+            }
+            if progressed {
+                continue;
+            }
+            if waiting {
+                // Some calls still need an operator decision (or their deadline):
+                // park the Run again in a new wait generation. wait_ref points
+                // at the first still-pending approval in call order and the
+                // deadline is the earliest of all still-pending approvals, so a
+                // timer wakeup can never miss a nearer deadline of a sibling.
+                let (_, still_pending) = pending_tool_calls(&self.engine, &after).await?;
+                let approvals_now = self.engine.approvals_for_run(&run.id).await?;
+                let mut wait_rows: Vec<&Approval> = Vec::new();
+                for pending_call in &still_pending {
+                    if let Some(approval) = approvals_now.iter().find(|approval| {
+                        approval.tool_call_id == pending_call.call_id
+                            && approval.status == ApprovalStatus::Pending
+                    }) {
+                        wait_rows.push(approval);
+                    }
+                }
+                let Some(first) = wait_rows.first() else {
+                    return Ok(PendingResolution::Terminal(
+                        RunStatus::Failed,
+                        Some(format!(
+                            "run {} has unresolved tool calls but no pending approval to wait on",
+                            run.id
+                        )),
+                    ));
+                };
+                let deadline = wait_rows.iter().filter_map(|a| a.expires_at).min();
+                match self
+                    .engine
+                    .wait_run(
+                        &run.id,
+                        &self.lease_owner,
+                        WaitKind::Approval,
+                        Some(&first.id),
+                        deadline,
+                    )
+                    .await
+                {
+                    Ok(updated) => return Ok(PendingResolution::Waiting(updated)),
+                    Err(error) => {
+                        let latest = self.engine.get_run(&run.id).await?;
+                        if latest.status.is_terminal() {
+                            return Ok(PendingResolution::Terminal(
+                                latest.status,
+                                terminal_error(&latest),
+                            ));
+                        }
+                        if latest.cancel_requested || latest.status == RunStatus::Cancelling {
+                            return Ok(PendingResolution::Terminal(RunStatus::Cancelled, None));
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            return Ok(PendingResolution::Terminal(
+                RunStatus::Failed,
+                Some(format!(
+                    "approval resume for run {} made no progress with {} pending tool call(s)",
+                    run.id,
+                    pending.len()
+                )),
+            ));
+        }
+    }
+
+    /// A real error tool result for a pending call that must not be dispatched
+    /// (denied, expired, stale, policy failure, or an unusable pre-existing
+    /// effect). Any still-`Prepared` effect is cancelled via the ledger first.
+    async fn reject_pending(
+        &self,
+        run: &Run,
+        call: &PendingToolCall,
+        effect: Option<&EffectAttempt>,
+        message: String,
+        code: &str,
+    ) -> Result<CallResolution, EngineError> {
+        if let Some(effect) = effect {
+            if effect.status != EffectStatus::Prepared {
+                return self
+                    .blocked_by_existing_effect(run, call, effect, code)
+                    .await;
+            }
+            self.engine
+                .finish_effect(&effect.id, EffectOutcome::Cancelled, None, Some(code))
+                .await?;
+        }
+        self.append_tool_outcome(
+            run,
+            call,
+            ToolOutcome::Failed {
+                message,
+                details: None,
+            },
+        )
+        .await?;
+        Ok(CallResolution::Done)
+    }
+
+    /// Never replay an effect that is already dispatched or terminal. An
+    /// abandoned `Dispatched` row is settled `Unknown` here; the caller turns
+    /// the returned resolution into a terminal Unknown Run without any backend
+    /// invocation.
+    async fn blocked_by_existing_effect(
+        &self,
+        run: &Run,
+        call: &PendingToolCall,
+        effect: &EffectAttempt,
+        note: &str,
+    ) -> Result<CallResolution, EngineError> {
+        match effect.status {
+            EffectStatus::Dispatched => {
+                self.engine
+                    .finish_effect(
+                        &effect.id,
+                        EffectOutcome::Unknown,
+                        None,
+                        Some("dispatched_without_terminal"),
+                    )
+                    .await?;
+                let message = format!(
+                    "tool '{}' was already dispatched without a terminal outcome ({note}); its outcome is unknown and it was not re-dispatched",
+                    call.name
+                );
+                self.append_tool_outcome(
+                    run,
+                    call,
+                    ToolOutcome::Unknown {
+                        message: message.clone(),
+                        details: None,
+                    },
+                )
+                .await?;
+                Ok(CallResolution::Unknown(message))
+            }
+            EffectStatus::Unknown => {
+                let message = format!(
+                    "tool '{}' already has an unknown effect ({note}); it was not re-dispatched",
+                    call.name
+                );
+                self.append_tool_outcome(
+                    run,
+                    call,
+                    ToolOutcome::Unknown {
+                        message: message.clone(),
+                        details: None,
+                    },
+                )
+                .await?;
+                Ok(CallResolution::Unknown(message))
+            }
+            status => {
+                let message = format!(
+                    "tool '{}' already has a {status:?} effect but no committed tool result ({note}); refusing to replay it",
+                    call.name
+                );
+                self.append_tool_outcome(
+                    run,
+                    call,
+                    ToolOutcome::Unknown {
+                        message: message.clone(),
+                        details: None,
+                    },
+                )
+                .await?;
+                Ok(CallResolution::Unknown(message))
+            }
+        }
+    }
+
+    /// Execute one approved (or pre-authorized) pending call exactly once via
+    /// the shared effect ledger and append its real tool result.
+    async fn execute_pending_call(
+        &self,
+        run: &Run,
+        call: &PendingToolCall,
+        effect: Option<&EffectAttempt>,
+        cancel: &CancelToken,
+    ) -> Result<CallResolution, EngineError> {
+        if let Some(effect) = effect {
+            if effect.status != EffectStatus::Prepared {
+                return self
+                    .blocked_by_existing_effect(run, call, effect, "before dispatch")
+                    .await;
+            }
+            // A Prepared effect was recorded before the previous process died
+            // but never crossed the dispatch boundary. execute_and_settle_tool
+            // reuses it, marks Dispatched once, and then invokes the backend.
+        }
+        let outcome = execute_and_settle_tool(
+            &self.engine,
+            &run.id,
+            Arc::clone(&self.tools),
+            call.invocation(),
+            cancel.clone(),
+        )
+        .await;
+        let resolution = match &outcome {
+            ToolOutcome::Success { .. } | ToolOutcome::Failed { .. } => CallResolution::Done,
+            ToolOutcome::Unknown { message, .. } => CallResolution::Unknown(message.clone()),
+            ToolOutcome::Cancelled { .. } => CallResolution::Cancelled,
+        };
+        self.append_tool_outcome(run, call, outcome).await?;
+        Ok(resolution)
+    }
+
+    async fn append_tool_outcome(
+        &self,
+        run: &Run,
+        call: &PendingToolCall,
+        outcome: ToolOutcome,
+    ) -> Result<(), EngineError> {
+        let message = outcome.to_result_message(&call.tool_call());
+        let draft = message_to_draft(&run.id, &Message::ToolResult(message))?;
+        self.engine.append_message(&run.thread_id, draft).await?;
+        Ok(())
+    }
+
+    /// Finish a resume that ended in a terminal state without starting a new
+    /// model turn. Mirrors drive_claimed's conservative settlement: Prepared
+    /// effects are cancelled, Dispatched effects become Unknown, and any
+    /// Unknown makes the Run Unknown.
+    async fn finalize_resumed(
+        &self,
+        run: Run,
+        terminal: RunStatus,
+        reason: Option<String>,
+    ) -> DriveOutcome {
+        let current = match self.engine.get_run(&run.id).await {
+            Ok(current) => current,
+            Err(error) => {
+                return DriveOutcome {
+                    run_id: run.id.clone(),
+                    thread_id: run.thread_id.clone(),
+                    run,
+                    model_calls: 0,
+                    loop_status: None,
+                    error: Some(error.to_string()),
+                };
+            }
+        };
+        if current.status.is_terminal() {
+            return DriveOutcome {
+                run_id: current.id.clone(),
+                thread_id: current.thread_id.clone(),
+                error: terminal_error(&current),
+                run: current,
+                model_calls: 0,
+                loop_status: Some(format!("{terminal:?}")),
+            };
+        }
+        let mut any_unknown = terminal == RunStatus::Unknown;
+        let mut reason = reason;
+        let effects = match self.engine.effects_for_run(&run.id).await {
+            Ok(effects) => effects,
+            Err(error) => return self.fail_run(run, error.to_string(), 0, None).await,
+        };
+        for effect in effects {
+            if effect.status.is_terminal() {
+                if effect.status == EffectStatus::Unknown {
+                    any_unknown = true;
+                }
+                continue;
+            }
+            let (outcome, code) = if effect.status == EffectStatus::Prepared {
+                (EffectOutcome::Cancelled, "unstarted_effect_cancelled")
+            } else {
+                (EffectOutcome::Unknown, "unobserved_dispatched_effect")
+            };
+            if outcome == EffectOutcome::Unknown {
+                any_unknown = true;
+            }
+            if let Err(error) = self
+                .engine
+                .finish_effect(&effect.id, outcome, None, Some(code))
+                .await
+            {
+                return self
+                    .fail_run(
+                        run,
+                        format!("settle effect {}: {error}", effect.id),
+                        0,
+                        Some(format!("{terminal:?}")),
+                    )
+                    .await;
+            }
+        }
+        let mut terminal = terminal;
+        if any_unknown {
+            terminal = RunStatus::Unknown;
+            if reason.is_none() {
+                reason = Some("a dispatched external effect has an unknown outcome".into());
+            }
+        }
+        match self
+            .engine
+            .finish_run(&run.id, terminal, reason.as_deref())
+            .await
+        {
+            Ok(final_run) => DriveOutcome {
+                run_id: final_run.id.clone(),
+                thread_id: final_run.thread_id.clone(),
+                run: final_run,
+                model_calls: 0,
+                loop_status: Some(format!("{terminal:?}")),
+                error: if terminal == RunStatus::Cancelled {
+                    None
+                } else {
+                    reason
+                },
+            },
+            Err(error) => {
+                let latest = self.engine.get_run(&run.id).await.unwrap_or(run);
+                DriveOutcome {
+                    run_id: latest.id.clone(),
+                    thread_id: latest.thread_id.clone(),
+                    run: latest,
+                    model_calls: 0,
+                    loop_status: Some(format!("{terminal:?}")),
+                    error: Some(format!("finalize run: {error}")),
+                }
+            }
         }
     }
 
@@ -997,9 +2371,10 @@ impl RunDriver {
             .filter_map(|other| other.prompt_entry_id.clone())
             .collect();
         let mut entries: Vec<MessageEntry> = all
-            .into_iter()
+            .iter()
             .filter(|e| e.seq <= run.base_seq)
             .filter(|e| !later_prompts.contains(&e.id))
+            .cloned()
             .collect();
         if let Some(prompt_id) = run.prompt_entry_id.as_deref() {
             if let Some(position) = entries.iter().position(|e| e.id == prompt_id) {
@@ -1007,6 +2382,15 @@ impl RunDriver {
                 entries.push(prompt);
             }
         }
+        // A resumed continuation must also see every message this Run itself
+        // committed after its pinned input watermark, in commit order: its own
+        // assistant tool calls plus the real tool results appended by the loop
+        // or by RunDriver's approved-call path. Without this suffix a restarted
+        // continuation would forget the calls it is supposed to continue from.
+        entries.extend(
+            all.into_iter()
+                .filter(|e| e.seq > run.base_seq && e.run_id.as_deref() == Some(run.id.as_str())),
+        );
         let mut messages = Vec::with_capacity(entries.len());
         for entry in entries {
             if let Some(message) = entry_to_message(&entry)? {
@@ -1095,6 +2479,53 @@ impl RunDriver {
         }
         Ok(calls.iter().all(|id| results.contains(id)))
     }
+}
+
+enum PendingResolution {
+    /// Every pending call of the assistant turn has a committed result.
+    Continue(Run),
+    /// At least one call still waits for an approval decision or deadline.
+    Waiting(Run),
+    /// Stop without issuing a new model request.
+    Terminal(RunStatus, Option<String>),
+}
+
+enum CallResolution {
+    /// A real tool result (success or error) was appended.
+    Done,
+    /// The call's outcome is unknown; the Run must finish Unknown.
+    Unknown(String),
+    /// Cancellation raced the call; the Run must finish Cancelled.
+    Cancelled,
+}
+
+fn terminal_error(run: &Run) -> Option<String> {
+    if run.status == RunStatus::Cancelled {
+        None
+    } else {
+        run.terminal_reason.clone()
+    }
+}
+
+/// Fencing check for one approval row against the committed invocation and the
+/// policy requirement recomputed at resume time. Every binding field must match
+/// exactly; a mismatch makes the approval stale and it can never authorize a
+/// dispatch.
+fn approval_matches(
+    run: &Run,
+    call: &PendingToolCall,
+    approval: &Approval,
+    payload_hash: &str,
+    requirement: &ApprovalRequirement,
+) -> bool {
+    approval.run_id == run.id
+        && approval.tool_call_id == call.call_id
+        && approval.tool_name == call.name
+        && approval.worker_id == requirement.worker_id
+        && approval.working_dir == requirement.working_dir
+        && approval.policy_version == requirement.policy_version
+        && approval.payload_hash == payload_hash
+        && approval.expires_at == requirement.expires_at
 }
 
 fn blocks_to_parts(blocks: &[ContentBlock]) -> Vec<ContentPart> {

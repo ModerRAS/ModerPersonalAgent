@@ -3,9 +3,13 @@
 First independently testable slice of the **V2 Worker protocol** (ADR-042/043/044/054, design §3).
 This is a **new crate**; it does not modify or reuse the legacy V1 worker implementation.
 
-> **Status: protocol core only.** This crate is not a usable Worker or Brain yet. It ships pure,
-> deterministic, in-memory state machines and generated protobuf/gRPC stubs. It starts no
-> network transport, spawns no real process and touches no database or filesystem.
+ > **Status: protocol core + real OS process supervision (still not a usable Worker or Brain).**
+ > Routing, worker session, heartbeat and artifact-upload state machines remain pure, deterministic,
+ > in-memory and clock-injected; generated protobuf/gRPC stubs are still only a contract (no transport).
+ > `process_supervisor` now spawns and supervises **real** OS processes behind the same
+ > `ProcessSupervisor` trait: one Windows Job Object per attempt, or a Unix process-group fallback
+ > (not cgroup v2). No network transport, database, cgroup v2 isolation, restricted job account,
+ > orphan recovery after a supervisor crash, or runnable worker binary yet.
 
 ## Layout
 
@@ -15,11 +19,21 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 | `build.rs` | `tonic_build` 0.12 generation of Rust messages and **both** client and server stubs into `pb` (`tonic::include_proto!("personal_agent.worker.v2")`). The stubs are a contract for the next round; nothing connects with them yet. |
 | `src/routing.rs` | Brain-side, database-free routing and two-phase start state machine (`BrainState`). |
 | `src/worker_session.rs` | Worker-side session state machine (`WorkerSession`), `ProcessSupervisor` trait and `InMemorySupervisor` fake. |
+| `src/process_supervisor/mod.rs` | Real `OsProcessSupervisor` (implements `ProcessSupervisor`), `ProcessCommand` + `arguments_json` command decoding, natural-exit observation (`try_wait` / `wait_for_exit`), job accounting (`scope_process_count`), release/drop cleanup policy. |
+| `src/process_supervisor/windows.rs` | Windows backend: Job Object per attempt (`KILL_ON_JOB_CLOSE`, no breakaway flags), `CreateProcessW` suspended → `AssignProcessToJobObject` → `ResumeThread`, `TerminateJobObject` + job-handle wait + accounting confirmation, NUL standard handles with a one-handle inheritance list. |
+| `src/process_supervisor/unix.rs` | Unix backend (**process-group fallback, not cgroup v2**): `process_group(0)`, `kill(-pgid, SIGKILL)`, `kill(-pgid, 0) == ESRCH` confirmation and root reaping. |
 | `src/heartbeat.rs` | Heartbeat configuration negotiation (`HeartbeatMonitor` on the Brain, `HeartbeatAgent` on the Worker) and ACK-gated offline thresholds. |
 | `src/artifact_upload.rs` | In-memory ordered, bounded, SHA-256-verified chunked artifact upload receiver (`ArtifactUploadStore`). |
+| `tests/handshake_flow.rs` | Brain routing ↔ Worker session flow with the in-memory fake supervisor. |
+| `tests/os_process_supervisor.rs` | Windows real-process integration tests (natural exit, terminate + confirm, job tree kill, env/cwd forwarding, invalid spawn, drop cleanup, session cancel confirmed by a real Job Object). |
+| `tests/os_process_supervisor_linux.rs` | Linux-gated real-process tests for the process-group fallback. Authored but **not executed** on the Windows-only development host. |
 
-`#![forbid(unsafe_code)]`; edition 2021, workspace `rust-version = "1.85"`. Dependencies reuse workspace
-crates (`prost`, `tonic`, `tokio-stream`, `sha2`, `hex`, `thiserror`) plus build-dependency `tonic-build = 0.12`.
+`#![deny(unsafe_op_in_unsafe_fn)]`; edition 2021, workspace `rust-version = "1.85"`. `unsafe` is confined
+to the OS FFI in `src/process_supervisor/{mod,windows,unix}.rs` (every `unsafe` block carries a `SAFETY:`
+comment); the protocol state machines remain safe code. Dependencies reuse workspace crates (`prost`,
+`tonic`, `tokio-stream`, `sha2`, `hex`, `thiserror`, `serde_json`) plus build-dependency
+`tonic-build = 0.12`; target-specific `windows-sys 0.61.2` (Win32 Foundation/Security/FileSystem/JobObjects/Threading
+features, already present in `Cargo.lock`) and `libc 0.2` (already present in `Cargo.lock`).
 
 ## Public API at a glance
 
@@ -136,6 +150,53 @@ requeued) by the durable caller; this crate implements the in-process boundary o
 Local terminal history is bounded (default 256). An evicted late frame is treated as a stray frame
 (`NoActiveAttempt`), never as a cancellation.
 
+### `process_supervisor`
+
+`OsProcessSupervisor::new()` (alias `Default`) is a drop-in real `ProcessSupervisor` for `WorkerSession`.
+It owns one OS scope per spawned attempt and tracks handles until `release`.
+
+* **Command contract.** `ProcessSpec` carries only `tool_name` + `arguments_json`; it has no typed
+  program/args/cwd/env fields. The real supervisor executes the command described by `arguments_json`:
+  `{"argv":["program","arg",...], "cwd":"optional dir", "env":{"KEY":"value"}, "clear_env":false}`,
+  or `{"program":"program","args":[...]}` instead of `argv`. `env` is overlaid on the inherited
+  environment unless `clear_env` is true (then only `env` is passed). A bare JSON array of strings is
+  shorthand for `tool_name` = program, array = arguments. Unknown keys, wrong types, empty program,
+  embedded NUL, empty/`=`-containing env names and non-existent/relative-unknown working directories
+  are rejected as `SupervisorError::SpawnFailed` before any process is created. `ProcessCommand` (with
+  `new/arg/args/working_dir/env/env_clear`) exposes the same data for direct construction and
+  `ProcessCommand::from_arguments_json(json, fallback_program)` is the decoder. Tool allow-lists and
+  approval policy are **not** enforced here — the caller/tool layer must reject disallowed tools first.
+* **Windows guarantees.** Each attempt gets an anonymous Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+  and `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`; neither `BREAKAWAY_OK` nor `SILENT_BREAKAWAY_OK` is
+  set, so descendants stay in the job and breakaway requests are denied. The root is created with
+  `CREATE_SUSPENDED` (stdin/stdout/stderr = `NUL`, inheritance restricted to that one handle), assigned
+  with `AssignProcessToJobObject`, then resumed with `ResumeThread`. `terminate_and_confirm` calls
+  `TerminateJobObject(..., 137)` and returns `Ok` only after the job handle is signaled and
+  `QueryInformationJobObject(JobObjectBasicAccountingInformation)` reports `ActiveProcesses == 0`;
+  `GetExitCodeProcess` supplies `exit_code` (`137` when killed, the real code for a natural root exit).
+  A timeout returns `ConfirmationTimeout`, any API failure `ConfirmationFailed`; neither is exit evidence.
+  Child descendants are not leaked: closing the last job handle (including in `Drop`) triggers
+  `KILL_ON_JOB_CLOSE`. Nested jobs require Windows 8 / Server 2012 or later.
+* **Unix guarantees (fallback only).** The root starts via `std::process::Command` in a new process group
+  (`process_group(0)`, `pgid == root pid`), stdio on `/dev/null`. `terminate_and_confirm` sends
+  `SIGKILL` to `-pgid`, reaps the root (`try_wait`/`waitpid`) and returns `Ok` only once `kill(-pgid, 0)`
+  reports `ESRCH`. `exit_code` is the real code on natural exit and `None` when the root was signaled.
+  `scope_process_count` only reports `1`/`0` (group non-empty/empty) on Unix. **This is not cgroup v2:**
+  a descendant that calls `setsid` or double-forks out of the group escapes the scope.
+* **Natural exit.** `try_wait(&handle) -> Result<Option<ExitEvidence>, SupervisorError>` (non-blocking) and
+  `wait_for_exit(&handle, timeout_ms) -> Result<Option<ExitEvidence>, SupervisorError>` (`Ok(None)` on
+  timeout, never evidence) report natural exit only when the whole scope is empty. If the root exits
+  while descendants remain, those leftovers are terminated first. `scope_process_count(&handle)`
+  returns kernel job accounting (`ActiveProcesses`) on Windows. `tracked_process_count()` /
+  `is_tracked(&handle)` expose bookkeeping.
+* **Idempotence / retry / release.** Once exit is confirmed, repeated `terminate_and_confirm`, `try_wait`
+  and `wait_for_exit` return the stored evidence until `release(&handle)`. A `ConfirmationTimeout` or
+  `ConfirmationFailed` keeps the handle tracked so the call can be retried. `release` forgets an
+  already-empty scope; if processes are still alive it terminates them and waits up to
+  `release_wait_ms` (`with_release_wait_ms`, default 5 s), keeping the entry tracked if unconfirmed.
+  Dropping the supervisor calls `TerminateJobObject` / sends `SIGKILL` for every remaining scope, waits
+  up to 2 s per scope, then closes handles. Unknown handles yield `SupervisorError::UnknownProcess`.
+
 ### `heartbeat`
 
 * `HeartbeatConfig::new(version, interval_ms, offline_timeout_ms)` validates `interval_ms > 0` and
@@ -189,20 +250,29 @@ exact published bytes and job/attempt/worker binding), `active_upload_count()`,
 ## Tests and verification
 
 ```powershell
-$env:CARGO_TARGET_DIR='C:\Users\ModerRAS\AppData\Local\Temp\pa-worker-v2-target'
+$env:CARGO_TARGET_DIR='C:\Users\ModerRAS\AppData\Local\Temp\pa-process-target'
 cargo fmt -p personal-agent-worker-v2
 cargo test --offline -p personal-agent-worker-v2
 cargo clippy --offline -p personal-agent-worker-v2 --all-targets -- -D warnings
 ```
 
-At the end of this round: **69 tests passed** — 67 unit tests (including the 2 protobuf round-trip
-tests in `src/lib.rs`) plus 2 cross-module flow tests in `tests/handshake_flow.rs`; `cargo fmt` clean,
-`cargo clippy --all-targets -- -D warnings` clean, offline build with rustc/cargo on this machine
-(workspace `rust-version = 1.85`). No formatting or edits were made outside `crates/worker-v2/**`,
-the root `Cargo.toml` (added member `crates/worker-v2` and `tonic-build = "0.12"` workspace dep) and
-`Cargo.lock` (added the `personal-agent-worker-v2` package). No commit or push.
+After adding real process supervision: **89 tests passed on Windows** — 77 unit tests (the original 67
+including the 2 protobuf round-trip tests, plus 7 `process_supervisor` command-decoding/validation
+tests and 3 Windows command-line quoting / environment-block helper tests) + 2 cross-module flow
+tests in `tests/handshake_flow.rs` + 10 real-process Windows tests in
+`tests/os_process_supervisor.rs`. All 69 pre-existing tests still pass. `cargo fmt -p
+personal-agent-worker-v2 -- --check` and `cargo clippy --offline -p personal-agent-worker-v2
+--all-targets -- -D warnings` are clean, built offline with rustc 1.99.1 / cargo against the local
+cache and workspace `rust-version = 1.85`.
 
-Coverage highlights (all in-module `#[cfg(test)]` tests):
+**Linux is unverified-run here.** Only the `x86_64-pc-windows-msvc` Rust target is installed and WSL is
+absent, so `src/process_supervisor/unix.rs` and `tests/os_process_supervisor_linux.rs` (6 tests) were
+source-reviewed but could not be compiled or executed. Do not claim cgroup v2 or a verified Linux run.
+The Windows-only edits are confined to `crates/worker-v2/**`, the root `Cargo.toml` (two workspace
+dependency lines: `libc = "0.2"`, `windows-sys = "0.61.2"`) and `Cargo.lock` (three dependency names
+added to the existing `personal-agent-worker-v2` package entry; no new package/version). No commit or push.
+
+Coverage highlights (in-module `#[cfg(test)]` tests plus the integration tests noted below):
 
 | Area | Key tests |
 | --- | --- |
@@ -212,15 +282,26 @@ Coverage highlights (all in-module `#[cfg(test)]` tests):
 | Artifact upload | ordered multi-chunk SHA-256 correctness and exact offsets; empty artifact; gap/out-of-order/duplicate/overlap/empty/oversize chunk rejected without mutation; exceeding declared total rejected; begin over total/bad digest/bad ids/duplicates/in-flight limit; chunk limit; digest mismatch and early finish clean temporary data and publish nothing; abort cleans only its upload; published artifacts and other uploads preserved; invalid limits; unknown uploads. |
 | Protobuf | encode/decode round-trips for JobResult payloads and stream envelopes. |
 | Cross-module flow | Brain routing + Worker session + fake supervisor driven with generated frames: dispatch -> accept -> commit -> take start -> spawn -> started -> natural result; cancel request -> confirmed JobCancelled -> Brain Cancelled with late result rejected; disconnect before start handed out requeues attempt 2/token 2 across reconnect; disconnect after start handed out -> Unknown on both sides, next FIFO job dispatched under a fresh connection. |
+| Process command decoding (unit) | `argv` form with `cwd`/`env`/`clear_env`; `program`+`args` form; bare-array shorthand using `tool_name`; invalid JSON/ambiguous mixing/empty argv/missing program; unknown keys and wrong types; empty program, embedded NUL, empty or `=`-containing env names; builder. |
+| Real process supervisor (Windows integration) | `cmd.exe /D /C exit 7` natural exit evidenced with code 7 and `active_processes=0`, stable repeated observation, idempotent terminate, `UnknownProcess` after release; running PowerShell `Start-Sleep 30` terminated with code 137 within 5 s, no leak, idempotent repeat, `wait_for_exit` timeout is `Ok(None)`; invalid program (CreateProcessW error), invalid arguments and missing cwd fail spawn with nothing tracked; env overlay + inherited env + working directory observed from the child; PowerShell root spawning a real PowerShell child via .NET with `UseShellExecute=false` — job accounting sees >= 2 and `TerminateJobObject` kills both root and child; root exits naturally leaving a 30 s descendant — natural exit is evidenced with the root's code only after the descendant is killed; `release` on a root-exited scope with a live descendant kills it; `WorkerSession::handle_cancel` with `OsProcessSupervisor` emits `JobCancelled { exit_confirmed: true }` only after the real job is empty, releases the handle, late cancel is `AlreadyTerminal`; dropping the supervisor kills two running scopes; zero-timeout termination returns either confirmed evidence or a retryable `ConfirmationTimeout`, never unconfirmed success. |
+| Real process supervisor (Linux integration, not run here) | Gated `target_os = "linux"`: natural exit; SIGKILL of `sh` + background `sleep` process group; natural root exit with lingering descendant; env/cwd forwarding; invalid spawn; drop cleanup. |
 
 ## Explicitly not implemented (next round)
 
 * Real gRPC server/client wiring, TLS, pairing code / credential persistence and authentication.
   The generated `WorkerV2` service stubs are only a contract; this crate never starts a listener or
   establishes a connection.
-* Real process isolation or process execution: no Linux cgroup v2 subtree, no Windows Job Object,
-  no real spawn/kill, no timeout enforcement, no OS file locks. Only the in-memory fake
-  `ProcessSupervisor` exists.
+* Linux cgroup v2 isolation (`cgroup.kill`, `cgroup.events` `populated=0`), per-job cgroup scopes and
+  persistent/system-level cleanup of scopes after a supervisor crash; the Unix path here is only a
+  process-group fallback that `setsid`/double-fork can escape. Container PID-namespace/systemd
+  control-group deployment wiring is also absent.
+* Dedicated low-privilege OS account/restricted token for jobs (design §3.6 separation of the Worker
+  supervisor from job execution privileges),
+  tool/command allow-lists, filesystem/workspace policy, and approval enforcement — the real supervisor
+  executes the command described by `arguments_json`; the caller must apply policy before dispatching.
+* Orphan cleanup after the supervisor process itself dies (startup instance lock + persisted scope
+  recovery), job timeout/deadline enforcement (the supervisor only enforces the caller-supplied
+  termination wait), and OS file locks (`SecureFile`).
 * Durable storage: no SQLite/DB schema, no atomic `commit_start` persistence, no recovery of
   in-flight attempts after a crash, no durable queues or terminal history. The Brain caller owns
   durably persisting start intent before `take_job_start` and treating crashed `StartCommitted` as

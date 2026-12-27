@@ -5,11 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Personal Agent V2 worker protocol: pure routing, worker session, heartbeat and artifact state machines (no process isolation or gRPC wiring yet)"
+description = "Personal Agent V2 worker protocol core: pure routing, worker session, heartbeat and artifact state machines plus a real OS process supervisor (Windows Job Objects, Unix process-group fallback; no cgroup v2 or gRPC wiring yet)"
 
 [dependencies]
 hex.workspace = true
 prost.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio-stream.workspace = true
@@ -17,3 +18,15 @@ tonic.workspace = true
 
 [build-dependencies]
 tonic-build.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

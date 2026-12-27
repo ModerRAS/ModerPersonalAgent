@@ -2,18 +2,24 @@
 //!
 //! One actor task is lazily created for each thread. Commands enter through an
 //! unbounded in-memory channel and are processed one at a time; the actor never
-//! awaits model or Worker work. Durable state still lives in the engine so a
-//! restart rebuilds work from JSONL/SQLite. Idle-actor unloading is not yet
+//! awaits model or Worker work itself: durable state lives in the engine, while
+//! an optional `RunDriver` performs model/tool work in a separate task and sends
+//! only a completion envelope back to the actor. A decision on a pending approval
+//! wakes the driver to resume that waiting Run. Idle-actor unloading is not yet
 //! implemented.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+
+use futures::FutureExt;
 
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::engine::Engine;
 use crate::error::EngineError;
 use crate::model::{Approval, MessageDraft, Run, SubmittedMessage};
+use crate::runtime::{DriveOutcome, RunDriver};
 use crate::thread::MessageEntry;
 
 type Reply<T> = oneshot::Sender<Result<T, EngineError>>;
@@ -55,6 +61,24 @@ enum ActorCommand {
         now: i64,
         reply: Reply<Vec<Approval>>,
     },
+    /// Explicitly ask the optional driver to drain pending Runs.
+    Wake {
+        reply: Reply<()>,
+    },
+    /// Resolves once no driver task is running and no follow-up wake is queued.
+    WaitIdle {
+        reply: Reply<()>,
+    },
+    /// Internal completion envelope from a detached driver task.
+    DriverFinished {
+        result: Result<Vec<DriveOutcome>, EngineError>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DriveRequest {
+    Next,
+    Resume(String),
 }
 
 /// Cloneable handle for one lazily started thread actor.
@@ -159,6 +183,19 @@ impl ThreadActor {
         self.call(|reply| ActorCommand::ExpireApprovals { now, reply })
             .await
     }
+
+    /// Ask the actor's driver to claim pending Runs for this thread. A no-op when
+    /// the manager was built without a driver.
+    pub async fn wake(&self) -> Result<(), EngineError> {
+        self.call(|reply| ActorCommand::Wake { reply }).await
+    }
+
+    /// Wait until the actor has no in-flight driver task and no queued wake-up.
+    /// This observes scheduler quiescence, not Run completion: an outcome that is
+    /// `Waiting` on an approval or worker reply is idle by design.
+    pub async fn wait_for_idle(&self) -> Result<(), EngineError> {
+        self.call(|reply| ActorCommand::WaitIdle { reply }).await
+    }
 }
 
 /// Owns the process-local registry of thread actors. The engine's per-thread locks
@@ -166,15 +203,40 @@ impl ThreadActor {
 #[derive(Clone)]
 pub struct ActorManager {
     engine: Engine,
+    driver: Option<RunDriver>,
     actors: Arc<Mutex<HashMap<String, ThreadActor>>>,
 }
 
 impl ActorManager {
+    /// Control-plane-only manager. Callers drive Runs explicitly with a RunDriver.
     pub fn new(engine: Engine) -> Self {
         Self {
             engine,
+            driver: None,
             actors: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Manager whose actors automatically wake the given driver after durable
+    /// user submissions, approval decisions/expiry and cancellations. A driver
+    /// never runs inside the actor task: only its result envelope enters the
+    /// mailbox, so reads/cancels/new inputs remain responsive during model work.
+    pub fn with_driver(engine: Engine, driver: RunDriver) -> Self {
+        Self {
+            engine,
+            driver: Some(driver),
+            actors: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Whether this manager was built with an automatic driver.
+    pub fn has_driver(&self) -> bool {
+        self.driver.is_some()
+    }
+
+    /// The driver attached to this manager, if any.
+    pub fn driver(&self) -> Option<&RunDriver> {
+        self.driver.as_ref()
     }
 
     pub fn engine(&self) -> &Engine {
@@ -194,11 +256,24 @@ impl ActorManager {
         let (tx, rx) = mpsc::unbounded_channel();
         let actor = ThreadActor {
             thread_id: thread_id.to_string(),
-            tx,
+            tx: tx.clone(),
         };
         actors.insert(thread_id.to_string(), actor.clone());
         let engine = self.engine.clone();
-        tokio::spawn(run_actor(engine, thread_id.to_string(), rx));
+        let driver = self.driver.clone();
+        let initial = driver
+            .as_ref()
+            .map(|_| DriveRequest::Next)
+            .into_iter()
+            .collect();
+        tokio::spawn(run_actor(
+            engine,
+            driver,
+            thread_id.to_string(),
+            initial,
+            tx,
+            rx,
+        ));
         Ok(actor)
     }
 
@@ -217,17 +292,131 @@ impl ActorManager {
     pub async fn read_messages(&self, thread_id: &str) -> Result<Vec<MessageEntry>, EngineError> {
         self.actor(thread_id).await?.read_messages().await
     }
+
+    /// Explicitly wake the thread actor's driver (for example after a startup
+    /// recovery scan discovers a pending Run).
+    pub async fn wake(&self, thread_id: &str) -> Result<(), EngineError> {
+        self.actor(thread_id).await?.wake().await
+    }
+
+    /// Wait until this thread's actor has no in-flight or queued driver work.
+    pub async fn wait_for_idle(&self, thread_id: &str) -> Result<(), EngineError> {
+        self.actor(thread_id).await?.wait_for_idle().await
+    }
+}
+
+fn enqueue_drive(pending: &mut VecDeque<DriveRequest>, request: DriveRequest) {
+    if !pending.contains(&request) {
+        pending.push_back(request);
+    }
+}
+
+/// Drive one detached cycle. `Next` drains every claimable pending Run until the
+/// thread blocks waiting; `Resume(run_id)` processes one approval wake, then
+/// drains queued pending Runs only when that Run reached a terminal state.
+async fn drive_cycle(
+    driver: &RunDriver,
+    thread_id: &str,
+    request: DriveRequest,
+) -> Result<Vec<DriveOutcome>, EngineError> {
+    let mut outcomes = Vec::new();
+    match request {
+        DriveRequest::Next => loop {
+            let Some(outcome) = driver.drive_next(thread_id).await? else {
+                break;
+            };
+            let terminal = outcome.run.status.is_terminal();
+            outcomes.push(outcome);
+            if !terminal {
+                break;
+            }
+        },
+        DriveRequest::Resume(run_id) => {
+            let Some(outcome) = driver.resume_waiting(&run_id).await? else {
+                return Ok(outcomes);
+            };
+            let terminal = outcome.run.status.is_terminal();
+            outcomes.push(outcome);
+            if terminal {
+                while let Some(outcome) = driver.drive_next(thread_id).await? {
+                    let terminal = outcome.run.status.is_terminal();
+                    outcomes.push(outcome);
+                    if !terminal {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(outcomes)
 }
 
 async fn run_actor(
     engine: Engine,
+    driver: Option<RunDriver>,
     thread_id: String,
+    mut pending: VecDeque<DriveRequest>,
+    tx: mpsc::UnboundedSender<ActorCommand>,
     mut rx: mpsc::UnboundedReceiver<ActorCommand>,
 ) {
-    while let Some(command) = rx.recv().await {
+    let mut driving = false;
+    let mut idle_waiters: Vec<Reply<()>> = Vec::new();
+    loop {
+        if !driving {
+            if let Some(request) = pending.pop_front() {
+                if let Some(active) = driver.as_ref() {
+                    driving = true;
+                    let driver = active.clone();
+                    let thread = thread_id.clone();
+                    let finish = tx.clone();
+                    tokio::spawn(async move {
+                        let result = AssertUnwindSafe(drive_cycle(&driver, &thread, request))
+                            .catch_unwind()
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(EngineError::Conflict(
+                                    "detached driver task panicked".into(),
+                                ))
+                            });
+                        let _ = finish.send(ActorCommand::DriverFinished { result });
+                    });
+                    continue;
+                }
+            } else {
+                for waiter in idle_waiters.drain(..) {
+                    let _ = waiter.send(Ok(()));
+                }
+            }
+        }
+        let Some(command) = rx.recv().await else {
+            break;
+        };
         match command {
+            ActorCommand::DriverFinished { result } => {
+                driving = false;
+                if let Err(error) = result {
+                    tracing::warn!(target: "engine.actor", %thread_id, %error, "detached driver cycle failed");
+                }
+            }
+            ActorCommand::WaitIdle { reply } => {
+                if !driving && pending.is_empty() {
+                    let _ = reply.send(Ok(()));
+                } else {
+                    idle_waiters.push(reply);
+                }
+            }
+            ActorCommand::Wake { reply } => {
+                if driver.is_some() {
+                    enqueue_drive(&mut pending, DriveRequest::Next);
+                }
+                let _ = reply.send(Ok(()));
+            }
             ActorCommand::SubmitUser { text, reply } => {
-                let _ = reply.send(engine.submit_user_message(&thread_id, text).await);
+                let result = engine.submit_user_message(&thread_id, text).await;
+                if result.is_ok() && driver.is_some() {
+                    enqueue_drive(&mut pending, DriveRequest::Next);
+                }
+                let _ = reply.send(result);
             }
             ActorCommand::AppendMessage { draft, reply } => {
                 let _ = reply.send(engine.append_message(&thread_id, *draft).await);
@@ -237,12 +426,20 @@ async fn run_actor(
             }
             ActorCommand::RequestCancel { run_id, reply } => {
                 let result = match engine.get_run(&run_id).await {
-                    Ok(run) if run.thread_id == thread_id => engine.request_cancel(&run_id).await,
+                    Ok(run) if run.thread_id == thread_id => match driver.as_ref() {
+                        Some(active) => active.cancel(&run_id).await,
+                        None => engine.request_cancel(&run_id).await,
+                    },
                     Ok(_) => Err(EngineError::Conflict(format!(
                         "run {run_id} does not belong to thread {thread_id}"
                     ))),
                     Err(error) => Err(error),
                 };
+                // A waiting Run cancelled here is already terminal; queued FIFO
+                // successors may now be claimable.
+                if result.is_ok() && driver.is_some() {
+                    enqueue_drive(&mut pending, DriveRequest::Next);
+                }
                 let _ = reply.send(result);
             }
             ActorCommand::RequestApproval {
@@ -284,9 +481,11 @@ async fn run_actor(
                 decided_by,
                 reply,
             } => {
+                let mut resume_run = None;
                 let result = match engine.get_approval(&approval_id).await {
                     Ok(approval) => match engine.get_run(&approval.run_id).await {
                         Ok(run) if run.thread_id == thread_id => {
+                            resume_run = Some(approval.run_id.clone());
                             engine
                                 .decide_approval(&approval_id, approve, &decided_by)
                                 .await
@@ -298,10 +497,33 @@ async fn run_actor(
                     },
                     Err(error) => Err(error),
                 };
+                // Even a conflicting/expired decision wakes the driver so it can
+                // settle the waiting Run with a real error tool result.
+                if let Some(run_id) = resume_run {
+                    if driver.is_some() {
+                        enqueue_drive(&mut pending, DriveRequest::Resume(run_id));
+                    }
+                }
                 let _ = reply.send(result);
             }
             ActorCommand::ExpireApprovals { now, reply } => {
-                let _ = reply.send(engine.expire_due_approvals(now).await);
+                let result = engine.expire_due_approvals(now).await;
+                if let Ok(expired) = &result {
+                    for approval in expired {
+                        if driver.is_some()
+                            && engine
+                                .get_run(&approval.run_id)
+                                .await
+                                .is_ok_and(|run| run.thread_id == thread_id)
+                        {
+                            enqueue_drive(
+                                &mut pending,
+                                DriveRequest::Resume(approval.run_id.clone()),
+                            );
+                        }
+                    }
+                }
+                let _ = reply.send(result);
             }
         }
     }

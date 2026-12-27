@@ -33,6 +33,7 @@ futures-util = "0.3"
 getrandom = "0.2"
 hex = "0.4"
 http = "1"
+libc = "0.2"
 personal-agent-api = { path = "crates/api" }
 personal-agent-common = { path = "crates/common" }
 personal-agent-config = { path = "crates/config" }
@@ -58,6 +59,7 @@ toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["limit", "trace", "request-id"] }
 tracing = "0.1"
+windows-sys = "0.61.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v7"] }
