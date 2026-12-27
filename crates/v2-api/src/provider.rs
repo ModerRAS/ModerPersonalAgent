@@ -12,7 +12,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context, Result};
 use personal_agent_pi_ai::{
     default_env_var_name, ApiKind, CompatibleModel, EnvCredentialResolver, EnvSource, MemoryEnv,
-    Provider, ProviderRegistry,
+    ProcessEnv, Provider, ProviderRegistry,
 };
 
 /// Model reference or model id. Required.
@@ -42,19 +42,25 @@ pub struct ProviderSettings {
 impl ProviderSettings {
     /// Read selector values from the process environment. Empty values count as unset.
     pub fn from_env() -> Self {
+        Self::from_env_with(&ProcessEnv)
+    }
+
+    /// Read selector values from an injected environment source. Empty or
+    /// whitespace-only values count as unset, matching [`ProviderSettings::from_env`].
+    pub fn from_env_with(env: &dyn EnvSource) -> Self {
         Self {
-            model: env_nonempty(ENV_MODEL),
-            provider: env_nonempty(ENV_PROVIDER),
-            base_url: env_nonempty(ENV_BASE_URL),
-            api: env_nonempty(ENV_API),
-            api_key_env: env_nonempty(ENV_API_KEY_ENV),
+            model: env_nonempty_in(env, ENV_MODEL),
+            provider: env_nonempty_in(env, ENV_PROVIDER),
+            base_url: env_nonempty_in(env, ENV_BASE_URL),
+            api: env_nonempty_in(env, ENV_API),
+            api_key_env: env_nonempty_in(env, ENV_API_KEY_ENV),
         }
     }
 }
 
-pub(crate) fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
+/// Trimmed, non-empty value from an injected environment source.
+pub(crate) fn env_nonempty_in(env: &dyn EnvSource, name: &str) -> Option<String> {
+    env.get(name)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
 }

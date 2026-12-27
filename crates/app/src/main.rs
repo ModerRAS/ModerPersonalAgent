@@ -32,6 +32,17 @@ async fn main() -> anyhow::Result<()> {
                     "PA_RUNTIME=v2 暂不支持 V1 的 --check-config/backup/restore/rotate-master-key 子命令；请使用 V2 HTTP 服务或运维 API"
                 );
             }
+            // Hold the cross-process data-directory lease for the entire V2
+            // runtime lifetime. Offline v2-backup/v2-restore/v2-gc acquire the
+            // conflicting exclusive lease and fail fast while this service is
+            // alive instead of racing a live writer.
+            if let Ok(data_dir) = std::env::var("PA_V2_DATA_DIR") {
+                if !data_dir.is_empty() {
+                    let _lease = personal_agent_engine::MaintenanceLease::try_exclusive(&data_dir)
+                        .map_err(|error| anyhow::anyhow!("无法启动 V2 服务：{error}"))?;
+                    return personal_agent_v2_api::run_from_env().await;
+                }
+            }
             return personal_agent_v2_api::run_from_env().await;
         }
         Ok(other) => {

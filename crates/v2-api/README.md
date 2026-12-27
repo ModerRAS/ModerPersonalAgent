@@ -33,6 +33,19 @@ Lower-level pieces for tests/embedders:
 - `V2Service::from_config(config)` / `from_config_with_env(config, &MemoryEnv)` —
   real `ProviderModelClient` over a pi-ai `Provider`.
 - `V2Service::with_api_token(token)` / `with_optional_api_token(Option<String>)`.
+  `V2Service::with_session_auth(V2SessionAuthConfig)` enables optional operator
+  login and returns `Result<Self>` (empty/short password, blank operator or bad
+  TTL is rejected before serving); `with_session_auth_and_clock(config, clock)`
+  injects a Unix-millisecond clock for tests; `session_auth_enabled()` reports it.
+  `V2SessionAuthConfig::new(password, operator)` defaults to TTL 43200 s, plain
+  loopback cookies and no non-loopback insecure-cookie opt-in; builder methods
+  `with_session_ttl_secs(u64)` and `with_secure_cookie(bool)`; `validate()` and
+  `validate_for_bind(&SocketAddr)` enforce the policy. `SessionClock` is
+  `Arc<dyn Fn() -> i64 + Send + Sync>`.
+  `V2ServerConfig { bind, api_token, session_auth: Option<V2SessionAuthConfig>, service }`
+  carries the server-level auth. `V2ServerConfig::from_env_with(&dyn EnvSource)`,
+  `V2Config::from_env_with` and `ProviderSettings::from_env_with` resolve values
+  from an injected environment (`from_env()` keeps using `ProcessEnv`).
 - `V2Service::engine()`, `V2Service::manager()`, `V2Service::active_event_streams()`.
 - `router(service) -> axum::Router`, `router_with_token(service, Option<String>)`,
   `router_with_sse_config(service, SseConfig)` (`SseConfig::new(poll_interval, keepalive_interval)`).
@@ -44,6 +57,9 @@ Lower-level pieces for tests/embedders:
 | Method | Path | Request | Success |
 | --- | --- | --- | --- |
 | GET | `/healthz` | — | `200 {status:"ok",runtime:"v2",db:"ok",version}` (never requires a token) |
+| POST | `/v2/session` | `{password}` (4 KB body cap, no auth or CSRF needed) | `200 {operator, csrf_token, expires_at}` + `Set-Cookie: pa_session` (HttpOnly) and `pa_csrf`; see below |
+| GET | `/v2/session` | cookie session or static bearer | `200 {authenticated:true, auth_required, auth_mode, operator, expires_at, csrf_token}`; unauthenticated is `401 unauthorized` JSON |
+| DELETE | `/v2/session` | cookie session + `X-CSRF-Token` | `200 {"status":"logged_out"}`, revokes the session row and clears both cookies with `Max-Age=0` |
 | POST | `/v2/agents` | `{name}` | `201 AgentDto` |
 | POST | `/v2/threads` | `{owner_agent_id, purpose?}` | `201 ThreadDto` |
 | GET | `/v2/threads?owner_agent_id=...` | query required | `200 {owner_agent_id, threads}` |
@@ -71,13 +87,187 @@ All failures use `{"error":{"code":"...","message":"..."}}`:
   (duplicate purpose, conflicting approval decision, already-terminal cancel, ...).
 - `400 invalid_json` — malformed JSON, missing/mistyped field, wrong content type;
   `400 invalid_request` — empty/oversize semantic input; `400 invalid_query` / `invalid_path`.
-- `401 unauthorized` — missing/invalid static bearer token (`WWW-Authenticate: Bearer`).
+- `401 unauthorized` — missing/invalid static bearer token (`WWW-Authenticate: Bearer`),
+  or missing/invalid/expired/revoked `pa_session` cookie, or an explicit
+  `Authorization` header when no static token is configured. SSE before upgrade
+  is also JSON `401`, never `text/event-stream`.
+- `401 invalid_credentials` — wrong password on `POST /v2/session` (same envelope,
+  never echoes the password).
+- `403 forbidden` — cookie-authenticated unsafe request with a missing,
+  malformed or mismatched `X-CSRF-Token`; the handler never runs.
+- `429 too_many_requests` — failed-login window exhausted; integer `Retry-After`
+  seconds (rounded up, at least 1); even the correct password gets `429` while
+  the window is full.
+- `400 invalid_request` — `POST /v2/session` with session auth disabled,
+  `DELETE /v2/session` without a cookie session (including bearer-only callers),
+  or a login password over 1024 bytes.
 - `400 invalid_cursor` — non-unsigned-base-10 or overflowing `?after_seq=` / `Last-Event-ID` on `/events`.
 - `405 method_not_allowed` — JSON envelope, not an empty body.
 - `413 payload_too_large`; `503 unavailable` — `/healthz` DB probe failed.
 - `500 internal_error` / `integrity_error` — `EngineError::Integrity` and all other engine
   errors; internal details are logged with `tracing` and never echoed to clients.
 
+
+## Operator session authentication (optional, single operator)
+
+Session auth is disabled unless `PA_V2_AUTH_PASSWORD` is set or an embedder
+calls `V2Service::with_session_auth`. Without it the service keeps the previous
+behaviour exactly: static bearer when configured, otherwise open (loopback).
+
+### Modes and precedence
+
+| Static bearer | Session auth | What a protected `/v2/*` request needs |
+| --- | --- | --- |
+| off | off | nothing (existing loopback-open mode; `GET /v2/session` reports `auth_mode:"none"`, `auth_required:false`, `operator:"local-operator"`) |
+| on | off | `Authorization: Bearer <token>`; unchanged from before |
+| off | on | a valid `pa_session` cookie; unsafe methods also need `X-CSRF-Token` |
+| on | on | either a valid static bearer token (no CSRF) or a valid cookie session (CSRF on unsafe methods) |
+
+Precedence rules for every matched `/v2/*` route, including
+`/v2/threads/{id}/events` and both `/v2/session` GET/DELETE:
+
+1. **When an auth method is configured, any `Authorization` header selects
+   strict static bearer auth.** If a static token is configured it must match in
+   constant time; if none is configured, or the scheme is not `Bearer`, or the
+   token is wrong, the result is `401 unauthorized` (open mode is the exception
+   in rule 3). A valid session cookie and CSRF header are never a
+   fallback when an `Authorization` header is present. Bearer-authenticated
+   requests need no CSRF header.
+2. **No `Authorization` header + session auth configured** needs one valid
+   `pa_session` cookie. Cookies alone cannot authenticate when session auth is
+   off and only a static token is configured.
+3. **No auth configured at all** stays open, and an unrelated `Authorization`
+   header is ignored exactly as before. `GET /healthz` is always open.
+4. `POST /v2/session` (login) is the only public v2 route: middleware bypasses
+   auth for it (no cookie and no CSRF, even when both auth methods are
+   configured). Invalid JSON / missing fields are `400 invalid_json`; the route
+   has a 4096-byte body limit (`413 payload_too_large` beyond it).
+
+Middleware is a `route_layer` on the nested `/v2` router and runs before every
+handler, so a rejected request never reaches JSON extraction or the actor
+wakeup path, and an unauthenticated SSE request is a complete JSON `401`
+response (`Content-Type: application/json`, error envelope) with no stream.
+Cookie-authenticated unsafe methods are everything except `GET`, `HEAD` and
+`OPTIONS`, so `POST /v2/agents`, `/v2/threads`, `/v2/threads/{id}/messages`,
+`/v2/runs/{id}/cancel`, `/v2/approvals/{id}/decide` and cookie
+`DELETE /v2/session` all require CSRF before the handler. CORS is not enabled;
+no wildcard origin or credential-sharing policy is added.
+
+### Endpoints, cookies and CSRF
+
+- `POST /v2/session` with `{"password":"..."}` (password max 1024 UTF-8 bytes):
+  checks the password under the failure limiter, creates a session and returns
+  `200 {"operator":"<name>","csrf_token":"<64 hex>","expires_at":<epoch ms>}`
+  with `Cache-Control: no-store`. It never returns the raw session token in JSON
+  and never logs passwords or tokens. Login when session auth is disabled is
+  `400 invalid_request`.
+- `GET /v2/session` (protected by the rules above) returns
+  `{"authenticated":true,"auth_required":true,"auth_mode":"session","operator":"<name>","expires_at":<epoch ms>,"csrf_token":"<64 hex>"}`
+  for a cookie session, or `auth_mode:"bearer"`, `operator:null`,
+  `expires_at:null`, `csrf_token:null` for static bearer. `csrf_token` is
+  echoed only when the readable `pa_csrf` cookie hashes to the CSRF hash stored
+  for that session; otherwise it is `null`. Open mode returns
+  `auth_mode:"none"`, `auth_required:false`, `operator:"local-operator"`.
+  Responses carry `Cache-Control: no-store`.
+- `DELETE /v2/session` revokes only a cookie session and requires a matching
+  `X-CSRF-Token`: middleware enforces it and the handler re-checks before the
+  SQL update as defense in depth. On success it sets `revoked_at`, returns
+  `200 {"status":"logged_out"}` and two clearing `Set-Cookie` headers with
+  `Max-Age=0` (same attributes as below, plus `Secure` when configured). A
+  static bearer or open-mode caller has no cookie session to revoke and gets
+  `400 invalid_request`; an already revoked or expired cookie gets
+  `401 unauthorized`.
+- Login sets exactly two cookies (V1-compatible names):
+
+  | Cookie | Attributes |
+  | --- | --- |
+  | `pa_session=<64 lowercase hex>` | `HttpOnly; SameSite=Strict; Path=/; Max-Age=<ttl>` (+ `; Secure` when configured) |
+  | `pa_csrf=<64 lowercase hex>` | `SameSite=Strict; Path=/; Max-Age=<ttl>` (+ `; Secure` when configured); readable by browser JS |
+
+  Session and CSRF tokens are 32 bytes from the OS CSPRNG (`getrandom`),
+  hex-encoded; there is no time/hash-only fallback.
+- Cookie parsing is strict: duplicate occurrences of the named cookie (in one
+  or several `Cookie` headers), empty values, quoted/non-hex/odd-length tokens,
+  non-UTF-8 headers and malformed pairs are rejected (`401`). Only a single
+  64-character lowercase hex `pa_session` value is hashed and looked up.
+- `X-CSRF-Token` must be one header value of 64 lowercase hex characters. Its
+  SHA-256 hex is compared in constant time with the `csrf_hash` stored for the
+  cookie session. Missing, malformed, duplicated or mismatched is
+  `403 forbidden`; no state changes and no model/actor wakeup.
+
+### Failed-login rate limit
+
+- V1-comparable **process-global** sliding window: `8` failed logins per `60`
+  seconds (`LOGIN_FAILURE_LIMIT`, `LOGIN_FAILURE_WINDOW_SECS`). State is one
+  in-process `Vec<i64>` of at most 8 timestamps guarded by a `Mutex`; it is
+  bounded and resets on process restart. There is no proxy-header trust and no
+  per-IP state (the limiter does not need `SocketAddr` or `ConnectInfo`).
+- While the window is full every login attempt returns `429` with `Retry-After`
+  (seconds until the oldest failure leaves the window, rounded up) **before**
+  any password comparison, so `429` cannot reveal whether a supplied password is
+  correct. `429` sets no cookies. The window slides per failure timestamp and
+  returns to normal once failures are older than 60 s.
+- A successful login clears the failure history. Overlong (>1024 bytes),
+  malformed or oversized login bodies are rejected as input errors before
+  password checking and do not count as password failures.
+- Because the bucket is global, an attacker can deliberately exhaust it and
+  deny logins for up to 60 s (same tradeoff as V1). Authentication of already
+  issued sessions and static bearer clients is unaffected.
+
+### Durable sessions and storage
+
+- Sessions live in the V2 SQLite database (`engine.db()`), table
+  `v2_operator_sessions`, created lazily with `CREATE TABLE IF NOT EXISTS` and
+  an expiry index on first auth use; no engine schema edit or migration is
+  needed. Columns: `token_hash TEXT PRIMARY KEY`, `csrf_hash TEXT NOT NULL`,
+  `operator TEXT NOT NULL`, `created_at INTEGER NOT NULL`,
+  `expires_at INTEGER NOT NULL`, `revoked_at INTEGER` (timestamps Unix ms).
+- Only `SHA-256(session token)` and `SHA-256(csrf token)` hex strings are stored.
+  Passwords are never written to SQLite; password verification hashes the
+  configured and supplied password with SHA-256 and compares the 32-byte digests
+  in constant time (V1-compatible). Database errors are logged without
+  credentials and returned as generic `500 internal_error`.
+- Session TTL defaults to `43200` s (12 h, V1 default), configurable from 1 to
+  31536000 s. `expires_at = login now + ttl`; a request is valid only while
+  `expires_at > now` and `revoked_at IS NULL` (both checked in Rust against the
+  auth clock after hash comparison). Expiry is evaluated on every request; there
+  is no background sweeper. Successful logins opportunistically delete rows with
+  `expires_at <= now`; revoked rows are retained until they expire so revocation
+  persists across restarts.
+- Sessions survive `V2Service`/router recreation on the same data directory
+  (rows are in SQLite; new logins issue new tokens). Logout revokes in SQLite, so
+  a revoked token stays rejected after restart. An injectable clock
+  (`with_session_auth_and_clock`) drives both expiry and the failure window in
+  tests with no sleeps.
+- Static bearer tokens remain process configuration (`PA_V2_API_TOKEN`): they are
+  not stored in SQLite, have no session row, cannot be logged out and need no
+  CSRF. Rotating a static token means restarting with a new env value.
+
+### Security boundaries and limitations
+
+- Single operator only: one configured password and display name. No user
+  accounts, RBAC, per-agent/per-thread authorization or audit log. Anyone with
+  the operator cookie has full V2 control-plane access.
+- Password management is external (environment variable or embedding config).
+  There is no password file, password change endpoint, MFA/OIDC/SSO or account
+  recovery flow.
+- This crate does not terminate TLS. On a non-loopback bind cookies are `Secure`
+  by default. Plain HTTP is only for loopback or behind a trusted
+  TLS-terminating reverse proxy; explicitly setting
+  `PA_V2_AUTH_COOKIE_SECURE=false` (or `with_secure_cookie(false)`) on a
+  non-loopback bind is an opt-in to plaintext cookies, logs a startup warning,
+  and sends cookies without `Secure` (bearer tokens over plaintext HTTP are
+  likewise exposed). Without that opt-in a non-loopback bind with non-Secure
+  cookies is refused by `validate` and `serve_with_shutdown`.
+- No CSRF cookie double-submit fallback: the header token is bound to the
+  server-side session hash. `SameSite=Strict` limits cross-site cookie sends; no
+  CORS headers are added.
+- The failed-login limiter is in-process only: it resets on restart, is not
+  shared between processes and is global rather than per-client. Expired rows
+  are cleaned only on successful login; there is no background sweeper.
+- Static bearer remains an alternative when both are configured. An explicit
+  `Authorization` header never falls back to cookie auth. `/healthz` is always
+  unauthenticated. No Web UI cutover is included.
 
 ## Server-Sent Events stream
 
@@ -89,13 +279,15 @@ live in-memory `RunDriver` broadcast hub (`RunDriver::subscribe_stream()`):
 they are never read from or written to staging, the Thread JSONL, SQLite, the
 mailbox or any other durable store, and they are never replayed.
 
-- **Auth / validation before upgrade:** the same static bearer check as every
-  `/v2/*` route (`401 unauthorized` JSON, `WWW-Authenticate: Bearer`); unknown
-  or malformed thread IDs are `404 not_found` JSON; invalid cursors are
-  `400 invalid_cursor` JSON. Only then does the response become
+- **Auth / validation before upgrade:** the same middleware/auth policy as every
+  `/v2/*` route (static bearer with `WWW-Authenticate: Bearer`, or a valid
+  `pa_session` cookie; the stream is a GET so it needs no CSRF header).
+  Missing/invalid credentials are JSON `401 unauthorized`, never an event
+  stream. Unknown or malformed thread IDs are `404 not_found` JSON; invalid
+  cursors are `400 invalid_cursor` JSON. Only then does the response become
   `200 text/event-stream` (`Cache-Control: no-cache`, `X-Accel-Buffering: no`).
-  None of these failures upgrade or hang. Deltas change neither token checking
-  nor per-resource authorization; there is still no token-level scoping.
+  None of these failures upgrade or hang. Deltas change neither authentication
+  nor per-resource authorization; there is still no per-user/token scoping.
 - **Events:**
 
   | Event | `data` JSON | SSE `id` | When |
@@ -195,8 +387,12 @@ mailbox or any other durable store, and they are never replayed.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PA_V2_DATA_DIR` | **required** | clean V2 data directory; V1 DBs are rejected by the engine |
-| `PA_V2_BIND` | `127.0.0.1:8080` | listen address; non-loopback requires a token or startup is refused |
-| `PA_V2_API_TOKEN` | unset | static bearer token for every `/v2/*` route; `/healthz` stays open; set-but-empty is a startup error |
+| `PA_V2_BIND` | `127.0.0.1:8080` | listen address; non-loopback requires a static token or `PA_V2_AUTH_PASSWORD` or startup is refused |
+| `PA_V2_API_TOKEN` | unset | static bearer token for every protected `/v2/*` route (no CSRF needed); `/healthz` stays open; set-but-empty is a startup error |
+| `PA_V2_AUTH_PASSWORD` | unset | set to enable single-operator session auth (min 8 characters, max 1024 bytes; raw value, never logged or stored); set-but-empty or whitespace-only is a startup error; absent disables session auth |
+| `PA_V2_AUTH_OPERATOR` | `operator` | trimmed operator name for sessions, non-empty, at most 64 characters |
+| `PA_V2_AUTH_SESSION_TTL_SECS` | `43200` | integer session lifetime, 1..=31536000 seconds |
+| `PA_V2_AUTH_COOKIE_SECURE` | `true` on non-loopback, `false` on loopback | bool for the `Secure` cookie attribute; explicit `false` on a non-loopback bind is the plaintext-cookie opt-in (startup warning) |
 | `PA_V2_SYSTEM_PROMPT` | built-in prompt | driver system prompt override |
 | `PA_V2_MODEL` | **required** | preset reference `provider/model` (e.g. `openai/gpt-4o-mini`), or bare id with `PA_V2_PROVIDER` for presets, or a model id for a custom endpoint |
 | `PA_V2_PROVIDER` | unset / `custom` | provider id for a bare preset model id; overrides custom endpoint provider id |
@@ -231,22 +427,29 @@ $env:MY_LLM_KEY = '...'
 
 ## Security baseline and limitations
 
-- Default bind is loopback; non-loopback bind without `PA_V2_API_TOKEN` refuses to
-  start (`V2ServerConfig::validate` and `serve_with_shutdown` both enforce it).
-- Static bearer token is compared in constant time. This is the only auth.
-  Ephemeral model deltas add no token-level scopes or per-event authorization:
-  the same `/v2/*` bearer check and thread access rule gate the stream.
+- Default bind is loopback; a non-loopback bind without `PA_V2_API_TOKEN` or
+  `PA_V2_AUTH_PASSWORD` refuses to start (`V2ServerConfig::validate` and
+  `serve_with_shutdown` both enforce it). Non-loopback session auth also refuses
+  non-Secure cookies unless plaintext cookies were explicitly opted into.
+- Static bearer tokens are compared in constant time. Session cookies are random
+  256-bit tokens stored only as SHA-256 hashes; CSRF headers are compared in
+  constant time against the session-bound hash. Multiple auth methods and
+  per-request precedence are described in the operator session section above.
+  Ephemeral model deltas add no scopes or per-event authorization: the same
+  `/v2/*` auth middleware and thread access rule gate the stream.
 - **Deltas are ephemeral:** `delta` / `delta_gap` SSE events are best-effort,
   in-memory only, can be dropped under backpressure or broadcast lag, are never
   staged, persisted or replayed, and carry no SSE `id`. Durable truth is still
   the committed `message` / `run` state; a provider's final committed text may
   differ from earlier draft chunks.
-- **Not wired / not implemented this round:** V1 auth/session middleware, user
-  accounts, CSRF, rate limiting, per-agent/per-thread authorization, durable or
-  replayable token-delta streaming, resumable delta cursors, WebSocket
-  transport, Web UI cutover, file/artifact endpoints, pagination,
-  multi-process/worker scheduling. Committed-state SSE plus ephemeral
-  in-flight deltas is implemented (above).
+- **Not implemented:** multi-user accounts/RBAC, MFA/OIDC, password change or
+  recovery flows, TLS termination in-process, persistent or per-client
+  failed-login limiting, a background expired-session sweeper, per-agent or
+  per-thread authorization, durable or replayable token-delta streaming,
+  resumable delta cursors, WebSocket transport, Web UI cutover, file/artifact
+  endpoints, pagination, multi-process/worker scheduling. Committed-state SSE
+  plus ephemeral in-flight deltas and the optional single-operator session
+  layer (above) are implemented.
 - `POST .../cancel` is cooperative: a model/tool already dispatched may finish; the
   engine conservatively records an unobserved dispatched effect as `unknown`.
   A provider stream that observes its cancel token can settle the run as `cancelled`.
@@ -258,10 +461,12 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **29 tests**: the original 15
+`cargo test --offline -p personal-agent-v2-api` — **45 tests**: the original 15
 integration tests plus 12 real-HTTP/SSE integration tests in `tests/api.rs`
-(9 committed-state SSE + 3 ephemeral-delta SSE), and 2 unit tests in
-`src/events.rs` (cursor precedence/validation, default config). The engine-side
+(9 committed-state SSE + 3 ephemeral-delta SSE), 16 real-HTTP session-auth
+integration tests in `tests/auth.rs`, and 2 unit tests in `src/events.rs`
+(cursor precedence/validation, default config). All 29 pre-existing tests are
+kept green unchanged in behaviour. The engine-side
 `RunDriver::subscribe_stream()` has 5 dedicated tests in
 `crates/engine/tests/runtime_stream.rs` (`cargo test --offline -p
 personal-agent-engine --test runtime_stream`).
@@ -311,6 +516,58 @@ Ephemeral in-flight delta tests (also real HTTP/SSE, bounded by timeouts):
     its ephemeral delta followed by the committed final answer, which contains no
     draft delta text.
 
+
+Operator session auth tests (`tests/auth.rs`, real in-process HTTP through the
+full router; isolated tempdirs; injectable clock, no real waiting):
+
+1. no-auth mode stays open, reports `local-operator`, and refuses login/logout;
+2. login sets HttpOnly `pa_session` + readable `pa_csrf` cookies, JSON has no
+   session token, cookie GET works and CSRF token recovery only echoes a
+   matching `pa_csrf`;
+3. eight failed logins -> `429` + `Retry-After: 60` (correct password also 429,
+   no cookies), `Retry-After: 1` one second before the window slides, then a
+   correct login succeeds at +60 s;
+4. a successful login clears the failure window;
+5. missing credentials and invalid/unknown/upper-case/quoted/empty/truncated/
+   duplicate cookies are JSON `401` on normal routes and on SSE (no stream),
+   across a single `Cookie` header and duplicate `Cookie` headers;
+6. cookie POST to agents/threads/messages without or with wrong CSRF (including
+   the session token used as CSRF) is `403` and leaves tables, transcript and
+   model calls unchanged; the correct CSRF header succeeds and wakes the model;
+7. cancel and approval-decision POSTs are `403` before the handler without CSRF
+   and reach the handler (`404`) with it;
+8. with both static bearer and session auth, bearer mutations work without CSRF,
+   wrong/non-Bearer `Authorization` headers never fall back to valid cookies,
+   cookie + CSRF still works, and login stays public;
+9. logout requires CSRF, revokes in SQLite, clears both cookies with
+   `Max-Age=0`, and old cookies stay rejected;
+10. an injectable clock rejects expiry exactly at `expires_at` and the next
+    login cleans expired rows;
+11. sessions survive `V2Service`/router recreation on the same data directory,
+    revoked sessions stay revoked across restarts, and fresh logins work;
+12. SQLite rows contain only the expected hashes, and a raw scan of every data
+    file finds no plaintext password, session token or CSRF token;
+13. overlong passwords (`400`), oversized login bodies (`413`), malformed JSON
+    and missing fields (`400`) are rejected without consuming the limiter;
+14. the Secure flag on login/logout cookies and a custom TTL are honoured;
+15. env defaults/validation: empty/short password errors never echo the secret,
+    operator/TTL/bool parsing, V1 defaults, bind-dependent Secure default,
+    explicit non-loopback insecure opt-in, Debug redaction;
+16. `V2ServerConfig::from_env_with` wiring and non-loopback rules (no auth
+    refused, static token accepted, session auth accepted with Secure cookies,
+    explicit plaintext opt-in accepted, programmatic insecure config refused,
+    `with_session_auth` rejects an empty password).
+
+Auth-slice verification commands (exclusive target/temp dirs used for this slice):
+
+```powershell
+$env:CARGO_TARGET_DIR = "$env:TEMP\pa-v2-auth-r6-target"
+$env:TMP = "$env:TEMP\pa-v2-auth-r6-temp"
+$env:TEMP = $env:TMP
+cargo fmt -p personal-agent-v2-api -- --check
+cargo test --offline -p personal-agent-v2-api --no-fail-fast
+cargo clippy --offline -p personal-agent-v2-api --all-targets -- -D warnings
+```
 Verification commands (exclusive target/temp dirs under `%TEMP%`):
 
 ```powershell

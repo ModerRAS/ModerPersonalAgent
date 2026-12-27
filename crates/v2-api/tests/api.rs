@@ -1430,6 +1430,7 @@ fn server_config_refuses_non_loopback_bind_without_a_token() {
     let exposed = V2ServerConfig {
         bind: public,
         api_token: None,
+        session_auth: None,
         service: service.clone(),
     };
     let error = exposed
@@ -1454,12 +1455,14 @@ fn server_config_refuses_non_loopback_bind_without_a_token() {
     let loopback_v4 = V2ServerConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
         api_token: None,
+        session_auth: None,
         service: service.clone(),
     };
     assert!(loopback_v4.validate().is_ok());
     let loopback_v6 = V2ServerConfig {
         bind: "[::1]:8080".parse().unwrap(),
         api_token: None,
+        session_auth: None,
         service,
     };
     assert!(loopback_v6.validate().is_ok());

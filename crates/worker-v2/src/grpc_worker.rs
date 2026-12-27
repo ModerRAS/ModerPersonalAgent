@@ -31,8 +31,175 @@ pub const WORKER_GRPC_REGISTER_TIMEOUT_MS: u64 = 10_000;
 /// Polling cadence of the runner loop (heartbeats, process exit, cleanup retry).
 pub const WORKER_GRPC_TICK_INTERVAL_MS: u64 = 10;
 /// How long a shutting-down runner waits for the Brain to end its half of the
-/// stream after the runner half-closed it.
-pub const WORKER_GRPC_SHUTDOWN_DRAIN_TIMEOUT_MS: u64 = 1_000;
+/// stream after the runner half-closed it. Three seconds keeps the graceful
+/// half-close bounded while leaving headroom for a loaded Windows CI runner;
+/// the previous one-second bound intermittently expired only under full-suite
+/// scheduling pressure, making unrelated existing E2E tests flaky.
+pub const WORKER_GRPC_SHUTDOWN_DRAIN_TIMEOUT_MS: u64 = 3_000;
+
+/// Deterministic reconnect policy for
+/// [`WorkerGrpcRunner::run_reconnecting`].
+///
+/// Backoff is exponential with a hard cap and **no jitter**. Every failed
+/// connect attempt and every attached cycle that ends with a retryable error
+/// sleeps before the next connect attempt: the first such failure sleeps
+/// `initial_backoff`, each further consecutive failure multiplies the previous
+/// delay by `multiplier` (whole milliseconds, at least 1 ms) up to
+/// `max_backoff`. That is what keeps a Brain which accepts the Worker and then
+/// immediately drops it from becoming a hot loop.
+///
+/// The failure streak and delay are reset only by a **stable** connection: a
+/// cycle that stayed attached for at least `reset_after` (default 30 s) and
+/// then ended. At that moment the streak/delay reset to zero/`initial_backoff`
+/// before the cycle's own error is accounted, so its error starts a new streak
+/// at 1. A cycle shorter than `reset_after` that ends with a retryable error
+/// counts as one more consecutive failure (delay keeps growing). Setting
+/// `reset_after` to `Duration::ZERO` treats every successful handshake as
+/// stable.
+///
+/// `max_attempts` bounds the number of **consecutive failures** — failed
+/// connect attempts plus retryable attached-cycle endings that happened before
+/// the cycle stayed attached for `reset_after` — before the loop stops with
+/// [`WorkerReconnectError::Stopped`] and `exhausted: true`. `None` (the
+/// default) means unlimited retries for retryable failures; permanent errors
+/// always stop immediately. `Some(n)` stops after the `n`-th consecutive
+/// failure has been observed, without another sleep or attempt.
+///
+/// The defaults are deliberately conservative for a LAN Brain: initial backoff
+/// 250 ms, maximum backoff 10 s, multiplier 2.0, unlimited attempts,
+/// `reset_after` 30 s.
+///
+/// A policy is validated when it is attached to a
+/// [`WorkerGrpcRunnerConfig`] or used by
+/// [`WorkerGrpcRunner::run_reconnecting`]: `initial_backoff` must be non-zero,
+/// `max_backoff` must be at least `initial_backoff`, `multiplier` must be a
+/// finite number >= 1.0, and `max_attempts` (when set) must be at least 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerReconnectPolicy {
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    multiplier: f64,
+    max_attempts: Option<u32>,
+    reset_after: Duration,
+}
+
+impl Default for WorkerReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_millis(10_000),
+            multiplier: 2.0,
+            max_attempts: None,
+            reset_after: Duration::from_secs(30),
+        }
+    }
+}
+
+impl WorkerReconnectPolicy {
+    /// Start from the default policy with a custom initial backoff. The
+    /// maximum backoff is raised to `initial_backoff` when the given initial
+    /// delay is larger than the default maximum.
+    pub fn with_initial_backoff(mut self, initial_backoff: Duration) -> Self {
+        self.initial_backoff = initial_backoff;
+        if self.max_backoff < initial_backoff {
+            self.max_backoff = initial_backoff;
+        }
+        self
+    }
+
+    /// Cap the exponential delay at `max_backoff`.
+    pub fn with_max_backoff(mut self, max_backoff: Duration) -> Self {
+        self.max_backoff = max_backoff;
+        self
+    }
+
+    /// Multiply the delay by `multiplier` after each consecutive failure.
+    pub fn with_multiplier(mut self, multiplier: f64) -> Self {
+        self.multiplier = multiplier;
+        self
+    }
+
+    /// Stop after `max_attempts` consecutive failures (failed connects and
+    /// retryable attached-cycle endings before a stable cycle). Must be at
+    /// least 1; see [`WorkerReconnectPolicy`] for the exact counting rule.
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = Some(max_attempts);
+        self
+    }
+
+    /// Remove any attempt bound (retry retryable failures indefinitely).
+    pub fn unlimited(mut self) -> Self {
+        self.max_attempts = None;
+        self
+    }
+
+    /// Minimum time a connection must stay attached before its successful
+    /// handshake counts as stable and resets the failure streak and backoff.
+    /// `Duration::ZERO` resets on every successful handshake. Default 30 s.
+    pub fn with_reset_after(mut self, reset_after: Duration) -> Self {
+        self.reset_after = reset_after;
+        self
+    }
+
+    /// Delay before the first retry after a failed connect attempt.
+    pub fn initial_backoff(&self) -> Duration {
+        self.initial_backoff
+    }
+
+    /// Upper bound for any single backoff sleep.
+    pub fn max_backoff(&self) -> Duration {
+        self.max_backoff
+    }
+
+    /// Exponential growth factor applied after each consecutive failure.
+    pub fn multiplier(&self) -> f64 {
+        self.multiplier
+    }
+
+    /// Maximum consecutive failures, or `None` when unlimited.
+    pub fn max_attempts(&self) -> Option<u32> {
+        self.max_attempts
+    }
+
+    /// Minimum attached time for a cycle to count as stable and reset the
+    /// failure streak and backoff.
+    pub fn reset_after(&self) -> Duration {
+        self.reset_after
+    }
+
+    /// The delay to sleep after `current` failed, capped at `max_backoff`.
+    fn next_backoff(&self, current: Duration) -> Duration {
+        let grown = current.as_secs_f64() * self.multiplier;
+        let grown = Duration::from_millis((grown * 1_000.0).floor().max(1.0) as u64);
+        grown.min(self.max_backoff).max(Duration::from_millis(1))
+    }
+
+    /// Validate this policy; called by [`WorkerGrpcRunner::run_reconnecting`]
+    /// before any network I/O.
+    pub fn validate(&self) -> Result<(), WorkerGrpcError> {
+        if self.initial_backoff.is_zero() {
+            return Err(WorkerGrpcError::InvalidConfig(
+                "reconnect initial_backoff must be non-zero".to_owned(),
+            ));
+        }
+        if self.max_backoff < self.initial_backoff {
+            return Err(WorkerGrpcError::InvalidConfig(
+                "reconnect max_backoff must be >= initial_backoff".to_owned(),
+            ));
+        }
+        if !self.multiplier.is_finite() || self.multiplier < 1.0 {
+            return Err(WorkerGrpcError::InvalidConfig(
+                "reconnect multiplier must be a finite number >= 1.0".to_owned(),
+            ));
+        }
+        if self.max_attempts == Some(0) {
+            return Err(WorkerGrpcError::InvalidConfig(
+                "reconnect max_attempts must be at least 1 (omit it for unlimited)".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Authentication material sent in `Hello`. Exactly one is required.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +248,7 @@ pub struct WorkerGrpcRunnerConfig {
     tls_ca_pem: Option<Vec<u8>>,
     tls_domain: Option<String>,
     tls_client_identity: Option<WorkerTlsIdentity>,
+    reconnect: Option<WorkerReconnectPolicy>,
 }
 
 /// Client certificate chain and private key for mutual TLS. The manual
@@ -123,7 +291,22 @@ impl WorkerGrpcRunnerConfig {
             tls_ca_pem: None,
             tls_domain: None,
             tls_client_identity: None,
+            reconnect: None,
         }
+    }
+
+    /// Opt in to automatic reconnection by attaching a
+    /// [`WorkerReconnectPolicy`]. The policy is used only by
+    /// [`WorkerGrpcRunner::run_reconnecting`]; [`WorkerGrpcRunner::connect`]
+    /// and [`WorkerGrpcRunner::run`] remain single-attempt and single-connection.
+    pub fn with_reconnect(mut self, policy: WorkerReconnectPolicy) -> Self {
+        self.reconnect = Some(policy);
+        self
+    }
+
+    /// The reconnect policy configured with [`Self::with_reconnect`], if any.
+    pub fn reconnect_policy(&self) -> Option<&WorkerReconnectPolicy> {
+        self.reconnect.as_ref()
     }
 
     /// Expected worker id. Required with "credential" authentication; optional
@@ -237,6 +420,9 @@ impl WorkerGrpcRunnerConfig {
     }
 
     fn validate(&self) -> Result<(), WorkerGrpcError> {
+        if let Some(policy) = &self.reconnect {
+            policy.validate()?;
+        }
         if self.brain_url.trim().is_empty() {
             return Err(WorkerGrpcError::InvalidConfig(
                 "brain_url must be non-empty".to_owned(),
@@ -363,6 +549,14 @@ pub trait JobResultHandler: Send {
     fn on_process_exit(&mut self, exit: &ProcessExitInfo) -> JobOutcome;
 }
 
+/// A mutable reference to a handler is itself a handler, so one handler value
+/// can be reused across every reconnect cycle without cloning.
+impl<H: JobResultHandler + ?Sized> JobResultHandler for &mut H {
+    fn on_process_exit(&mut self, exit: &ProcessExitInfo) -> JobOutcome {
+        (**self).on_process_exit(exit)
+    }
+}
+
 /// Default handler: exit code 0 -> `Completed` with inline JSON
 /// `{"exit_code":0,"success":true}`; any other exit -> `Failed` with code
 /// `PROCESS_EXIT_NONZERO` (or `PROCESS_TERMINATED` when no exit code exists).
@@ -422,6 +616,257 @@ pub struct WorkerRunReport {
     pub drained_cleanly: bool,
 }
 
+/// How one connected cycle of [`WorkerGrpcRunner::run_reconnecting`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerReconnectCycleEnd {
+    /// The caller's shutdown resolved while the runner was attached; the
+    /// normal cleanup/cancel-confirmation/drain path ran before returning.
+    Shutdown,
+    /// The cycle ended with an error (Brain closed the stream, transport
+    /// failure, permanent session error, ...).
+    Error,
+}
+
+/// Summary of one successful connection (one `Hello`/`RegisterAck` plus the
+/// [`WorkerGrpcRunner::run`]-equivalent loop that followed) inside
+/// [`WorkerGrpcRunner::run_reconnecting`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerReconnectCycle {
+    /// 1-based cycle number; cycle 1 is the first successful connection.
+    pub cycle: u32,
+    /// Worker id assigned by this cycle's `RegisterAck`.
+    pub worker_id: String,
+    /// True when this cycle authenticated with the retained credential
+    /// (issued by an earlier pairing or pre-provisioned in the config). Cycle 1
+    /// is never a reuse.
+    pub credential_reused: bool,
+    /// Local shutdown or error; see [`WorkerReconnectCycleEnd`].
+    pub end: WorkerReconnectCycleEnd,
+    pub jobs_started: u32,
+    pub jobs_completed: u32,
+    pub jobs_failed: u32,
+    pub cancellations_confirmed: u32,
+    pub cleanup_unconfirmed: bool,
+    pub drained_cleanly: bool,
+}
+
+/// Summary of [`WorkerGrpcRunner::run_reconnecting`] across all connection
+/// cycles. Credentials and pairing codes are never included (only whether a
+/// credential was issued or reused); error details live in
+/// [`WorkerReconnectError`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerReconnectReport {
+    /// Worker id assigned by the first successful `RegisterAck`, if any.
+    pub worker_id: Option<String>,
+    /// True when the first cycle's credential was minted by a pairing-code
+    /// exchange (false for a pre-provisioned credential or no connection).
+    pub credential_issued: bool,
+    /// Connect attempts started by the loop (including one interrupted by
+    /// local shutdown before it resolved).
+    pub connection_attempts: u32,
+    /// Connect attempts that returned an error.
+    pub failed_connect_attempts: u32,
+    /// Connect attempts that reached `RegisterAck` and entered a run cycle.
+    pub connected_cycles: u32,
+    /// Connect attempts after the very first attempt: initial retries while no
+    /// connection has succeeded yet, plus all attempts after a cycle ended.
+    /// A final successful reconnect is included.
+    pub reconnect_attempts: u32,
+    /// Successful cycles after the first that authenticated with the retained
+    /// credential. Cycle 1 (even with a pre-provisioned credential) is not a
+    /// reuse; the pairing code is never presented again after cycle 1.
+    pub credential_reuses: u32,
+    /// Whether the most recent successful cycle authenticated with the
+    /// retained credential.
+    pub last_credential_reused: bool,
+    /// True when the loop ended because the caller's shutdown future resolved.
+    pub shutdown_requested: bool,
+    /// Sum of `jobs_started` over every cycle (including the cycle cut short
+    /// by a Brain/transport failure).
+    pub jobs_started: u64,
+    /// Sum of `jobs_completed` over every cycle.
+    pub jobs_completed: u64,
+    /// Sum of `jobs_failed` over every cycle.
+    pub jobs_failed: u64,
+    /// Sum of `cancellations_confirmed` over every cycle.
+    pub cancellations_confirmed: u64,
+    /// Sum of `heartbeats_sent` over every cycle.
+    pub heartbeats_sent: u64,
+    /// Sum of `config_acks_sent` over every cycle.
+    pub config_acks_sent: u64,
+    /// True when any cycle reported unconfirmed cleanup.
+    pub cleanup_unconfirmed: bool,
+    /// Per-cycle summaries in connection order; `cycles.len()` equals
+    /// `connected_cycles`.
+    pub cycles: Vec<WorkerReconnectCycle>,
+}
+
+impl WorkerReconnectReport {
+    fn new() -> Self {
+        Self {
+            worker_id: None,
+            credential_issued: false,
+            connection_attempts: 0,
+            failed_connect_attempts: 0,
+            connected_cycles: 0,
+            reconnect_attempts: 0,
+            credential_reuses: 0,
+            last_credential_reused: false,
+            shutdown_requested: false,
+            jobs_started: 0,
+            jobs_completed: 0,
+            jobs_failed: 0,
+            cancellations_confirmed: 0,
+            heartbeats_sent: 0,
+            config_acks_sent: 0,
+            cleanup_unconfirmed: false,
+            cycles: Vec::new(),
+        }
+    }
+
+    fn absorb(&mut self, cycle: &WorkerReconnectCycle) {
+        self.jobs_started = self
+            .jobs_started
+            .saturating_add(u64::from(cycle.jobs_started));
+        self.jobs_completed = self
+            .jobs_completed
+            .saturating_add(u64::from(cycle.jobs_completed));
+        self.jobs_failed = self
+            .jobs_failed
+            .saturating_add(u64::from(cycle.jobs_failed));
+        self.cancellations_confirmed = self
+            .cancellations_confirmed
+            .saturating_add(u64::from(cycle.cancellations_confirmed));
+        self.cleanup_unconfirmed |= cycle.cleanup_unconfirmed;
+    }
+}
+
+/// Why [`WorkerGrpcRunner::run_reconnecting`] returned without a report in
+/// `Ok`.
+#[derive(Debug)]
+pub enum WorkerReconnectError {
+    /// Configuration or policy validation failed before any connection was
+    /// attempted.
+    Config(WorkerGrpcError),
+    /// The reconnect loop stopped on an error. `report` has the attempts,
+    /// cycles and job totals observed so far; `exhausted` is true when the
+    /// policy's `max_attempts` bound on consecutive failed connects was hit.
+    Stopped {
+        report: WorkerReconnectReport,
+        error: WorkerGrpcError,
+        exhausted: bool,
+    },
+}
+
+impl WorkerReconnectError {
+    /// The error that stopped the loop (or the configuration error).
+    pub fn error(&self) -> &WorkerGrpcError {
+        match self {
+            Self::Config(error) => error,
+            Self::Stopped { error, .. } => error,
+        }
+    }
+
+    /// The partial report when the loop stopped on an error; `None` for a
+    /// configuration error (nothing was attempted).
+    pub fn report(&self) -> Option<&WorkerReconnectReport> {
+        match self {
+            Self::Config(_) => None,
+            Self::Stopped { report, .. } => Some(report),
+        }
+    }
+
+    /// True when `max_attempts` consecutive failed connects were reached.
+    pub fn exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::Stopped {
+                exhausted: true,
+                ..
+            }
+        )
+    }
+
+    /// Consume the error, returning its partial report and underlying cause.
+    pub fn into_report_and_error(self) -> Option<(WorkerReconnectReport, WorkerGrpcError, bool)> {
+        match self {
+            Self::Config(_) => None,
+            Self::Stopped {
+                report,
+                error,
+                exhausted,
+            } => Some((report, error, exhausted)),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkerReconnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(error) => write!(f, "invalid reconnect configuration: {error}"),
+            Self::Stopped {
+                exhausted: true,
+                error,
+                report,
+            } => write!(
+                f,
+                "worker reconnect loop exhausted max_attempts after {} failed connect attempt(s): {error}",
+                report.failed_connect_attempts
+            ),
+            Self::Stopped {
+                exhausted: false,
+                error,
+                ..
+            } => write!(f, "worker reconnect loop stopped: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for WorkerReconnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Config(error) => error,
+            Self::Stopped { error, .. } => error,
+        })
+    }
+}
+
+/// Whether a `connect` or `run` error is transient for the reconnect loop.
+///
+/// Retryable: transport errors, a closed stream, handshake timeouts, gRPC
+/// statuses `Unavailable`, `Cancelled`, `DeadlineExceeded`, `Aborted`,
+/// `Unknown`, `ResourceExhausted` and `Internal`, and the Brain rejections
+/// `SERVER_SHUTTING_DOWN` (graceful Brain stop) and `ALREADY_CONNECTED`
+/// (the Brain has not noticed the previous stream died yet).
+///
+/// Everything else is permanent: authentication/credential rejections
+/// (`UNAUTHENTICATED`, `INVALID_HELLO`, `INCOMPATIBLE_PROTOCOL`,
+/// `HEARTBEAT_CONFIG_REJECTED`, ...), protocol violations, invalid config,
+/// worker-session/heartbeat/supervisor failures. Retrying those would only
+/// spin or hide a real bug.
+fn is_retryable_worker_error(error: &WorkerGrpcError) -> bool {
+    use tonic::Code;
+    match error {
+        WorkerGrpcError::Transport(_)
+        | WorkerGrpcError::StreamClosed
+        | WorkerGrpcError::HandshakeTimeout(_) => true,
+        WorkerGrpcError::Status(status) => matches!(
+            status.code(),
+            Code::Unavailable
+                | Code::Cancelled
+                | Code::DeadlineExceeded
+                | Code::Aborted
+                | Code::Unknown
+                | Code::ResourceExhausted
+                | Code::Internal
+        ),
+        WorkerGrpcError::BrainRejected { code, .. } => {
+            matches!(code.as_str(), "SERVER_SHUTTING_DOWN" | "ALREADY_CONNECTED")
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DispatchMeta {
     job_id: String,
@@ -440,6 +885,13 @@ struct RunningJob {
     worker_id: String,
     tool_name: String,
     started_at_ms: u64,
+}
+
+/// Pairing/credential state retained across reconnect attempts. Deliberately
+/// not `Debug`/`Clone` so it is never formatted into logs or reports.
+struct SavedAuth {
+    worker_id: String,
+    credential: String,
 }
 
 /// Wrapper that lets `OsProcessSupervisor` be moved into a spawned async task.
@@ -718,10 +1170,30 @@ impl WorkerGrpcRunner {
     /// process is terminated and confirmed, the outbound stream is half-closed
     /// and the Brain is given a bounded moment to end its half.
     pub async fn run<H, F>(
+        self,
+        handler: H,
+        shutdown: F,
+    ) -> Result<WorkerRunReport, WorkerGrpcError>
+    where
+        H: JobResultHandler,
+        F: Future<Output = ()> + Send,
+    {
+        let (report, outcome) = self.run_with_report(handler, shutdown).await;
+        match outcome {
+            Ok(WorkerRunExit::Shutdown) => Ok(report),
+            Ok(WorkerRunExit::ServerClosed) => Err(WorkerGrpcError::StreamClosed),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Drive the connection, returning the report even when the cycle ended by
+    /// an error (the reconnect loop aggregates job counters from every cycle,
+    /// including ones cut short by a Brain shutdown or transport failure).
+    async fn run_with_report<H, F>(
         mut self,
         mut handler: H,
         shutdown: F,
-    ) -> Result<WorkerRunReport, WorkerGrpcError>
+    ) -> (WorkerRunReport, Result<WorkerRunExit, WorkerGrpcError>)
     where
         H: JobResultHandler,
         F: Future<Output = ()> + Send,
@@ -878,22 +1350,374 @@ impl WorkerGrpcRunner {
         )
         .await;
         report.drained_cleanly = matches!(drain, Ok(Ok(None)));
-        match loop_result {
+        let outcome = match loop_result {
             Ok(exit) => {
                 report.exit = exit;
                 if exit == WorkerRunExit::ServerClosed {
-                    if let Some(error) = self.pending_brain_error.take() {
-                        return Err(WorkerGrpcError::BrainRejected {
+                    Err(self
+                        .pending_brain_error
+                        .take()
+                        .map(|error| WorkerGrpcError::BrainRejected {
                             code: error.code,
                             message: error.message,
-                        });
-                    }
-                    return Err(WorkerGrpcError::StreamClosed);
+                        })
+                        .unwrap_or(WorkerGrpcError::StreamClosed))
+                } else {
+                    Ok(exit)
                 }
-                Ok(report)
             }
             Err(error) => Err(error),
+        };
+        (report, outcome)
+    }
+
+    /// Run the Worker against the Brain with automatic reconnection.
+    ///
+    /// This is the opt-in reconnect entry point. `config` must carry
+    /// [`WorkerGrpcRunnerConfig::with_reconnect`]; the existing
+    /// [`Self::connect`] + [`Self::run`] API stays single-connection and is
+    /// not affected by the policy.
+    ///
+    /// # Semantics
+    ///
+    /// * **First connection.** The first connect attempt uses the configured
+    ///   `pairing_code` or `credential` verbatim. If it fails with a retryable
+    ///   error (Brain not started yet, connection refused, handshake timeout,
+    ///   `ALREADY_CONNECTED`, `SERVER_SHUTTING_DOWN`, ...) the loop sleeps
+    ///   `initial_backoff` and retries the same auth; it never busy-loops.
+    ///   Non-retryable failures (for example `UNAUTHENTICATED`) stop
+    ///   immediately with [`WorkerReconnectError::Stopped`].
+    /// * **Credential reuse.** As soon as one `Hello` -> `RegisterAck` succeeds
+    ///   with a pairing code, the issued credential and assigned worker id are
+    ///   retained. Every later connect attempt authenticates with that
+    ///   credential and worker id; the consumed pairing code is never sent
+    ///   again. A pre-provisioned credential is likewise reused.
+    /// * **Retry classification.** Transport errors, a closed stream,
+    ///   handshake timeouts, gRPC statuses `Unavailable`, `Cancelled`,
+    ///   `DeadlineExceeded`, `Aborted`, `Unknown`, `ResourceExhausted` and
+    ///   `Internal`, and the Brain rejections `SERVER_SHUTTING_DOWN`
+    ///   (graceful Brain stop) and `ALREADY_CONNECTED` (the Brain has not yet
+    ///   noticed the old stream died) are retried. Everything else is
+    ///   permanent: auth/credential rejections (`UNAUTHENTICATED`,
+    ///   `INVALID_HELLO`, `INCOMPATIBLE_PROTOCOL`,
+    ///   `HEARTBEAT_CONFIG_REJECTED`, ...), protocol violations, invalid
+    ///   config and worker session/heartbeat/supervisor failures.
+    /// * **Backoff.** Deterministic exponential backoff without jitter. Both a
+    ///   failed connect attempt and an attached cycle that ends with a
+    ///   retryable error count as failures: the loop sleeps the current delay
+    ///   (`initial_backoff` for the first consecutive failure) before dialing
+    ///   again, and multiplies the next delay by `multiplier` (whole
+    ///   milliseconds, at least 1 ms) up to `max_backoff`. A cycle that stayed
+    ///   attached for at least `reset_after` before ending is stable: when it
+    ///   ends, the streak and delay reset (so its own error, if any, becomes
+    ///   failure 1 of a new streak). A Brain that repeatedly accepts the Worker
+    ///   and quickly drops it is therefore still backed off and counted, never
+    ///   a hot loop. `max_attempts = Some(n)` stops with
+    ///   [`WorkerReconnectError::Stopped`] and `exhausted: true` once `n`
+    ///   consecutive failures have been observed; the failure that reaches the
+    ///   bound is not followed by another sleep or attempt. `None` retries
+    ///   retryable failures forever.
+    /// * **Disconnect.** When an attached cycle ends because the Brain closed
+    ///   the stream, shut down, or the transport dropped, the runner runs its
+    ///   existing cleanup (running processes are terminated and exit-confirmed,
+    ///   never reported as completed), aggregates that cycle's counters
+    ///   (including cycles cut short by the error), and starts a fresh
+    ///   reconnect attempt sequence after the backoff delay described above.
+    ///   Every cycle gets a fresh
+    ///   `WorkerSession` (as in [`Self::connect`]); only the Brain's durable
+    ///   state decides what may be dispatched after the reconnect. An attempt
+    ///   the Brain already considers Running is recovered as `Unknown` and is
+    ///   never re-dispatched automatically.
+    /// * **Local shutdown.** The caller's `shutdown` future is observed while
+    ///   connecting, while sleeping in backoff, and while attached. When it
+    ///   resolves: a pending connect is dropped, a backoff sleep wakes
+    ///   immediately, and an attached cycle performs the same cleanup/drain as
+    ///   [`Self::run`] before returning. The function then returns
+    ///   `Ok(report)` with `shutdown_requested == true` and starts no further
+    ///   attempts. A connect interrupted by shutdown was still counted in
+    ///   `connection_attempts` / `reconnect_attempts` but is neither a
+    ///   success nor a failure.
+    /// * **Job handler.** The same `handler` value is reused across every
+    ///   cycle.
+    ///
+    /// # Limitations
+    ///
+    /// No jitter, no DNS refresh or address discovery, no multi-Brain failover
+    /// or HA: every attempt dials the same configured `brain_url`. A pairing
+    /// code is single-use: if a `Hello`/`RegisterAck` exchange consumes it but
+    /// the response is lost (e.g. a `RegisterAck` timeout, or local shutdown
+    /// right after `Hello`), no credential was learned and the next attempt
+    /// with the pairing code is rejected as `UNAUTHENTICATED`, which stops the
+    /// loop with an error; re-pair out of band to recover. The runner never
+    /// logs credentials or pairing codes.
+    // The error intentionally carries the partial `WorkerReconnectReport` for
+    // observability on a permanent failure or an exhausted attempt bound.
+    #[allow(clippy::result_large_err)]
+    pub async fn run_reconnecting<H, F>(
+        config: WorkerGrpcRunnerConfig,
+        mut handler: H,
+        shutdown: F,
+    ) -> Result<WorkerReconnectReport, WorkerReconnectError>
+    where
+        H: JobResultHandler,
+        F: Future<Output = ()> + Send,
+    {
+        let policy = config.reconnect.clone().ok_or_else(|| {
+            WorkerReconnectError::Config(WorkerGrpcError::InvalidConfig(
+                "WorkerGrpcRunner::run_reconnecting requires WorkerGrpcRunnerConfig::with_reconnect(policy)".to_owned(),
+            ))
+        })?;
+        config.validate().map_err(WorkerReconnectError::Config)?;
+        policy.validate().map_err(WorkerReconnectError::Config)?;
+
+        let mut report = WorkerReconnectReport::new();
+        // The credential this loop may authenticate with. A pre-provisioned
+        // credential is known before the first attempt; a pairing credential
+        // is learned from the first successful RegisterAck.
+        let mut saved_auth: Option<SavedAuth> = match &config.auth {
+            Some(WorkerAuth::Credential(credential)) => Some(SavedAuth {
+                worker_id: config.worker_id.clone().unwrap_or_default(),
+                credential: credential.clone(),
+            }),
+            _ => None,
+        };
+        // Every attempt uses `attempt_config`. After the first successful
+        // connection this is rebuilt from `saved_auth` only, so a consumed
+        // pairing code can never be replayed, even on retry paths.
+        let mut attempt_config = config.clone();
+        let mut backoff = policy.initial_backoff;
+        let mut consecutive_failures: u32 = 0;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let shutdown_driver = async move {
+            shutdown.await;
+            let _ = cancel_tx.send(true);
+        };
+        tokio::pin!(shutdown_driver);
+        let mut shutdown_seen = false;
+        loop {
+            if shutdown_seen {
+                break;
+            }
+            let attempt_uses_saved = saved_auth.is_some()
+                && matches!(attempt_config.auth, Some(WorkerAuth::Credential(_)));
+            if report.connection_attempts > 0 {
+                report.reconnect_attempts = report.reconnect_attempts.saturating_add(1);
+            }
+            report.connection_attempts = report.connection_attempts.saturating_add(1);
+            // --- Connect (one attempt, cancellable by local shutdown) ---
+            let connect_result = {
+                let connecting = Self::connect(attempt_config.clone());
+                tokio::pin!(connecting);
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_driver, if !shutdown_seen => {
+                        shutdown_seen = true;
+                        None
+                    }
+                    result = &mut connecting => Some(result),
+                }
+            };
+            let Some(connect_result) = connect_result else {
+                break;
+            };
+            let runner = match connect_result {
+                Ok(runner) => runner,
+                Err(error) => {
+                    report.failed_connect_attempts =
+                        report.failed_connect_attempts.saturating_add(1);
+                    if !is_retryable_worker_error(&error) {
+                        return Err(WorkerReconnectError::Stopped {
+                            report,
+                            error,
+                            exhausted: false,
+                        });
+                    }
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if policy
+                        .max_attempts
+                        .is_some_and(|max| consecutive_failures >= max)
+                    {
+                        return Err(WorkerReconnectError::Stopped {
+                            report,
+                            error,
+                            exhausted: true,
+                        });
+                    }
+                    // Backoff sleep, interruptible by local shutdown.
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown_driver, if !shutdown_seen => {
+                            shutdown_seen = true;
+                        }
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    if shutdown_seen {
+                        break;
+                    }
+                    backoff = policy.next_backoff(backoff);
+                    continue;
+                }
+            };
+
+            // --- Connected: retain credential, update report ---
+            // The failure streak and backoff are reset only once this cycle
+            // has stayed attached for `reset_after`; see the retry accounting
+            // after the cycle ends.
+            let attached_at = tokio::time::Instant::now();
+            let worker_id = runner.worker_id().to_owned();
+            let credential_issued = runner.credential_was_issued();
+            if report.connected_cycles == 0 {
+                report.worker_id = Some(worker_id.clone());
+                report.credential_issued = credential_issued;
+            }
+            if let Some(credential) = runner.credential() {
+                saved_auth = Some(SavedAuth {
+                    worker_id: worker_id.clone(),
+                    credential: credential.to_owned(),
+                });
+            }
+            let credential_reused =
+                report.connected_cycles > 0 && attempt_uses_saved && saved_auth.is_some();
+            if credential_reused {
+                report.credential_reuses = report.credential_reuses.saturating_add(1);
+            }
+            report.last_credential_reused = credential_reused;
+            report.connected_cycles = report.connected_cycles.saturating_add(1);
+            let cycle_no = report.connected_cycles;
+
+            // From now on every future attempt uses the retained credential.
+            // Never keep a pairing code for any retry after this point.
+            match saved_auth.as_ref() {
+                Some(saved) => {
+                    attempt_config.auth = Some(WorkerAuth::Credential(saved.credential.clone()));
+                    attempt_config.worker_id = Some(saved.worker_id.clone());
+                }
+                None => {
+                    // Defensive: a conforming Brain always issues a credential
+                    // for pairing auth. Without one the loop cannot reconnect
+                    // without replaying a consumed single-use pairing code.
+                    if matches!(attempt_config.auth, Some(WorkerAuth::PairingCode(_))) {
+                        let error = WorkerGrpcError::Protocol(
+                            "pairing succeeded but the Brain issued no credential; refusing to replay a single-use pairing code on reconnect".to_owned(),
+                        );
+                        return Err(WorkerReconnectError::Stopped {
+                            report,
+                            error,
+                            exhausted: false,
+                        });
+                    }
+                }
+            }
+
+            // --- Attached run; shutdown is relayed through the watch channel ---
+            let mut cycle_cancel_rx = cancel_rx.clone();
+            let cycle_shutdown = async move {
+                if *cycle_cancel_rx.borrow() {
+                    return;
+                }
+                let _ = cycle_cancel_rx.changed().await;
+            };
+            let cycle_future = runner.run_with_report(&mut handler, cycle_shutdown);
+            tokio::pin!(cycle_future);
+            let (cycle_report, cycle_result) = loop {
+                if shutdown_seen {
+                    break cycle_future.await;
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut cycle_future => break result,
+                    _ = &mut shutdown_driver => {
+                        shutdown_seen = true;
+                    }
+                }
+            };
+
+            let cycle_end = if matches!(cycle_result, Ok(WorkerRunExit::Shutdown)) {
+                WorkerReconnectCycleEnd::Shutdown
+            } else {
+                WorkerReconnectCycleEnd::Error
+            };
+            // Aggregate every counter, including cycles that ended by error.
+            let cycle = WorkerReconnectCycle {
+                cycle: cycle_no,
+                worker_id,
+                credential_reused,
+                end: cycle_end,
+                jobs_started: cycle_report.jobs_started,
+                jobs_completed: cycle_report.jobs_completed,
+                jobs_failed: cycle_report.jobs_failed,
+                cancellations_confirmed: cycle_report.cancellations_confirmed,
+                cleanup_unconfirmed: cycle_report.cleanup_unconfirmed,
+                drained_cleanly: cycle_report.drained_cleanly,
+            };
+            report.absorb(&cycle);
+            report.heartbeats_sent = report
+                .heartbeats_sent
+                .saturating_add(u64::from(cycle_report.heartbeats_sent));
+            report.config_acks_sent = report
+                .config_acks_sent
+                .saturating_add(u64::from(cycle_report.config_acks_sent));
+            report.cycles.push(cycle);
+
+            if shutdown_seen || matches!(cycle_result, Ok(WorkerRunExit::Shutdown)) {
+                // Local shutdown was observed. The cycle already ran the full
+                // cleanup/drain path; never start another connection.
+                break;
+            }
+            // A cycle that stayed attached long enough is a stable connection:
+            // it resets the streak/backoff before its own ending is accounted,
+            // so a retryable error after a stable cycle starts a new streak at
+            // 1 and sleeps `initial_backoff`. A short-lived cycle (accepted
+            // then quickly dropped by the Brain) does not reset anything.
+            if attached_at.elapsed() >= policy.reset_after {
+                consecutive_failures = 0;
+                backoff = policy.initial_backoff;
+            }
+            let error = match cycle_result {
+                // `run_with_report` reports ServerClosed as Err; defensive.
+                Ok(WorkerRunExit::ServerClosed) => WorkerGrpcError::StreamClosed,
+                // Already handled by the shutdown break above.
+                Ok(WorkerRunExit::Shutdown) => break,
+                Err(error) => error,
+            };
+            if !is_retryable_worker_error(&error) {
+                return Err(WorkerReconnectError::Stopped {
+                    report,
+                    error,
+                    exhausted: false,
+                });
+            }
+            // A retryable attached-cycle failure enters the same bounded
+            // exponential backoff and consecutive-failure accounting as a
+            // failed connect attempt. Without this, a Brain that accepts and
+            // immediately drops the Worker would spin without any delay.
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            if policy
+                .max_attempts
+                .is_some_and(|max| consecutive_failures >= max)
+            {
+                return Err(WorkerReconnectError::Stopped {
+                    report,
+                    error,
+                    exhausted: true,
+                });
+            }
+            // Backoff sleep, interruptible by local shutdown.
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_driver, if !shutdown_seen => {
+                    shutdown_seen = true;
+                }
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            if shutdown_seen {
+                break;
+            }
+            backoff = policy.next_backoff(backoff);
         }
+
+        report.shutdown_requested = true;
+        Ok(report)
     }
 
     async fn send(&mut self, body: pb::worker_message::Body) -> bool {
@@ -1183,5 +2007,233 @@ fn describe_brain_message(message: &pb::BrainMessage) -> &'static str {
         Some(pb::brain_message::Body::ArtifactUploadAborted(_)) => "ArtifactUploadAborted",
         Some(pb::brain_message::Body::Error(_)) => "Error",
         None => "<empty BrainMessage>",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::Code;
+
+    fn rejected(code: &str) -> WorkerGrpcError {
+        WorkerGrpcError::BrainRejected {
+            code: code.to_owned(),
+            message: "test rejection".to_owned(),
+        }
+    }
+
+    #[test]
+    fn reconnect_policy_defaults_and_backoff_are_deterministic() {
+        let policy = WorkerReconnectPolicy::default();
+        assert_eq!(policy.initial_backoff(), Duration::from_millis(250));
+        assert_eq!(policy.max_backoff(), Duration::from_millis(10_000));
+        assert_eq!(policy.multiplier(), 2.0);
+        assert_eq!(policy.max_attempts(), None);
+        assert_eq!(policy.reset_after(), Duration::from_secs(30));
+        assert!(policy.validate().is_ok());
+
+        // No jitter: doubling from 250 ms caps at 10 s.
+        let mut delay = policy.initial_backoff();
+        for want_ms in [250u64, 500, 1_000, 2_000, 4_000, 8_000, 10_000, 10_000] {
+            assert_eq!(delay, Duration::from_millis(want_ms));
+            delay = policy.next_backoff(delay);
+        }
+        assert_eq!(
+            policy.next_backoff(Duration::from_millis(250)),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn reconnect_policy_builders_and_validation() {
+        let policy = WorkerReconnectPolicy::default()
+            .with_initial_backoff(Duration::from_millis(20))
+            .with_max_backoff(Duration::from_millis(80))
+            .with_multiplier(1.5)
+            .with_max_attempts(5)
+            .with_reset_after(Duration::from_millis(50));
+        assert_eq!(policy.initial_backoff(), Duration::from_millis(20));
+        assert_eq!(policy.max_backoff(), Duration::from_millis(80));
+        assert_eq!(policy.multiplier(), 1.5);
+        assert_eq!(policy.max_attempts(), Some(5));
+        assert_eq!(policy.reset_after(), Duration::from_millis(50));
+        assert!(policy.validate().is_ok());
+        assert_eq!(
+            policy.next_backoff(Duration::from_millis(20)),
+            Duration::from_millis(30)
+        );
+        assert_eq!(
+            policy.next_backoff(Duration::from_millis(30)),
+            Duration::from_millis(45)
+        );
+        assert_eq!(
+            policy.next_backoff(Duration::from_millis(45)),
+            Duration::from_millis(67)
+        );
+        assert_eq!(
+            policy.next_backoff(Duration::from_millis(67)),
+            Duration::from_millis(80)
+        );
+        assert_eq!(policy.unlimited().max_attempts(), None);
+
+        // Raising the initial delay above the default cap also raises the cap.
+        let raised = WorkerReconnectPolicy::default().with_initial_backoff(Duration::from_secs(60));
+        assert_eq!(raised.max_backoff(), Duration::from_secs(60));
+        assert!(raised.validate().is_ok());
+
+        let invalid = [
+            (
+                WorkerReconnectPolicy::default().with_initial_backoff(Duration::ZERO),
+                "initial",
+            ),
+            (
+                WorkerReconnectPolicy::default().with_max_backoff(Duration::from_millis(1)),
+                "max",
+            ),
+            (
+                WorkerReconnectPolicy::default().with_multiplier(0.5),
+                "multiplier",
+            ),
+            (
+                WorkerReconnectPolicy::default().with_multiplier(f64::NAN),
+                "multiplier",
+            ),
+            (
+                WorkerReconnectPolicy::default().with_max_attempts(0),
+                "max_attempts",
+            ),
+        ];
+        for (policy, needle) in invalid {
+            match policy.validate() {
+                Err(WorkerGrpcError::InvalidConfig(message)) => {
+                    assert!(
+                        message.contains(needle),
+                        "{message:?} should mention {needle:?}"
+                    );
+                }
+                other => panic!("expected InvalidConfig mentioning {needle:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn reconnect_error_classification_is_conservative() {
+        // Transient connectivity/Brain-shutdown conditions are retried.
+        for error in [
+            WorkerGrpcError::StreamClosed,
+            WorkerGrpcError::HandshakeTimeout("Attach"),
+            rejected("SERVER_SHUTTING_DOWN"),
+            rejected("ALREADY_CONNECTED"),
+        ] {
+            assert!(
+                is_retryable_worker_error(&error),
+                "{error:?} should be retryable"
+            );
+        }
+        for code in [
+            Code::Unavailable,
+            Code::Cancelled,
+            Code::DeadlineExceeded,
+            Code::Aborted,
+            Code::Unknown,
+            Code::ResourceExhausted,
+            Code::Internal,
+        ] {
+            let error = WorkerGrpcError::Status(Box::new(tonic::Status::new(code, "transient")));
+            assert!(
+                is_retryable_worker_error(&error),
+                "{code:?} should be retryable"
+            );
+        }
+
+        // Authentication/protocol/config/session failures are permanent.
+        for error in [
+            rejected("UNAUTHENTICATED"),
+            rejected("INVALID_HELLO"),
+            rejected("INCOMPATIBLE_PROTOCOL"),
+            rejected("HEARTBEAT_CONFIG_REJECTED"),
+            WorkerGrpcError::Protocol("bad frame".to_owned()),
+            WorkerGrpcError::InvalidConfig("bad config".to_owned()),
+        ] {
+            assert!(
+                !is_retryable_worker_error(&error),
+                "{error:?} should be permanent"
+            );
+        }
+        for code in [
+            Code::Unauthenticated,
+            Code::PermissionDenied,
+            Code::InvalidArgument,
+            Code::Unimplemented,
+            Code::FailedPrecondition,
+            Code::NotFound,
+        ] {
+            let error = WorkerGrpcError::Status(Box::new(tonic::Status::new(code, "permanent")));
+            assert!(
+                !is_retryable_worker_error(&error),
+                "{code:?} should be permanent"
+            );
+        }
+    }
+
+    #[test]
+    fn reconnect_report_aggregates_cycle_and_job_totals() {
+        let mut report = WorkerReconnectReport::new();
+        let first = WorkerReconnectCycle {
+            cycle: 1,
+            worker_id: "worker-a".to_owned(),
+            credential_reused: false,
+            end: WorkerReconnectCycleEnd::Error,
+            jobs_started: 1,
+            jobs_completed: 1,
+            jobs_failed: 0,
+            cancellations_confirmed: 1,
+            cleanup_unconfirmed: false,
+            drained_cleanly: true,
+        };
+        let mut second = first.clone();
+        second.cycle = 2;
+        second.credential_reused = true;
+        second.end = WorkerReconnectCycleEnd::Shutdown;
+        second.jobs_started = 2;
+        second.jobs_completed = 1;
+        second.jobs_failed = 1;
+        second.cleanup_unconfirmed = true;
+        report.absorb(&first);
+        report.absorb(&second);
+        assert_eq!(report.jobs_started, 3);
+        assert_eq!(report.jobs_completed, 2);
+        assert_eq!(report.jobs_failed, 1);
+        assert_eq!(report.cancellations_confirmed, 2);
+        assert!(report.cleanup_unconfirmed);
+    }
+
+    #[tokio::test]
+    async fn run_reconnecting_requires_an_explicit_reconnect_policy() {
+        let config = WorkerGrpcRunnerConfig::new("http://127.0.0.1:1", "instance-no-policy")
+            .with_worker_id("worker-no-policy")
+            .with_credential("credential-not-used");
+        let error = match WorkerGrpcRunner::run_reconnecting(
+            config,
+            ExitStatusHandler,
+            std::future::pending::<()>(),
+        )
+        .await
+        {
+            Ok(report) => panic!("missing policy must be rejected, got {report:?}"),
+            Err(error) => error,
+        };
+        match &error {
+            WorkerReconnectError::Config(WorkerGrpcError::InvalidConfig(message)) => {
+                assert!(
+                    message.contains("with_reconnect"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected Config(InvalidConfig), got {other:?}"),
+        }
+        assert!(error.report().is_none());
+        assert!(!error.exhausted());
+        assert!(error.into_report_and_error().is_none());
     }
 }

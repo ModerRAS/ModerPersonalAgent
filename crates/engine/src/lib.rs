@@ -9,6 +9,7 @@ pub mod actor;
 pub mod engine;
 pub mod error;
 pub mod maintenance;
+pub mod maintenance_lease;
 pub mod model;
 pub mod objects;
 pub mod runtime;
@@ -25,6 +26,7 @@ pub use maintenance::{
     BackupReport, GcObject, GcOptions, GcReport, RestoreReport, BACKUP_FORMAT_VERSION,
     BACKUP_MANIFEST_NAME, OBJECT_GRAPH_SCHEMA,
 };
+pub use maintenance_lease::{LeaseMode, MaintenanceLease};
 pub use model::*;
 pub use objects::{ObjectRef, ObjectStore};
 pub use runtime::{

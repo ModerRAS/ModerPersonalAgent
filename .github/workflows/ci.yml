@@ -28,6 +28,11 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # 托管 runner 是全新的 Cargo 缓存；后面的 fmt/clippy/test 都刻意使用
+      # --offline 防止构建阶段临时联网。先按锁文件一次性取齐所有依赖。
+      - name: 预取 Cargo 依赖（按 Cargo.lock）
+        run: cargo fetch --locked
+
       - name: 安装 protoc（Linux）
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler

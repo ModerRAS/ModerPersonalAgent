@@ -16,7 +16,13 @@
 //!   `axum::Router` with JSON DTOs, a consistent
 //!   `{"error":{"code","message"}}` envelope, and SSE carrying committed
 //!   state plus ephemeral in-flight model deltas (`SseConfig` sets
-//!   poll/keepalive intervals; see [`events`]).
+//!   poll/keepalive intervals; see [`events`]). Every matched `/v2/*` route
+//!   passes the auth middleware in [`auth`] before its handler or SSE body
+//!   runs.
+//! - [`V2SessionAuthConfig`] / [`V2Service::with_session_auth`] — optional
+//!   V1-comparable single-operator password login with HttpOnly session
+//!   cookies, CSRF for cookie-authenticated mutations, SHA-256-hashed durable
+//!   SQLite sessions and a bounded failed-login window (see [`auth`]).
 //! - [`run_from_env`] / [`serve_from_env`] — public async entry points that read
 //!   `PA_V2_*`, validate bind/auth policy, bind, serve and stop on Ctrl-C.
 //! - [`build_provider`] / [`build_provider_with_env`] — real pi-ai provider
@@ -27,6 +33,9 @@
 //! | Method | Path | Purpose |
 //! | --- | --- | --- |
 //! | GET | `/healthz` | runtime `v2`, database probe (`SELECT 1`), version |
+//! | POST | `/v2/session` | public login `{password}` -> `{operator, csrf_token, expires_at}` + `pa_session`/`pa_csrf` cookies |
+//! | GET | `/v2/session` | authenticated session/operator info (401 without credentials) |
+//! | DELETE | `/v2/session` | cookie session + `X-CSRF-Token` -> revoke and clear cookies |
 //! | POST | `/v2/agents` | `{name}` -> 201 AgentDto |
 //! | POST | `/v2/threads` | `{owner_agent_id, purpose?}` -> 201 ThreadDto |
 //! | GET | `/v2/threads?owner_agent_id=...` | ThreadListDto |
@@ -58,19 +67,60 @@
 //! replays deltas; only committed messages after the cursor and the current run
 //! snapshot are replayed.
 //!
-//! Not implemented in this round: durable or replayable token-delta streaming,
-//! resumable delta cursors, WebSocket transport, API-key/session/CSRF
-//! management, rate limits, per-user authorization, or integration with the V1
-//! auth/session middleware (the only auth here is the optional static bearer
-//! token configured through `PA_V2_API_TOKEN`, unchanged by delta streaming).
+//! ## Authentication modes
+//!
+//! - No `PA_V2_API_TOKEN` and no session auth: open mode. This is the
+//!   existing loopback development behaviour; `/v2/session` GET reports
+//!   `auth_required:false`, `auth_mode:"none"`, `operator:"local-operator"`.
+//! - Static bearer only (unchanged): every protected route requires
+//!   `Authorization: Bearer <PA_V2_API_TOKEN>`; `/healthz` stays open.
+//! - Session auth only: a valid `pa_session` cookie is required. `POST
+//!   /v2/session` is the only public v2 route. Cookie-authenticated unsafe
+//!   methods (anything other than GET/HEAD/OPTIONS, so every POST/DELETE
+//!   including cancel and approval decisions) also require `X-CSRF-Token`.
+//! - Both configured: either a valid static bearer token (no CSRF needed) or
+//!   a valid session cookie (CSRF on unsafe methods) is accepted. An explicit
+//!   `Authorization` header always selects strict bearer auth and never falls
+//!   back to a cookie; send no Authorization header to use cookies.
+//! - A non-loopback bind requires at least one auth method.
+//!
+//! Sessions store only SHA-256 hashes of the session token and CSRF token in
+//! `v2_operator_sessions` (created lazily with `CREATE TABLE IF NOT EXISTS`
+//! in the V2 SQLite database). Expiry and revocation are checked on every
+//! request; expired rows are deleted opportunistically on login. The failed-
+//! login window (8 failures per 60 seconds) is process-global and in-memory,
+//! so it resets on restart. This is single-operator auth: no RBAC, no
+//! multi-user accounts, no MFA/OIDC, no API-key management, and no TLS
+//! termination in-process. See [`auth`] and the crate README for the exact
+//! cookie, CSRF, error and rate-limit contract.
+//!
+//! Not implemented: durable or replayable token-delta streaming, resumable
+//! delta cursors, WebSocket transport, multi-user RBAC, MFA/OIDC, and Web UI
+//! login cutover.
 //!
 //! ## Required environment (binary / [`run_from_env`])
 //!
 //! - `PA_V2_DATA_DIR` (required): clean V2 data directory.
 //! - `PA_V2_BIND` (default `127.0.0.1:8080`). Binding a non-loopback address
-//!   without `PA_V2_API_TOKEN` is refused.
+//!   without `PA_V2_API_TOKEN` or `PA_V2_AUTH_PASSWORD` is refused.
 //! - `PA_V2_API_TOKEN` (optional): static bearer token for every `/v2/*` route;
 //!   `/healthz` stays open.
+//! - `PA_V2_AUTH_PASSWORD` (optional): setting it enables single-operator
+//!   session login. Raw value, at least 8 characters and at most 1024 bytes;
+//!   an empty or whitespace-only value fails startup. Never logged or stored.
+//! - `PA_V2_AUTH_OPERATOR` (optional, default `operator`): trimmed non-empty
+//!   operator display name, at most 64 characters.
+//! - `PA_V2_AUTH_SESSION_TTL_SECS` (optional, default `43200` = 12h): integer
+//!   session lifetime from 1 to 31536000 seconds.
+//! - `PA_V2_AUTH_COOKIE_SECURE` (optional bool): adds `Secure` to both auth
+//!   cookies. Default: `true` when `PA_V2_BIND` is non-loopback, `false` on
+//!   loopback. Explicit `false` on a non-loopback bind is the required opt-in
+//!   for plaintext cookies and logs a startup warning; otherwise non-loopback
+//!   insecure cookies are refused.
+//! - [`V2ServerConfig::from_env_with`], [`V2Config::from_env_with`] and
+//!   [`ProviderSettings::from_env_with`] accept an injected
+//!   [`personal_agent_pi_ai::EnvSource`] for tests without touching the
+//!   process environment.
 //! - `PA_V2_SYSTEM_PROMPT` (optional): driver system prompt override.
 //! - Model: `PA_V2_MODEL=provider/model` resolved against the bundled pi-ai
 //!   preset catalog, or `PA_V2_MODEL=<id>` + `PA_V2_BASE_URL=<url>` (+ optional
@@ -80,6 +130,7 @@
 //!   variable named by `PA_V2_API_KEY_ENV` (custom providers default to
 //!   `PA_V2_API_KEY`). A missing/empty key fails startup with a clear message.
 
+pub mod auth;
 pub mod dto;
 pub mod error;
 pub mod events;
@@ -87,6 +138,10 @@ pub mod http;
 pub mod provider;
 pub mod service;
 
+pub use auth::{
+    system_clock, LoginRequest, LoginResponse, LogoutResponse, SessionClock, SessionResponse,
+    V2SessionAuthConfig,
+};
 pub use dto::*;
 pub use error::ApiError;
 pub use events::SseConfig;

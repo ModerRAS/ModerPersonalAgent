@@ -30,20 +30,33 @@
 //!   real `OsProcessSupervisor`. Optional server TLS/mTLS and client CA/hostname
 //!   verification are configured explicitly; plaintext remains the loopback
 //!   default, and certificate PEMs are not loaded/rotated from files by this crate.
+//!   Worker reconnection is opt-in: [`grpc::WorkerGrpcRunner::run_reconnecting`]
+//!   (enabled with [`grpc::WorkerGrpcRunnerConfig::with_reconnect`] and a
+//!   [`grpc::WorkerReconnectPolicy`]) retries retryable connect and
+//!   attached-cycle failures on the same `brain_url` with deterministic capped
+//!   exponential backoff (no jitter). After the first pairing it reconnects only
+//!   with the retained credential and never replays the consumed single-use
+//!   pairing code; local shutdown cancels a pending connect, a backoff sleep or an
+//!   attached cycle promptly (the attached cycle still runs its normal cleanup and
+//!   drain), and permanent rejections such as `UNAUTHENTICATED` stop with an error
+//!   instead of being retried. The existing `connect` + `run` single-connection
+//!   API and its default behavior are unchanged.
 //!
 //! ## Explicitly out of scope for this round
 //!
 //! Linux cgroup v2 isolation (the Unix path is only a process-group fallback that
 //! `setsid`/double-fork can escape), restricted job tokens/OS accounts, orphan
-//! recovery after a supervisor crash, authentication/pairing persistence,
-//! durable queues/attempt logs, retry timers, worker-side artifact upload,
-//! certificate rotation/revocation and automatic reconnects are **not implemented**.
-//! The gRPC runtime keeps its routing/registration/artifact state in memory only
-//! (lost on restart), accepts plaintext `http://` or explicitly configured
-//! TLS/`https://` endpoints and does not enforce liveness deadlines or job timeouts. The protocol state machines themselves remain deterministic,
-//! in-memory and clock-injected. Unsafe code is confined to the tightly scoped
-//! OS FFI in [`process_supervisor`] and one `Send` marker in [`grpc`] for the
-//! Win32 handle owner (each carries a `SAFETY:` comment).
+//! recovery after a supervisor crash, worker-side artifact upload, certificate
+//! rotation/revocation and TLS material persistence, pairing-code expiry/revocation
+//! or rate limiting, reconnect jitter, DNS refresh/address discovery, multi-Brain
+//! failover/HA, and job timeout/deadline enforcement are **not implemented**.
+//! Durable SQLite state is opt-in through [`grpc::BrainGrpcServer::open`]; the
+//! default in-memory runtime keeps its routing/registration/artifact state in
+//! memory only (lost on restart). The gRPC runtime accepts plaintext `http://` or
+//! explicitly configured TLS/`https://` endpoints. The protocol state machines
+//! themselves remain deterministic, in-memory and clock-injected. Unsafe code is
+//! confined to the tightly scoped OS FFI in [`process_supervisor`] and one `Send`
+//! marker in [`grpc`] for the Win32 handle owner (each carries a `SAFETY:` comment).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 

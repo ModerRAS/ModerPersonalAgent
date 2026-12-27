@@ -16,10 +16,13 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 > see "Optional TLS and mutual TLS" below). The default Brain is in memory; passing
 > `BrainGrpcConfig::with_state_path(...)` to `BrainGrpcServer::open` opts into a **durable SQLite
 > database** (WAL, hashed credentials, persisted artifacts, conservative crash recovery; see
-> "Durable SQLite runtime" below). Still absent: CSPRNG credentials, automatic reconnect/backoff,
-> job timeout enforcement, worker-side artifact upload, cgroup v2 isolation, restricted job account,
-> orphan recovery after a supervisor crash, certificate rotation/revocation, secret storage,
-> production TLS policy, runnable binaries or production Brain. See "gRPC runtime" below.
+> "Durable SQLite runtime" below). Opt-in Worker auto-reconnect with deterministic capped
+> exponential backoff and saved-credential reuse lives in `WorkerGrpcRunner::run_reconnecting`
+> (see "Worker automatic reconnect" below). Still absent: CSPRNG credentials, reconnect jitter,
+> DNS refresh/address discovery or Brain failover, job timeout enforcement, worker-side artifact
+> upload, cgroup v2 isolation, restricted job account, orphan recovery after a supervisor crash,
+> certificate rotation/revocation, secret storage, production TLS policy, runnable binaries or
+> production Brain. See "gRPC runtime" below.
 
 ## Layout
 
@@ -37,10 +40,11 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 | `src/grpc.rs` | Shared gRPC runtime module (`pub mod grpc`): error type, protocol constants, re-exports of the Brain service, `BrainTlsConfig` and Worker runner; private `tls` helper module. |
 | `src/grpc_brain.rs` | `BrainGrpcServer` / `BrainGrpcHandle` / `BrainGrpcConfig` / `BrainTlsConfig`: real tonic `WorkerV2` service backed by shared `BrainState` + `ArtifactUploadStore`; `new` is in-memory, `open` / `open_durable` add the optional SQLite store (`with_state_path`); plaintext by default, optional TLS and mutual TLS via `with_tls` / `with_mtls` / `with_tls_config`. |
 | `src/persistence.rs` | Private durable-store implementation behind `BrainGrpcServer::open`: SQLite WAL schema v1, snapshot per committed transition, SHA-256 credential/pairing verifiers, consumed pairing rows, finalized artifact metadata + BLOB content, append-only attempt lifecycle audit, integrity checks on open. |
-| `src/grpc_worker.rs` | `WorkerGrpcRunner` / `WorkerGrpcRunnerConfig` / `JobResultHandler`: generated tonic client + existing `WorkerSession` + real `OsProcessSupervisor`; optional TLS via `with_tls_ca_pem`, `with_tls_domain`, `with_tls_client_identity`. |
+| `src/grpc_worker.rs` | `WorkerGrpcRunner` / `WorkerGrpcRunnerConfig` / `JobResultHandler` plus `WorkerReconnectPolicy` / `WorkerReconnectReport` / `WorkerReconnectCycle` / `WorkerReconnectError`: generated tonic client + existing `WorkerSession` + real `OsProcessSupervisor`; optional TLS via `with_tls_ca_pem`, `with_tls_domain`, `with_tls_client_identity`; opt-in bounded-backoff reconnect loop in `run_reconnecting` (with 5 in-module unit tests). |
 | `src/grpc_tls.rs` | Private TLS helper module: eager PEM/domain validation (`rustls-pemfile`) and tonic `ServerTlsConfig` / `ClientTlsConfig` construction; 2 in-module unit tests. |
 | `tests/handshake_flow.rs` | Brain routing ↔ Worker session flow with the in-memory fake supervisor. |
 | `tests/grpc_e2e.rs` | 9 real plaintext TCP-loopback gRPC end-to-end tests (register, dispatch + real process result, cancel a real process, heartbeat config ACK, artifact frames, malformed/unauthenticated frames, unary RPCs). |
+| `tests/grpc_reconnect.rs` | 9 real loopback restart/cancel end-to-end tests for the opt-in reconnect loop: same-address durable Brain restart with saved-credential reuse and no pairing replay, initial retries while no Brain serves, Running-attempt restart recovering Unknown without re-dispatch, prompt local shutdown in backoff / connect / attached states, accept-then-drop backoff and max_attempts bound, permanent UNAUTHENTICATED stop, attempt exhaustion, pre-provisioned credential reuse. |
 | `tests/grpc_persistence.rs` | 7 real restart/crash-recovery end-to-end tests over temp SQLite files + loopback gRPC + real marker processes: artifact/result survival, durably queued jobs executing once after reconnect, Running and Start-sent process-kill recovery to Unknown without replay, persisted credential/fence/pairing single-use/auto-id, artifact-backed result after restart, corrupt/foreign schema rejection. Contains one ignored child-process crash fixture driven by the two process-kill tests. |
 | `tests/grpc_tls.rs` | 11 real TLS/mTLS loopback tests with an in-memory `rcgen` PKI: TLS register + echo job, IP SAN without domain override, wrong CA, wrong domain, malformed/missing TLS config (Worker + Brain), mTLS success, mTLS without client certificate, mTLS with untrusted client CA, Debug redaction. |
 | `tests/os_process_supervisor.rs` | Windows real-process integration tests (natural exit, terminate + confirm, job tree kill, env/cwd forwarding, invalid spawn, drop cleanup, session cancel confirmed by a real Job Object). |
@@ -398,11 +402,12 @@ let brain = server.handle();
   auto-worker id counter is persisted so a later pairing cannot reuse `worker-1`.
 * **Not covered:** in-progress artifact uploads are volatile (the worker retries and gets
   `UNKNOWN_UPLOAD`), TLS material/pairing expiry/revocation/rate limiting remain as before, there is
-  no cross-process lease or HA (one live Brain per database file is assumed), and `WorkerGrpcRunner`
-  still does **not** auto-reconnect or back off - tests reconnect explicitly with the saved
-  credential. Opening a corrupt file, a foreign/newer `user_version`, a version-1 database missing
-  required tables, a corrupt snapshot or an artifact failing its integrity check returns
-  `WorkerGrpcError::Persistence` without migrating or guessing.
+  no cross-process lease or HA (one live Brain per database file is assumed). `WorkerGrpcRunner`
+  keeps its single-connection `connect` + `run` API; the opt-in `run_reconnecting` loop (see
+  "Worker automatic reconnect" below) reconnects with the saved credential and never replays the
+  consumed pairing code. Opening a corrupt file, a foreign/newer `user_version`, a version-1
+  database missing required tables, a corrupt snapshot or an artifact failing its integrity check
+  returns `WorkerGrpcError::Persistence` without migrating or guessing.
 
 ### Worker
 
@@ -446,7 +451,8 @@ let task = tokio::spawn(runner.run(ExitStatusHandler, async move { let _ = shutd
   `Err(BrainRejected { code, message })` (else `Err(StreamClosed)` / `Err(Status)`). Only caller shutdown
   returns `Ok(WorkerRunReport)` after `handle_disconnect` terminates and confirms any real process tree
   (archives `Unknown`, never `Cancelled`), drops the outbound sender (half-close) and waits up to
-  `WORKER_GRPC_SHUTDOWN_DRAIN_TIMEOUT_MS` for the Brain to end its half. Report fields: `worker_id`,
+  `WORKER_GRPC_SHUTDOWN_DRAIN_TIMEOUT_MS` (3000 ms; raised from 1000 ms after loaded Windows
+  full-suite runs occasionally exceeded the old bound) for the Brain to end its half. Report fields: `worker_id`,
   `credential`, `credential_issued`, `exit`, `jobs_started`, `jobs_completed`, `jobs_failed`,
   `cancellations_confirmed`, `heartbeats_sent`, `config_acks_sent`, `cleanup_unconfirmed`,
   `drained_cleanly`.
@@ -457,6 +463,107 @@ let task = tokio::spawn(runner.run(ExitStatusHandler, async move { let _ = shutd
   across threads. `run` blocks its own task inside the supervisor's bounded `terminate_and_confirm`
   during cancel/shutdown confirmation; natural-exit polling is non-blocking.
 
+#### Worker automatic reconnect (`run_reconnecting`)
+
+The default single-connection API (`connect(config).await?` then `run(handler, shutdown)`) is
+unchanged and ignores the reconnect policy. Reconnection is **opt-in** on the config and uses an
+associated function because the very first connect may fail before a runner exists:
+
+```rust
+let policy = WorkerReconnectPolicy::default() // 250 ms -> x2 -> 10 s cap, unlimited, reset_after 30 s
+    .with_initial_backoff(Duration::from_millis(50))
+    .with_max_backoff(Duration::from_secs(2))
+    .with_multiplier(2.0)
+    .with_max_attempts(5)                 // optional; .unlimited() removes the bound
+    .with_reset_after(Duration::from_secs(30)); // attached time that makes a cycle stable
+let config = WorkerGrpcRunnerConfig::new(brain_url, instance_id)
+    .with_pairing_code(code)              // or .with_worker_id(id).with_credential(credential)
+    .with_reconnect(policy);
+let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+let loop_task = tokio::spawn(WorkerGrpcRunner::run_reconnecting(
+    config,
+    ExitStatusHandler,
+    async move { let _ = shutdown_rx.await; },
+));
+// ... later: send shutdown; the task returns Result<WorkerReconnectReport, WorkerReconnectError>.
+```
+
+* **Policy** (`WorkerReconnectPolicy: Debug + Clone + PartialEq`): `initial_backoff` (default
+  250 ms), `max_backoff` (10 s), `multiplier` (2.0), `max_attempts` (`None` = unlimited) and
+  `reset_after` (30 s), with `with_initial_backoff`, `with_max_backoff`, `with_multiplier`,
+  `with_max_attempts`, `unlimited`, `with_reset_after` and the matching getters.
+  `reconnect_policy()` reads back the policy attached with `with_reconnect`. Validation (before
+  any network I/O): initial backoff non-zero, `max_backoff >= initial_backoff`, multiplier finite
+  and >= 1.0, `max_attempts != Some(0)`; `with_initial_backoff` raises `max_backoff` when needed.
+  Backoff is deterministic (whole milliseconds, at least 1 ms, capped) with **no jitter**.
+* **Attempts and backoff.** One attempt = one `WorkerGrpcRunner::connect` (dial + `Attach` +
+  `Hello`/`RegisterAck`). Both a failed attempt and an attached cycle that ends with a retryable
+  error count as one consecutive failure: after failure `k` the loop sleeps the current delay
+  (`initial_backoff` for the first failure, then `min(max_backoff, previous * multiplier)`), with
+  the sleep interrupted by local shutdown. A cycle that stayed attached for at least `reset_after`
+  before ending is stable: when it ends, the failure streak and delay reset (so its own error, if
+  retryable, starts a new streak at 1 and sleeps `initial_backoff`). A Brain that repeatedly
+  accepts the Worker and drops it before `reset_after` therefore grows the delay and is counted;
+  there is no tight retry loop even for accept-then-drop. `max_attempts = Some(n)` returns
+  `Err(WorkerReconnectError::Stopped { report, error, exhausted: true })` after the n-th
+  consecutive failure, without another sleep or attempt. `None` retries retryable failures
+  forever; permanent errors always stop immediately.
+* **Retryable vs permanent.** Retryable: `WorkerGrpcError::Transport`, `StreamClosed`,
+  `HandshakeTimeout`, gRPC statuses `Unavailable`, `Cancelled`, `DeadlineExceeded`, `Aborted`,
+  `Unknown`, `ResourceExhausted`, `Internal`, and Brain rejections `SERVER_SHUTTING_DOWN` /
+  `ALREADY_CONNECTED`. Permanent (stop immediately with `Stopped { exhausted: false, .. }`):
+  `BrainRejected` `UNAUTHENTICATED` / `INVALID_HELLO` / `INCOMPATIBLE_PROTOCOL` /
+  `HEARTBEAT_CONFIG_REJECTED` / ..., gRPC `Unauthenticated` / `PermissionDenied` /
+  `InvalidArgument` / `Unimplemented` / `FailedPrecondition` / `NotFound`, `Protocol`,
+  `InvalidConfig`, worker-session / heartbeat / supervisor errors.
+* **Credentials.** The first attempt uses the configured pairing code or credential as-is. After
+  the first successful `Hello`/`RegisterAck` with a pairing code, the issued credential and the
+  assigned worker id are retained and **every** later attempt uses them; the single-use pairing
+  code is never sent again on any retry path (retry path configs are rebuilt from the retained
+  credential only). A pre-provisioned credential is reused the same way. No credential or pairing
+  code is logged or included in reports.
+* **Disconnect and cycles.** When an attached cycle ends with a retryable error (graceful Brain
+  shutdown, transport drop), the runner executes its normal cleanup (running processes terminated
+  and confirmed; never reported as completed), aggregates that cycle's counters, backs off and
+  dials again, creating a fresh `WorkerSession` per cycle. Each cycle is recorded as a
+  `WorkerReconnectCycle { cycle, worker_id, credential_reused, end: Shutdown | Error,
+  jobs_started, jobs_completed, jobs_failed, cancellations_confirmed, cleanup_unconfirmed,
+  drained_cleanly }`.
+* **Local shutdown.** The caller's `shutdown` future is observed while connecting, while sleeping
+  in backoff and while attached. It drops a pending connect, wakes a backoff sleep immediately and
+  lets an attached cycle run the same cleanup / half-close / bounded drain as `run`. Then
+  `run_reconnecting` returns `Ok(WorkerReconnectReport)` with `shutdown_requested == true` and
+  starts no further attempt. (Because a cancelled connect may already have sent `Hello`, see the
+  pairing limitation below.)
+* **Report** (`WorkerReconnectReport`): `worker_id: Option<String>`, `credential_issued`,
+  `connection_attempts` (attempts started), `failed_connect_attempts`, `connected_cycles`
+  (`== cycles.len()`), `reconnect_attempts` (attempts after the very first attempt, including
+  successful reconnects), `credential_reuses` (successful cycles after the first that used the
+  retained credential; cycle 1 is never counted), `last_credential_reused`, `shutdown_requested`,
+  aggregated `jobs_started` / `jobs_completed` / `jobs_failed` / `cancellations_confirmed` /
+  `heartbeats_sent` / `config_acks_sent` (`u64`, summed over every cycle including error-ended
+  ones), `cleanup_unconfirmed` (OR over cycles) and `cycles`. `connection_attempts` equals
+  `connected_cycles + failed_connect_attempts` unless the last attempt was cancelled in flight by
+  shutdown (then it is `failed + 1` with no connected cycle for it).
+* **Errors.** `run_reconnecting` returns `Result<WorkerReconnectReport, WorkerReconnectError>`
+  where `WorkerReconnectError::Config(WorkerGrpcError)` means validation failed before any
+  attempt (including a missing `with_reconnect(...)` policy), and
+  `WorkerReconnectError::Stopped { report, error, exhausted }` carries the partial report plus
+  the permanent error or the exhausted failure bound. Helpers: `error()`, `report()`,
+  `exhausted()`, `into_report_and_error()`.
+* **Trait reuse.** `JobResultHandler: Send` is unchanged; a blanket
+  `impl<H: JobResultHandler + ?Sized> JobResultHandler for &mut H` lets `run_reconnecting` reuse
+  one handler value across cycles without cloning or changing existing implementors.
+* **Limitations.** No jitter; no DNS refresh/address discovery; no multi-Brain failover or HA —
+  every attempt dials the same `brain_url`. Pairing codes are single-use: if a pairing
+  `Hello`/`RegisterAck` exchange consumes the code but the response is lost (`RegisterAck`
+  timeout, transport drop, or a local shutdown right after `Hello`), no credential was learned;
+  the next attempt with that code is rejected as `UNAUTHENTICATED` and the loop stops. Re-pair
+  out of band. Recovery is conservative: an attempt the Brain already considered started/running
+  is recovered as `Unknown`, never re-dispatched. Reconnect uses the same single live connection
+  per worker id (`ALREADY_CONNECTED` is retried with backoff). Each cycle gets a fresh in-memory
+  session; only Brain durable state decides what may dispatch after a reconnect. Job
+  timeout/deadline non-enforcement is unchanged.
 ### Optional TLS and mutual TLS
 
 TLS is opt-in and uses tonic's rustls transport (`tonic` `tls` feature); certificate and hostname/IP
@@ -534,9 +641,11 @@ derivation, persistence gaps or any other limitation below.
   deadlines are tracked but not enforced.
 * Pairing mints a deterministic domain-separated SHA-256 credential from pairing code, worker id, fence
   epoch and nonce: **not a CSPRNG**. Production needs OS randomness and hashed-at-rest credentials.
-* No job timeout/deadline enforcement (`timeout_ms`/`deadline_unix_ms` are carried but unused), no
-  automatic reconnect/backoff, no worker takeover (second live stream rejected), no worker pool or
-  auto-routing, no tool allow-list (`arguments_json` is executed as given by the supervisor).
+* No job timeout/deadline enforcement (`timeout_ms`/`deadline_unix_ms` are carried but unused).
+  Worker auto-reconnect is opt-in and deliberately small: no jitter, no DNS refresh/address
+  discovery and no Brain failover/HA (all attempts dial the same `brain_url`). No worker takeover
+  (a second live stream is rejected), no worker pool or auto-routing, no tool allow-list
+  (`arguments_json` is executed as given by the supervisor).
 * Worker-side artifact upload is not implemented; artifact frames are Brain-side only (tested with a
   raw generated client). No stdout/stderr capture or artifact-backed results from the default handler.
 * Linux was not executed here (Windows-only host): Unix code paths compile-gated only; cgroup v2 is not
@@ -628,6 +737,73 @@ process so `Child::kill` terminates it abruptly at OS level. In-progress artifac
 intentionally not persisted. The binary finished in ~2 s on this host.
 
 
+### Reconnect test evidence (`tests/grpc_reconnect.rs`, 9 tests, Windows)
+
+Run with an exclusive target/temp under `...\pa-worker-reconnect-r6-target` / `...-temp` on a real
+durable SQLite file, fixed loopback `SocketAddr`, real tonic Brain restarts on the same address and
+real harmless marker commands (`cmd.exe /D /C echo ...`, plus a long `ping` marker for the Running
+fixture). Brain restarts rebind the same address with `SO_REUSEADDR`; each test holds a permit from
+a 3-way concurrency gate to keep handshake/drain timing stable on small CI machines.
+
+1. `reconnects_with_saved_credential_after_brain_restart_on_same_address` - pairing, job 1
+   `Completed`, graceful Brain stop (worker loop stays up, 250 ms with no Brain, no job runs),
+   restart on the same address/path with the pairing code still configured (the durable store keeps
+   it consumed), worker reconnects using only the retained credential, job 2 `Completed` exactly
+   once (`before`, `after`), online shutdown. Report: `connected_cycles == 2`,
+   `credential_reuses == 1`, `last_credential_reused`, `shutdown_requested`, jobs 2/2, cycles[0]
+   `Error` with `credential_reused == false`, cycles[1] `Shutdown` with `credential_reused == true`.
+   (On this Windows host a connect to a closed loopback port stays pending for seconds; the
+   reconnect dial made while the Brain is down can therefore complete once the restarted Brain
+   accepts it, so `failed_connect_attempts` may be 0 here while `reconnect_attempts >= 1` and two
+   cycles prove the reconnect.)
+2. `retries_initial_connect_while_brain_is_down_without_busy_loop` - before any Brain exists, a
+   `RejectingListener` (tiny real TCP endpoint: accepts then closes, never speaks HTTP/2) makes
+   connect failures fast and externally countable. The loop dials repeatedly for ~350 ms with a
+   25 -> 50 -> 100 ms policy (3..=16 dials, repeated-dial span >= 55 ms: no busy loop), then the
+   real durable Brain starts on that address, the loop connects, a marker job completes exactly
+   once and shutdown returns a report with `failed_connect_attempts >= 2`, `connected_cycles == 1`,
+   `reconnect_attempts == failed_connect_attempts`.
+3. `restart_during_running_attempt_recovers_unknown_without_redispatch` - a real long-running
+   marker command is observed `Running` (marker has one `slow-start`), the Brain is stopped and
+   reopened on the same address/path (epoch + 1) while the worker loop stays alive. The attempt is
+   durable terminal `Unknown` (same attempt id, attempt_no, no queued entry); after auto-reconnect
+   the marker still has exactly one `slow-start` after 450 ms (never re-dispatched); a fresh job
+   then completes exactly once (`slow-start`, `fresh`). Report: 2 cycles, `credential_reuses == 1`,
+   `jobs_started == 2`, `jobs_completed == 1`, cycle 1 `Error` with `cleanup_unconfirmed == false`.
+4. `local_shutdown_during_backoff_is_prompt_and_stops_retrying` - policy backoff 10 s; the Brain
+   stops while attached, then local shutdown 450 ms later. Returns in < 2 s (much less than the
+   10 s sleep), `shutdown_requested`, `connection_attempts == 1`, `reconnect_attempts == 0`, cycle
+   1 ends `Error`. A restarted Brain then sees no worker come online and a queued marker job stays
+   `Queued`, marker file absent.
+5. `local_shutdown_while_connecting_is_prompt_and_does_not_retry` - a raw TCP listener accepts and
+   holds connections without speaking HTTP/2 so the connect handshake stays pending; local shutdown
+   returns in < 2 s, `connected_cycles == 0`, no cycles, `connection_attempts == failed + 1` (the
+   cancelled in-flight attempt), `reconnect_attempts == connection_attempts - 1`.
+6. `accept_then_drop_brain_is_backed_off_and_bounded_by_max_attempts` - a Brain is started on the
+   same durable file, the loop attaches, the Brain is stopped 100 ms later and restarted while the
+   loop remains; policy `initial = max = 750 ms`, multiplier 1.0, `max_attempts = 3`,
+   `reset_after = 30 s`. Attached-cycle failures are counted and backed off: the loop ends
+   `Stopped { exhausted: true }` with `failed_connect_attempts + error-ended cycles == 3`, at least
+   one `Error` cycle, total elapsed >= 1.4 s (two 750 ms sleeps) and < 10 s. No hot
+   accept-then-drop loop.
+7. `invalid_credential_stops_with_permanent_error_without_retry` - Brain has only the pairing code;
+   worker uses a wrong pre-provisioned credential with `unlimited()` retries. Stops immediately
+   (elapsed < 5 s) with `Stopped { exhausted: false }`, cause `BrainRejected UNAUTHENTICATED`,
+   `connection_attempts == 1`, `reconnect_attempts == 0`, zero cycles, Brain sees no online worker.
+8. `max_attempts_exhausts_unreachable_brain_with_bounded_backoff` - `RejectingListener` with
+   policy initial 30 ms, max 80 ms, multiplier 2.0, `max_attempts = 3`. Exactly 3 report-level
+   attempts (`failed_connect_attempts == 3`, `reconnect_attempts == 2`, zero cycles), elapsed
+   >= 70 ms (30 + 60 ms sleeps) and < 5 s, cause is a transport/status error, `exhausted == true`;
+   TCP dials stay in 3..=8 (hyper may redial once inside one attempt).
+9. `pre_provisioned_credential_is_reused_across_restart_and_online_shutdown_drains` - durable Brain
+   with `with_worker_credential` only; worker connects with that credential, Brain restarts on the
+   same address/path, the same credential reconnects without reissue and runs the second marker
+   job (`pre-before`, `pre-after`); online shutdown returns `credential_issued == false`,
+   `credential_reuses == 1`, `last_credential_reused`, 2 cycles, jobs 2/2.
+
+The same file covers the five new in-module unit tests in `grpc_worker.rs`: policy defaults and
+deterministic backoff sequence, builder/validation errors, retry-classification table, report
+aggregation, and the missing-`with_reconnect` config error.
 ## Tests and verification
 
 ```powershell
@@ -717,14 +893,14 @@ Coverage highlights (in-module `#[cfg(test)]` tests plus the integration tests n
 * Orphan cleanup after the supervisor process itself dies (startup instance lock + persisted scope
   recovery), job timeout/deadline enforcement (the supervisor only enforces the caller-supplied
   termination wait), and OS file locks (`SecureFile`).
-* Durable storage: no SQLite/DB schema, no atomic `commit_start` persistence, no recovery of
-  in-flight attempts after a crash, no durable queues or terminal history. The Brain caller owns
-  durably persisting start intent before `take_job_start` and treating crashed `StartCommitted` as
-  Unknown.
+* Durable storage beyond the single-process SQLite slice described above: no cross-process lease
+  or HA, no in-progress artifact-upload checkpointing, no TLS material persistence, and no
+  Brain-side automatic re-dispatch of `Unknown` or other terminal attempts. Worker reconnect is
+  opt-in and dials the same `brain_url` (no jitter, DNS refresh/address discovery or Brain
+  failover).
 * Real artifact transport/disk storage, resumable uploads after reconnect, expiry/GC, and quota
   accounting beyond the in-memory receiver.
-* Job deadline enforcement/timers, reconnect backoff, retry logic, automatic recovery and
-  worker-side artifact upload.
+* Job deadline enforcement/timers and worker-side artifact upload.
 * Production TLS operations: certificate rotation/reload, revocation (CRL/OCSP), secret storage/KMS,
   system root stores, configurable TLS policy and client-certificate authorization beyond mTLS.
 * Any legacy V1 worker features (e.g. in-worker browser tool fields) — intentionally absent.

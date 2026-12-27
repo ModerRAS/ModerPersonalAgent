@@ -1347,6 +1347,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hex",
+ "libc",
  "personal-agent-agent-loop",
  "personal-agent-pi-ai",
  "serde",
@@ -1358,6 +1359,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1423,12 +1425,15 @@ dependencies = [
  "axum",
  "futures",
  "futures-util",
+ "getrandom 0.2.17",
+ "hex",
  "personal-agent-agent-loop",
  "personal-agent-engine",
  "personal-agent-pi-ai",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",

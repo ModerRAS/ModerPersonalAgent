@@ -1,27 +1,31 @@
 //! Offline V2 maintenance commands exposed by the main binary.
 //!
 //! These commands call the engine's real backup/verify/restore/GC primitives.
-//! They intentionally do not start an HTTP server. Cross-process writer
-//! exclusion is not enforced yet, so every mutating command warns that the
-//! operator must stop writers first.
+//! They intentionally do not start an HTTP server. Every mutating command
+//! acquires the same OS-level exclusive data-directory lease held by the main
+//! `PA_RUNTIME=v2` process, so a running runtime or a concurrent maintenance
+//! command is rejected instead of racing. Direct library writers and the
+//! standalone `personal-agent-v2` binary do not acquire this lease yet and
+//! must still be stopped by the operator.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 use personal_agent_engine::{
-    backup_engine, collect_garbage, restore_backup, verify_backup, Engine, EngineOptions, GcOptions,
+    backup_engine, collect_garbage, restore_backup, verify_backup, Engine, EngineOptions,
+    GcOptions, MaintenanceLease,
 };
 use serde_json::{json, Value};
 
-const OFFLINE_WARNING: &str = "离线操作：运行前必须停止所有写入该数据目录的 V2 服务；本命令尚未获取跨进程维护锁，不会检测在线写入者。";
+const OFFLINE_WARNING: &str = "离线操作：本命令已获取数据目录的独占维护租约，会拒绝与主程序 V2 运行实例或其它维护命令并行；直接使用库接口/独立 personal-agent-v2 进程的写入者不被租约覆盖，仍须先停止。";
 
 /// Usage text for a V2 maintenance command, or an empty string if unknown.
 pub fn usage(command: &str) -> &'static str {
     match command {
         "v2-backup" => {
             "用法: personal-agent v2-backup --data-dir <DIR> --dest <DIR> [--json]\n\
-             离线备份 V2 数据目录（SQLite、线程 JSONL、对象与 manifest）。目标必须不存在或为空。"
+             离线备份 V2 数据目录（SQLite、线程 JSONL、对象与 manifest）。需独占维护租约（先停止 V2 服务）；目标必须不存在或为空。"
         }
         "v2-verify" => {
             "用法: personal-agent v2-verify --backup <DIR> [--json]\n\
@@ -29,11 +33,11 @@ pub fn usage(command: &str) -> &'static str {
         }
         "v2-restore" => {
             "用法: personal-agent v2-restore --backup <DIR> --dest <DIR> [--json]\n\
-             校验备份后恢复到不存在或为空的目标目录；目标绝不覆盖，失败不发布半成品。"
+             校验备份后恢复到不存在或为空的目标目录；获取目标目录独占维护租约；目标绝不覆盖，失败不发布半成品。"
         }
         "v2-gc" => {
             "用法: personal-agent v2-gc --data-dir <DIR> [--grace-ms <MS>] [--dry-run] [--extra-root <SHA256>]... [--json]\n\
-             删除线程 ArtifactRef 与额外 roots 不可达且超过宽限期的对象；默认宽限 3600000 ms。"
+             需独占维护租约（先停止 V2 服务）；删除线程 ArtifactRef 与额外 roots 不可达且超过宽限期的对象；默认宽限 3600000 ms。"
         }
         _ => "",
     }
@@ -66,6 +70,7 @@ pub async fn maybe_run(args: &[String]) -> Result<bool> {
 async fn run_backup(command: &str, flags: &Parsed) -> Result<()> {
     let data_dir = flags.required(command, "--data-dir")?;
     let dest = flags.required(command, "--dest")?;
+    let _lease = exclusive_lease(data_dir, "v2-backup")?;
     let engine = Engine::open(EngineOptions::new(data_dir))
         .await
         .with_context(|| format!("无法打开 V2 数据目录 {}", Path::new(data_dir).display()))?;
@@ -80,6 +85,7 @@ async fn run_backup(command: &str, flags: &Parsed) -> Result<()> {
         emit_json(&json!({
             "command": command,
             "offline_only": true,
+            "maintenance_lease": "exclusive",
             "report": {
                 "target": &report.target,
                 "manifest": &report.manifest,
@@ -125,6 +131,7 @@ async fn run_verify(command: &str, flags: &Parsed) -> Result<()> {
 async fn run_restore(command: &str, flags: &Parsed) -> Result<()> {
     let backup = flags.required(command, "--backup")?;
     let dest = flags.required(command, "--dest")?;
+    let _lease = exclusive_lease(dest, "v2-restore")?;
     let report = restore_backup(backup, dest).await.with_context(|| {
         format!(
             "从 V2 备份 {} 恢复到 {} 失败",
@@ -136,6 +143,7 @@ async fn run_restore(command: &str, flags: &Parsed) -> Result<()> {
         emit_json(&json!({
             "command": command,
             "offline_only": true,
+            "maintenance_lease": "exclusive",
             "report": {
                 "destination": &report.destination,
                 "manifest": &report.manifest,
@@ -156,6 +164,7 @@ async fn run_restore(command: &str, flags: &Parsed) -> Result<()> {
 
 async fn run_gc(command: &str, flags: &Parsed) -> Result<()> {
     let data_dir = flags.required(command, "--data-dir")?;
+    let _lease = exclusive_lease(data_dir, "v2-gc")?;
     let grace_ms = match flags.one(command, "--grace-ms")? {
         Some(raw) => raw
             .parse::<u64>()
@@ -178,6 +187,7 @@ async fn run_gc(command: &str, flags: &Parsed) -> Result<()> {
         emit_json(&json!({
             "command": command,
             "offline_only": true,
+            "maintenance_lease": "exclusive",
             "report": {
                 "dry_run": report.dry_run,
                 "grace_ms": grace_ms,
@@ -227,6 +237,15 @@ async fn run_gc(command: &str, flags: &Parsed) -> Result<()> {
 fn emit_json(value: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+fn exclusive_lease(data_dir: &str, operation: &str) -> Result<MaintenanceLease> {
+    MaintenanceLease::try_exclusive(data_dir).with_context(|| {
+        format!(
+            "无法为 {operation} 获取 V2 数据目录 {} 的独占维护租约；请先停止所有使用该目录的 V2 运行实例与其它维护命令",
+            Path::new(data_dir).display()
+        )
+    })
 }
 
 struct Parsed {

@@ -17,11 +17,12 @@ use personal_agent_agent_loop::ModelClient;
 use personal_agent_engine::{
     ActorManager, Engine, EngineOptions, ProviderModelClient, RunDriver, ToolBackend,
 };
-use personal_agent_pi_ai::{MemoryEnv, Provider};
+use personal_agent_pi_ai::{EnvSource, MemoryEnv, ProcessEnv, Provider};
 use tokio::net::TcpListener;
 
+use crate::auth::{SessionAuth, SessionClock, V2SessionAuthConfig, ENV_AUTH_PASSWORD};
 use crate::http::router;
-use crate::provider::{build_provider, build_provider_with_env, env_nonempty, ProviderSettings};
+use crate::provider::{build_provider, build_provider_with_env, env_nonempty_in, ProviderSettings};
 
 /// Clean V2 data directory (SQLite control DB + per-thread JSONL logs + objects).
 /// Required by [`V2Config::from_env`]; must not be a V1 data directory.
@@ -58,42 +59,63 @@ impl V2Config {
     /// Read `PA_V2_DATA_DIR` (required), `PA_V2_SYSTEM_PROMPT` and the provider
     /// selector variables from the process environment.
     pub fn from_env() -> Result<Self> {
-        let data_dir = env_nonempty(ENV_DATA_DIR).ok_or_else(|| {
+        Self::from_env_with(&ProcessEnv)
+    }
+
+    /// Like [`V2Config::from_env`], but resolve every variable from an
+    /// injected [`EnvSource`] so tests and embedders never mutate the
+    /// process environment. Session auth is configured at the server level
+    /// via [`V2ServerConfig::from_env_with`] / [`V2Service::with_session_auth`].
+    pub fn from_env_with(env: &dyn EnvSource) -> Result<Self> {
+        let data_dir = env_nonempty_in(env, ENV_DATA_DIR).ok_or_else(|| {
             anyhow!(
                 "{ENV_DATA_DIR} is required: point it at a clean V2 data directory (it must not contain a V1 database)"
             )
         })?;
-        let system_prompt =
-            env_nonempty(ENV_SYSTEM_PROMPT).unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_owned());
+        let system_prompt = env_nonempty_in(env, ENV_SYSTEM_PROMPT)
+            .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_owned());
         Ok(Self {
             data_dir: PathBuf::from(data_dir),
             system_prompt,
-            provider: ProviderSettings::from_env(),
+            provider: ProviderSettings::from_env_with(env),
         })
     }
 }
 
-/// Server-level configuration: bind address, optional static bearer token and
-/// the service config. Bind policy is enforced by [`V2ServerConfig::validate`].
+/// Server-level configuration: bind address, optional static bearer token,
+/// optional single-operator session auth and the service config. Bind and
+/// cookie policy are enforced by [`V2ServerConfig::validate`].
 #[derive(Debug, Clone)]
 pub struct V2ServerConfig {
     pub bind: SocketAddr,
     pub api_token: Option<String>,
+    /// Optional password session auth (`PA_V2_AUTH_PASSWORD` and friends).
+    /// `None` keeps the existing static-bearer/loopback-open behaviour.
+    pub session_auth: Option<V2SessionAuthConfig>,
     pub service: V2Config,
 }
 
 impl V2ServerConfig {
-    /// Read `PA_V2_BIND` (default `127.0.0.1:8080`), `PA_V2_API_TOKEN` (optional)
+    /// Read `PA_V2_BIND` (default `127.0.0.1:8080`), `PA_V2_API_TOKEN` (optional),
+    /// `PA_V2_AUTH_PASSWORD` and friends (optional, see [`V2SessionAuthConfig`])
     /// and all service/provider variables from the process environment.
     pub fn from_env() -> Result<Self> {
-        let raw_bind = env_nonempty(ENV_BIND).unwrap_or_else(|| DEFAULT_BIND.to_owned());
+        Self::from_env_with(&ProcessEnv)
+    }
+
+    /// Like [`V2ServerConfig::from_env`], resolving every variable from an
+    /// injected [`EnvSource`]. An empty `PA_V2_AUTH_PASSWORD` is an error; an
+    /// absent one leaves session auth disabled and the existing static bearer
+    /// rules unchanged.
+    pub fn from_env_with(env: &dyn EnvSource) -> Result<Self> {
+        let raw_bind = env_nonempty_in(env, ENV_BIND).unwrap_or_else(|| DEFAULT_BIND.to_owned());
         let bind: SocketAddr = raw_bind.parse().with_context(|| {
             format!(
                 "invalid {ENV_BIND} '{raw_bind}': expected host:port, for example 127.0.0.1:8080"
             )
         })?;
-        let api_token = match std::env::var(ENV_API_TOKEN) {
-            Ok(raw) => {
+        let api_token = match env.get(ENV_API_TOKEN) {
+            Some(raw) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     bail!(
@@ -102,22 +124,40 @@ impl V2ServerConfig {
                 }
                 Some(trimmed.to_owned())
             }
-            Err(_) => None,
+            None => None,
         };
+        let service = V2Config::from_env_with(env)?;
+        let session_auth = V2SessionAuthConfig::from_env_with(env, &bind)?;
         Ok(Self {
             bind,
             api_token,
-            service: V2Config::from_env()?,
+            session_auth,
+            service,
         })
     }
 
-    /// Security baseline: a non-loopback bind requires a static API token.
-    /// Without one the process refuses to start instead of exposing `/v2/*`
-    /// unauthenticated on a network interface.
+    /// Security baseline: a non-loopback bind requires at least one auth
+    /// method, either `PA_V2_API_TOKEN` or `PA_V2_AUTH_PASSWORD` session auth.
+    /// Session auth must also be valid and, on a non-loopback bind without
+    /// the Secure cookie flag, must have explicitly opted into plaintext
+    /// cookies (`PA_V2_AUTH_COOKIE_SECURE=false` or
+    /// `with_secure_cookie(false)`). Without credentials the process refuses
+    /// to start instead of exposing `/v2/*` unauthenticated on a network
+    /// interface.
     pub fn validate(&self) -> Result<()> {
-        if !self.bind.ip().is_loopback() && self.api_token.is_none() {
+        if let Some(session_auth) = &self.session_auth {
+            session_auth.validate_for_bind(&self.bind)?;
+            if !self.bind.ip().is_loopback() && !session_auth.secure_cookie {
+                tracing::warn!(
+                    bind = %self.bind,
+                    "serving operator session auth on a non-loopback address without Secure cookies by explicit opt-in; use TLS or bind loopback"
+                );
+            }
+        }
+        if !self.bind.ip().is_loopback() && self.api_token.is_none() && self.session_auth.is_none()
+        {
             bail!(
-                "refusing to bind non-loopback address {} without {ENV_API_TOKEN}: set a static bearer token or use a loopback {ENV_BIND} (the default is {DEFAULT_BIND})",
+                "refusing to bind non-loopback address {} without {ENV_API_TOKEN} or {ENV_AUTH_PASSWORD}: set a static bearer token or an operator session password, or use a loopback {ENV_BIND} (the default is {DEFAULT_BIND})",
                 self.bind
             );
         }
@@ -131,6 +171,7 @@ pub struct V2Service {
     engine: Engine,
     manager: ActorManager,
     api_token: Option<Arc<str>>,
+    session_auth: Option<Arc<SessionAuth>>,
     active_event_streams: Arc<AtomicUsize>,
 }
 
@@ -180,6 +221,7 @@ impl V2Service {
             engine,
             manager,
             api_token: None,
+            session_auth: None,
             active_event_streams: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -253,6 +295,35 @@ impl V2Service {
         self.api_token.as_deref()
     }
 
+    /// Enable optional single-operator password session auth. The config is
+    /// validated here, so an empty/short password, blank operator or invalid
+    /// TTL is rejected before the service can serve. Without this call the
+    /// service keeps its existing static-bearer/loopback-open behaviour.
+    pub fn with_session_auth(self, config: V2SessionAuthConfig) -> Result<Self> {
+        self.with_session_auth_and_clock(config, crate::auth::system_clock())
+    }
+
+    /// Like [`V2Service::with_session_auth`], with an injectable clock (Unix
+    /// milliseconds) used for session expiry and the failed-login window.
+    /// Production callers should use [`V2Service::with_session_auth`].
+    pub fn with_session_auth_and_clock(
+        mut self,
+        config: V2SessionAuthConfig,
+        clock: SessionClock,
+    ) -> Result<Self> {
+        self.session_auth = Some(Arc::new(SessionAuth::new(config, clock)?));
+        Ok(self)
+    }
+
+    /// True when operator password session auth is enabled on this service.
+    pub fn session_auth_enabled(&self) -> bool {
+        self.session_auth.is_some()
+    }
+
+    pub(crate) fn session_auth_state(&self) -> Option<&Arc<SessionAuth>> {
+        self.session_auth.as_ref()
+    }
+
     /// The durable V2 engine (agents, threads, runs, approvals, transcript).
     pub fn engine(&self) -> &Engine {
         &self.engine
@@ -308,10 +379,23 @@ where
     let local = listener.local_addr().context("read listener address")?;
     // Enforce the security baseline for embedders too, not only for
     // `run_from_env`: an unauthenticated listener must stay on loopback.
-    if !local.ip().is_loopback() && service.api_token().is_none() {
+    if !local.ip().is_loopback()
+        && service.api_token().is_none()
+        && service.session_auth_state().is_none()
+    {
         bail!(
-            "refusing to serve on non-loopback address {local} without {ENV_API_TOKEN}: set a static bearer token or use a loopback address"
+            "refusing to serve on non-loopback address {local} without {ENV_API_TOKEN} or {ENV_AUTH_PASSWORD}: set a static bearer token or an operator session password, or use a loopback address"
         );
+    }
+    if let Some(session_auth) = service.session_auth_state() {
+        let config = session_auth.config();
+        config.validate_for_bind(&local)?;
+        if !local.ip().is_loopback() && !config.secure_cookie {
+            tracing::warn!(
+                %local,
+                "serving operator session auth on a non-loopback address without Secure cookies by explicit opt-in; use TLS or bind loopback"
+            );
+        }
     }
     let app = router(service);
     tracing::info!(%local, "personal-agent-v2 listening");
@@ -327,19 +411,37 @@ where
 /// hosts that dispatch `PA_RUNTIME=v2` into this crate.
 ///
 /// Reads `PA_V2_DATA_DIR` (required), `PA_V2_BIND` (default `127.0.0.1:8080`),
-/// `PA_V2_API_TOKEN` (optional), `PA_V2_SYSTEM_PROMPT` and the provider
-/// selectors, builds the real pi-ai provider (failing fast on a missing API
-/// key), enforces the non-loopback bind policy, binds, serves and stops on
-/// Ctrl-C. Tracing is initialised here if no subscriber exists yet.
+/// `PA_V2_API_TOKEN` (optional), `PA_V2_AUTH_PASSWORD` and friends (optional
+/// operator session auth), `PA_V2_SYSTEM_PROMPT` and the provider selectors,
+/// builds the real pi-ai provider (failing fast on a missing API key),
+/// enforces the non-loopback bind and cookie policy, binds, serves and stops
+/// on Ctrl-C. Tracing is initialised here if no subscriber exists yet.
 pub async fn run_from_env() -> Result<()> {
     init_tracing();
     let config = V2ServerConfig::from_env()?;
     config.validate()?;
-    let addr = config.bind;
+    let V2ServerConfig {
+        bind: addr,
+        api_token,
+        session_auth,
+        service: service_config,
+    } = config;
     // Build the service before binding so bad provider config never opens a port.
-    let service = V2Service::from_config(config.service)
+    let mut service = V2Service::from_config(service_config)
         .await?
-        .with_optional_api_token(config.api_token);
+        .with_optional_api_token(api_token);
+    if let Some(session_auth) = session_auth {
+        let operator = session_auth.operator.clone();
+        let secure_cookie = session_auth.secure_cookie;
+        let session_ttl_secs = session_auth.session_ttl_secs;
+        service = service.with_session_auth(session_auth)?;
+        tracing::info!(
+            %operator,
+            secure_cookie,
+            session_ttl_secs,
+            "operator session authentication enabled"
+        );
+    }
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {addr}; set {ENV_BIND} to another address"))?;

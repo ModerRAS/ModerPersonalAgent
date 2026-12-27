@@ -19,11 +19,14 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 personal-agent-agent-loop.workspace = true
 personal-agent-engine = { path = "../engine" }
 personal-agent-pi-ai.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true

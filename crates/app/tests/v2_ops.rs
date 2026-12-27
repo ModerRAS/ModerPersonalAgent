@@ -4,7 +4,8 @@ use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
 use personal_agent_engine::{
-    ContentPart, Engine, EngineOptions, EntryStatus, MessageDraft, MessageEntry, MessageRole,
+    ContentPart, Engine, EngineOptions, EntryStatus, MaintenanceLease, MessageDraft, MessageEntry,
+    MessageRole,
 };
 use serde_json::Value;
 
@@ -112,6 +113,7 @@ async fn backup_verify_restore_round_trip_through_main_binary() {
     let backup = ok_json(&output);
     assert_eq!(backup["command"], "v2-backup");
     assert_eq!(backup["offline_only"], true);
+    assert_eq!(backup["maintenance_lease"], "exclusive");
     assert_eq!(backup["report"]["manifest"]["format_version"], 1);
     let manifest = &backup["report"]["manifest"];
     let files = manifest["files"].as_array().unwrap();
@@ -151,6 +153,7 @@ async fn backup_verify_restore_round_trip_through_main_binary() {
     ));
     assert_eq!(restored["command"], "v2-restore");
     assert_eq!(restored["offline_only"], true);
+    assert_eq!(restored["maintenance_lease"], "exclusive");
     assert_eq!(restored["report"]["manifest"], *manifest);
     let restored_path = fs::canonicalize(root.path().join("restored-a")).unwrap();
     assert_eq!(
@@ -177,7 +180,8 @@ async fn backup_verify_restore_round_trip_through_main_binary() {
     let text = String::from_utf8_lossy(&human_backup.stdout);
     assert!(text.contains("V2 备份完成"));
     assert!(text.contains("离线操作"));
-    assert!(text.contains("不会检测在线写入者"));
+    assert!(text.contains("独占维护租约"));
+    assert!(text.contains("仍须先停止"));
 
     // Restore never overwrites the restored store and leaves its marker intact.
     fs::write(
@@ -255,6 +259,7 @@ async fn gc_dry_run_reports_then_deletes_only_old_unreachable_objects() {
     ));
     assert_eq!(dry["command"], "v2-gc");
     assert_eq!(dry["offline_only"], true);
+    assert_eq!(dry["maintenance_lease"], "exclusive");
     let report = &dry["report"];
     assert_eq!(report["dry_run"], true);
     assert_eq!(report["grace_ms"], 3600000);
@@ -412,4 +417,90 @@ async fn maintenance_cli_rejects_bad_arguments_and_damaged_backup() {
         verify.stdout.is_empty(),
         "damaged backup must not print a success document"
     );
+}
+#[tokio::test]
+async fn mutating_cli_commands_fail_fast_when_exclusive_lease_is_held() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let engine = open(&data).await;
+    let _ = seed_artifact_thread(&engine, "lease-contention").await;
+    drop(engine);
+
+    // A held exclusive lease (as held by the main PA_RUNTIME=v2 process) must
+    // stop backup and GC before they open SQLite or touch objects.
+    let source_lease = MaintenanceLease::try_exclusive(&data).unwrap();
+    let blocked_backup = run(
+        root.path(),
+        &[
+            "v2-backup",
+            "--data-dir",
+            "data",
+            "--dest",
+            "blocked-backup",
+            "--json",
+        ],
+    );
+    failed(&blocked_backup, "独占维护租约");
+    assert!(
+        blocked_backup.stdout.is_empty(),
+        "contention must not emit a success JSON document"
+    );
+    assert!(!root.path().join("blocked-backup").exists());
+
+    let blocked_gc = run(
+        root.path(),
+        &["v2-gc", "--data-dir", "data", "--dry-run", "--json"],
+    );
+    failed(&blocked_gc, "独占维护租约");
+    assert!(blocked_gc.stdout.is_empty());
+    drop(source_lease);
+
+    let backup = ok_json(&run(
+        root.path(),
+        &[
+            "v2-backup",
+            "--data-dir",
+            "data",
+            "--dest",
+            "backup-a",
+            "--json",
+        ],
+    ));
+    assert_eq!(backup["maintenance_lease"], "exclusive");
+
+    // Restore locks its destination, not just the source backup.
+    let restore_dest = root.path().join("restore-a");
+    let dest_lease = MaintenanceLease::try_exclusive(&restore_dest).unwrap();
+    let blocked_restore = run(
+        root.path(),
+        &[
+            "v2-restore",
+            "--backup",
+            "backup-a",
+            "--dest",
+            "restore-a",
+            "--json",
+        ],
+    );
+    failed(&blocked_restore, "独占维护租约");
+    assert!(blocked_restore.stdout.is_empty());
+    assert!(
+        !restore_dest.exists(),
+        "contended restore must not publish or fill its destination"
+    );
+    drop(dest_lease);
+
+    let restored = ok_json(&run(
+        root.path(),
+        &[
+            "v2-restore",
+            "--backup",
+            "backup-a",
+            "--dest",
+            "restore-a",
+            "--json",
+        ],
+    ));
+    assert_eq!(restored["maintenance_lease"], "exclusive");
+    assert!(restore_dest.join("agent.db").is_file());
 }

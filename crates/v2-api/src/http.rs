@@ -12,19 +12,18 @@
 //! cooperative (the driver stops at its next durable boundary / when the
 //! in-flight model call observes the cancel token).
 
-use std::sync::Arc;
-
 use axum::async_trait;
-use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
+use axum::handler::Handler;
 use axum::http::request::Parts;
-use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::http::{Method, StatusCode, Uri};
+use axum::middleware;
 use axum::routing::{get, post};
 use axum::Extension;
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 
+use crate::auth;
 use crate::dto::{
     AgentDto, ApprovalDto, ApprovalListDto, CreateAgentRequest, CreateThreadRequest,
     DecideApprovalRequest, HealthDto, ListThreadsQuery, MessageListDto, RunDto, RunListDto,
@@ -124,13 +123,11 @@ fn required_field(value: &str, field: &str) -> Result<String, ApiError> {
 // Router, auth middleware and fallbacks
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct AuthState {
-    token: Option<Arc<str>>,
-}
-
 /// Build the V2 HTTP router. Every `/v2/*` route is protected by the service's
-/// static bearer token when one is configured; `GET /healthz` stays open.
+/// authentication policy (static bearer token and/or operator session cookies)
+/// and `GET /healthz` stays open. `POST /v2/session` is the only public v2
+/// route (login); `GET`/`DELETE /v2/session` use the same guard as other
+/// routes.
 /// All routes share the same `V2Service` state. SSE streams use the default
 /// [`SseConfig`]; use [`router_with_sse_config`] to override the poll or
 /// keepalive intervals.
@@ -140,10 +137,14 @@ pub fn router(service: V2Service) -> Router {
 
 /// Build the V2 HTTP router with a custom [`SseConfig`] for event streams.
 pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
-    let auth = AuthState {
-        token: service.api_token().map(Arc::<str>::from),
-    };
+    let auth_state = service.clone();
     let v2 = Router::new()
+        .route(
+            "/session",
+            get(auth::get_session)
+                .post(auth::login_session.layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)))
+                .delete(auth::logout_session),
+        )
         .route("/agents", post(create_agent))
         .route("/threads", post(create_thread).get(list_threads))
         .route("/threads/:id", get(get_thread))
@@ -158,7 +159,10 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         .route("/runs/:id/approvals", get(list_run_approvals))
         .route("/approvals/:id", get(get_approval))
         .route("/approvals/:id/decide", post(decide_approval))
-        .route_layer(middleware::from_fn_with_state(auth, require_bearer))
+        .route_layer(middleware::from_fn_with_state(
+            auth_state,
+            auth::require_auth,
+        ))
         .layer(Extension(sse));
 
     Router::new()
@@ -172,47 +176,6 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
 /// Build the router while overriding the service's static bearer token.
 pub fn router_with_token(service: V2Service, token: Option<String>) -> Router {
     router(service.with_optional_api_token(token))
-}
-
-async fn require_bearer(State(auth): State<AuthState>, request: Request, next: Next) -> Response {
-    let Some(expected) = auth.token.as_deref() else {
-        return next.run(request).await;
-    };
-    if bearer_matches(request.headers().get(header::AUTHORIZATION), expected) {
-        next.run(request).await
-    } else {
-        unauthorized_response()
-    }
-}
-
-fn bearer_matches(header: Option<&HeaderValue>, expected: &str) -> bool {
-    let Some(value) = header.and_then(|value| value.to_str().ok()) else {
-        return false;
-    };
-    let Some((scheme, token)) = value.split_once(' ') else {
-        return false;
-    };
-    scheme.eq_ignore_ascii_case("bearer")
-        && constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
-fn unauthorized_response() -> Response {
-    let mut response = ApiError::unauthorized().into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
 }
 
 async fn not_found(uri: Uri) -> ApiError {

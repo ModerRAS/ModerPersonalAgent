@@ -63,12 +63,20 @@
 //!   in constant time; pairing codes are stored as verifiers too. Production
 //!   still needs OS randomness, expiry/revocation APIs and rate limiting.
 //! * The Brain does not run a liveness timer that marks workers offline, does
-//!   not enforce job deadlines or attempt timeouts, and does not retry or
-//!   auto-reconnect workers. The worker runner enforces neither `timeout_ms` nor
+//!   not enforce job deadlines or attempt timeouts, and does not retry jobs on
+//!   its own. The worker runner enforces neither `timeout_ms` nor
 //!   `deadline_unix_ms`.
 //! * One live stream per worker id. A second connection is rejected with
-//!   `ALREADY_CONNECTED`; there is no takeover. There is no client reconnect
-//!   backoff loop (reconnect by calling [`WorkerGrpcRunner::connect`] again).
+//!   `ALREADY_CONNECTED`; there is no takeover.
+//! * Worker-side reconnect is opt-in: [`WorkerGrpcRunner::connect`] +
+//!   [`WorkerGrpcRunner::run`] remain single-attempt/single-connection, while
+//!   [`WorkerGrpcRunnerConfig::with_reconnect`] +
+//!   [`WorkerGrpcRunner::run_reconnecting`] retry retryable connect/transport
+//!   failures on the same `brain_url` with bounded exponential backoff (no
+//!   jitter, no address discovery/failover). After the first successful pairing
+//!   the loop reconnects only with the retained credential and never replays
+//!   the consumed pairing code. Local shutdown cancels connect, backoff sleep
+//!   and an attached cycle promptly. See [`WorkerReconnectPolicy`].
 //! * Worker-side artifact upload is not implemented. Brain-side artifact frames
 //!   are verified and bounded by [`crate::artifact_upload::ArtifactLimits`].
 //!   In durable mode a *finished* artifact is committed before
@@ -83,9 +91,9 @@
 //!   cancel/shutdown uses the supervisor's bounded blocking API inline.
 //!
 //! Linux cgroup v2, orphan recovery, a job allow-list/tool layer, HTTP/Web/auth,
-//! worker-side automatic reconnect/backoff, TLS certificate persistence and
-//! multi-process high availability are out of scope. Linux execution uses the
-//! existing Unix process-group fallback.
+//! reconnect jitter, DNS refresh/address discovery, Brain failover,
+//! TLS certificate persistence and multi-process high availability are out of
+//! scope. Linux execution uses the existing Unix process-group fallback.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -103,7 +111,8 @@ pub use brain::{
 };
 pub use worker::{
     ExitStatusHandler, JobOutcome, JobResultHandler, ProcessExitInfo, WorkerAuth, WorkerGrpcRunner,
-    WorkerGrpcRunnerConfig, WorkerRunExit, WorkerRunReport,
+    WorkerGrpcRunnerConfig, WorkerReconnectCycle, WorkerReconnectCycleEnd, WorkerReconnectError,
+    WorkerReconnectPolicy, WorkerReconnectReport, WorkerRunExit, WorkerRunReport,
 };
 
 use crate::artifact_upload::ArtifactError;
