@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use futures::StreamExt;
 use personal_agent_agent_loop::{
@@ -1912,4 +1912,463 @@ async fn http_worker_effect_probe_returns_verified_real_worker_settlement_withou
             outcome: executed,
         })
     );
+}
+
+async fn send_worker_http(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(body) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("HTTP request"),
+        None => builder.body(Body::empty()).expect("HTTP request"),
+    };
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("in-process router");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .expect("bounded response body");
+    let body = serde_json::from_slice(&bytes).expect("JSON response body");
+    (status, body)
+}
+
+async fn wait_for_http_run(
+    app: &Router,
+    run_id: &str,
+    expected_status: &str,
+    wait: Duration,
+) -> Value {
+    let deadline = Instant::now() + wait;
+    loop {
+        let (status, body) = send_worker_http(
+            app,
+            Method::GET,
+            &format!("/v2/runs/{run_id}"),
+            None,
+            Some(HTTP_PROBE_TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "GET run failed: {body}");
+        if body["status"] == expected_status {
+            return body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run {run_id} never reached status {expected_status:?}; last response: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_model_approval_survives_full_restart_and_executes_real_worker_once() {
+    let pairing = "pair-http-worker-e2e";
+    let worker_id = "worker-http-e2e";
+    let dir = tempfile::tempdir().expect("temporary application root");
+    let brain_state = dir.path().join("brain-state.sqlite3");
+    let brain = Brain::start_durable(&brain_state, pairing, worker_id).await;
+    let worker = Worker::start(&brain.url, pairing, worker_id).await;
+    assert!(brain.handle.wait_until_online(worker_id, WAIT).await);
+    let backend = Arc::new(
+        WorkerToolBackend::new(
+            brain.handle.clone(),
+            [WorkerTool::requiring_approval(
+                definition("echo"),
+                worker_id,
+                10_000,
+                "policy-http-worker-e2e-v1",
+            )],
+        )
+        .expect("valid approval-gated Worker backend"),
+    );
+    let engine = Engine::open(EngineOptions::new(dir.path()))
+        .await
+        .expect("open V2 Engine");
+    let arguments = exit_args(0);
+    let model = Arc::new(FakeModel::new([
+        Script::Calls(vec![ScriptedCall {
+            id: "call-http-e2e-1".into(),
+            name: "echo".into(),
+            arguments,
+        }]),
+        Script::Text("HTTP approved worker done".into()),
+    ]));
+    let service = V2Service::with_worker_tools(
+        engine.clone(),
+        model.clone(),
+        "You are an HTTP approval-gated real Worker tool test.",
+        backend.clone(),
+    )
+    .with_api_token(HTTP_PROBE_TOKEN);
+    // Make the real detached actor leave its idle wait quickly so the test can
+    // drop all old-process tasks before reopening the durable stores.
+    service
+        .manager()
+        .set_idle_timeout(Duration::from_millis(50));
+    let actor_manager = service.manager().clone();
+    let app = router(service);
+    let token = Some(HTTP_PROBE_TOKEN);
+
+    let (status, agent) = send_worker_http(
+        &app,
+        Method::POST,
+        "/v2/agents",
+        Some(json!({"name": "http-worker-e2e"})),
+        token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create agent: {agent}");
+    let agent_id = agent["id"].as_str().expect("agent id").to_owned();
+    let (status, thread) = send_worker_http(
+        &app,
+        Method::POST,
+        "/v2/threads",
+        Some(json!({"owner_agent_id": agent_id, "purpose": "real worker approval over HTTP"})),
+        token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create thread: {thread}");
+    let thread_id = thread["id"].as_str().expect("thread id").to_owned();
+    let (status, submitted) = send_worker_http(
+        &app,
+        Method::POST,
+        &format!("/v2/threads/{thread_id}/messages"),
+        Some(json!({"text": "Execute echo once after approval"})),
+        token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "submit message: {submitted}");
+    let run_id = submitted["run_id"].as_str().expect("run id").to_owned();
+
+    let waiting = wait_for_http_run(&app, &run_id, "waiting", WAIT).await;
+    assert_eq!(waiting["wait_kind"], "approval");
+    assert_eq!(model.call_count(), 1);
+    // The durable Waiting(state) is written when the gateway parks; the
+    // auto-driven background task then finishes settling its model effect in
+    // loop cleanup. Wait for that settled checkpoint while continuously
+    // asserting that no tool effect has appeared yet.
+    let effect_deadline = Instant::now() + WAIT;
+    let effects = loop {
+        let effects = engine.effects_for_run(&run_id).await.expect("effects");
+        assert!(
+            effects.iter().all(|effect| effect.kind != EffectKind::Tool),
+            "approval must park before creating any tool effect or Worker job"
+        );
+        if count_effects(&effects, EffectKind::Model, EffectStatus::Succeeded) == 1 {
+            break effects;
+        }
+        assert!(
+            Instant::now() < effect_deadline,
+            "model effect never settled while Run waited for approval: {effects:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        count_effects(&effects, EffectKind::Model, EffectStatus::Succeeded),
+        1
+    );
+    assert_eq!(
+        count_effects(&effects, EffectKind::Tool, EffectStatus::Succeeded),
+        0
+    );
+    assert!(brain
+        .handle
+        .worker_snapshot(worker_id)
+        .await
+        .in_flight_job
+        .is_none());
+    assert!(brain
+        .handle
+        .worker_snapshot(worker_id)
+        .await
+        .queued_jobs
+        .is_empty());
+    let messages_before = engine
+        .read_thread_messages(&thread_id)
+        .await
+        .expect("messages");
+    assert_eq!(messages_before.len(), 2);
+    assert!(tool_results(&messages_before).is_empty());
+
+    let (status, approvals) = send_worker_http(
+        &app,
+        Method::GET,
+        &format!("/v2/runs/{run_id}/approvals"),
+        None,
+        token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list approvals: {approvals}");
+    assert_eq!(approvals["run_id"], run_id);
+    let pending = approvals["approvals"].as_array().expect("approval list");
+    assert_eq!(pending.len(), 1);
+    let approval = &pending[0];
+    assert_eq!(approval["status"], "pending");
+    assert_eq!(approval["run_id"], run_id);
+    assert_eq!(approval["tool_call_id"], "call-http-e2e-1");
+    assert_eq!(approval["tool_name"], "echo");
+    assert_eq!(approval["worker_id"], worker_id);
+    assert_eq!(approval["policy_version"], "policy-http-worker-e2e-v1");
+    let approval_id = approval["id"].as_str().expect("approval id").to_owned();
+    let expected_invocation = ToolInvocation {
+        turn: 1,
+        tool_call_id: "call-http-e2e-1".into(),
+        tool_name: "echo".into(),
+        arguments: exit_args(0),
+    };
+    assert_eq!(
+        approval["payload_hash"],
+        sha256_json(&expected_invocation).expect("payload hash")
+    );
+    let expected_effect_key = format!("tool:{run_id}:1:call-http-e2e-1");
+    let not_yet_job_id =
+        WorkerToolBackend::job_id_for_effect(&expected_effect_key).expect("derived job id");
+    assert!(
+        brain.handle.attempt(&not_yet_job_id).await.is_none(),
+        "no Brain job exists while approval is pending"
+    );
+
+    // Full application restart at the pending-approval checkpoint. Drop the
+    // complete HTTP service/router graph and injected backend, wait for the
+    // real idle actor task to unload, gracefully stop the real Worker, shut
+    // down Brain, then reopen both durable stores and reconnect with only the
+    // issued Worker credential.
+    drop(app);
+    drop(engine);
+    drop(backend);
+    let unload_deadline = Instant::now() + WAIT;
+    while actor_manager.loaded_actor_count().await != 0 {
+        assert!(
+            Instant::now() < unload_deadline,
+            "detached HTTP actor did not unload from its idle wait"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(actor_manager);
+    tokio::task::yield_now().await;
+    let stopped = worker.stop().await;
+    assert_eq!(stopped.worker_id, worker_id);
+    assert_eq!(stopped.exit, WorkerRunExit::Shutdown);
+    assert!(stopped.credential_issued);
+    assert_eq!(stopped.jobs_started, 0, "nothing executed before approval");
+    assert_eq!(stopped.jobs_completed, 0);
+    let credential = stopped
+        .credential
+        .clone()
+        .expect("pairing issued a real Worker credential");
+    brain.stop().await;
+
+    let brain = Brain::start_durable(&brain_state, pairing, worker_id).await;
+    let worker = Worker::reconnect(&brain.url, worker_id, &credential).await;
+    assert!(brain.handle.wait_until_online(worker_id, WAIT).await);
+    let backend = Arc::new(
+        WorkerToolBackend::new(
+            brain.handle.clone(),
+            [WorkerTool::requiring_approval(
+                definition("echo"),
+                worker_id,
+                10_000,
+                "policy-http-worker-e2e-v1",
+            )],
+        )
+        .expect("valid restarted approval-gated Worker backend"),
+    );
+    let reopened = Engine::open(EngineOptions::new(dir.path()))
+        .await
+        .expect("reopen durable V2 Engine");
+    let service = V2Service::with_worker_tools(
+        reopened.clone(),
+        model.clone(),
+        "You are an HTTP approval-gated real Worker tool test.",
+        backend.clone(),
+    )
+    .with_api_token(HTTP_PROBE_TOKEN);
+    service
+        .manager()
+        .set_idle_timeout(Duration::from_millis(50));
+    let app = router(service);
+    let engine = reopened;
+
+    let persisted_waiting = wait_for_http_run(&app, &run_id, "waiting", WAIT).await;
+    assert_eq!(persisted_waiting["wait_kind"], "approval");
+    assert_eq!(
+        model.call_count(),
+        1,
+        "restart did not repeat the model call"
+    );
+    let effects = engine
+        .effects_for_run(&run_id)
+        .await
+        .expect("persisted waiting effects");
+    assert_eq!(
+        count_effects(&effects, EffectKind::Model, EffectStatus::Succeeded),
+        1
+    );
+    assert!(
+        effects.iter().all(|effect| effect.kind != EffectKind::Tool),
+        "restart preserved the pre-dispatch approval barrier"
+    );
+    assert!(brain.handle.attempt(&not_yet_job_id).await.is_none());
+    let (status, persisted_approvals) = send_worker_http(
+        &app,
+        Method::GET,
+        &format!("/v2/runs/{run_id}/approvals"),
+        None,
+        token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list approvals after restart: {persisted_approvals}"
+    );
+    let persisted_pending = persisted_approvals["approvals"]
+        .as_array()
+        .expect("persisted approval list");
+    assert_eq!(persisted_pending.len(), 1);
+    assert_eq!(persisted_pending[0]["id"], approval_id);
+    assert_eq!(persisted_pending[0]["status"], "pending");
+    assert_eq!(
+        persisted_pending[0]["payload_hash"],
+        approval["payload_hash"]
+    );
+    assert!(brain
+        .handle
+        .worker_snapshot(worker_id)
+        .await
+        .in_flight_job
+        .is_none());
+    assert!(brain
+        .handle
+        .worker_snapshot(worker_id)
+        .await
+        .queued_jobs
+        .is_empty());
+
+    let (status, decided) = send_worker_http(
+        &app,
+        Method::POST,
+        &format!("/v2/approvals/{approval_id}/decide"),
+        Some(json!({"approve": true, "decided_by": "http-operator"})),
+        token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "decide approval: {decided}");
+    assert_eq!(decided["status"], "approved");
+    assert_eq!(decided["decided_by"], "http-operator");
+
+    let completed = wait_for_http_run(&app, &run_id, "completed", Duration::from_secs(20)).await;
+    assert_eq!(completed["wait_kind"], Value::Null);
+    assert_eq!(model.call_count(), 2);
+    let effects = engine
+        .effects_for_run(&run_id)
+        .await
+        .expect("completed effects");
+    assert_eq!(
+        count_effects(&effects, EffectKind::Model, EffectStatus::Succeeded),
+        2
+    );
+    assert_eq!(
+        count_effects(&effects, EffectKind::Tool, EffectStatus::Succeeded),
+        1
+    );
+    let tool_effects: Vec<_> = effects
+        .iter()
+        .filter(|effect| effect.kind == EffectKind::Tool)
+        .collect();
+    assert_eq!(tool_effects.len(), 1);
+    let effect_key = tool_effects[0].idempotency_key.clone();
+    assert_eq!(effect_key, format!("tool:{run_id}:1:call-http-e2e-1"));
+    let job_id = WorkerToolBackend::job_id_for_effect(&effect_key).expect("derived job id");
+
+    let (status, transcript) = send_worker_http(
+        &app,
+        Method::GET,
+        &format!("/v2/threads/{thread_id}/messages"),
+        None,
+        token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "get messages: {transcript}");
+    assert_eq!(transcript["thread_id"], thread_id);
+    let messages = transcript["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[2]["role"], "tool_result");
+    assert_eq!(messages[3]["role"], "assistant");
+    let tool_part = &messages[2]["content"][0];
+    assert_eq!(tool_part["type"], "tool_result");
+    assert_eq!(tool_part["tool_call_id"], "call-http-e2e-1");
+    assert_eq!(tool_part["tool_name"], "echo");
+    assert_eq!(tool_part["is_error"], false);
+    assert_eq!(tool_part["outcome"], "succeeded");
+    assert_eq!(
+        tool_part["content"],
+        json!([{"type": "text", "text": r#"{"exit_code":0,"success":true}"#}])
+    );
+    let durable_details = &tool_part["details"];
+    assert_eq!(durable_details["job_id"], job_id);
+    assert_eq!(durable_details["worker_id"], worker_id);
+    assert_eq!(durable_details["result_kind"], "inline_json");
+    assert_eq!(durable_details["content_delivered"], true);
+    assert_eq!(
+        messages[3]["content"],
+        json!([{"type": "text", "text": "HTTP approved worker done"}])
+    );
+
+    let (status, observed) = get_worker_effect(&app, &worker_effect_uri(&effect_key), token).await;
+    assert_eq!(status, StatusCode::OK, "probe: {observed}");
+    assert_eq!(
+        observed,
+        json!({
+            "effect_key": effect_key,
+            "status": "settled",
+            "job_id": job_id,
+            "outcome": {
+                "status": "success",
+                "content": [{"type": "text", "text": r#"{"exit_code":0,"success":true}"#}],
+                "details": durable_details,
+            },
+        })
+    );
+    let attempt = brain
+        .handle
+        .attempt(&job_id)
+        .await
+        .expect("completed attempt");
+    assert_eq!(attempt.state, AttemptState::Terminal);
+    assert!(matches!(
+        attempt.terminal,
+        Some(TerminalOutcome::Completed { .. })
+    ));
+    assert!(brain.handle.job_result(&job_id).await.is_some());
+    let (status, repeated) = get_worker_effect(&app, &worker_effect_uri(&effect_key), token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(repeated, observed, "read-only probe is stable across reads");
+    assert_eq!(brain.handle.attempt(&job_id).await, Some(attempt));
+    assert_eq!(model.call_count(), 2);
+
+    let report = worker.stop().await;
+    assert_eq!(
+        report.jobs_started, 1,
+        "approval resulted in exactly one real OS job"
+    );
+    assert_eq!(report.jobs_completed, 1);
+    assert_eq!(report.jobs_failed, 0);
+    assert_eq!(report.cancellations_confirmed, 0);
+    brain.stop().await;
 }

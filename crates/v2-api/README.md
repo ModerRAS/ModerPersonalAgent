@@ -544,16 +544,16 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **75 tests** in the current
+`cargo test --offline -p personal-agent-v2-api` — **76 tests** in the current
 package run: 15 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
 allowlist/approval/error/timeout/extreme-boundary/artifact-delivery/
 deterministic-effect-id pure-mapping tests + 1 DTO serialization contract), 27
 real-HTTP/SSE tests in `tests/api.rs`, 18 real-HTTP session-auth tests in
-`tests/auth.rs`, 7 pagination tests in `tests/pagination.rs`, and 8 real Brain
+`tests/auth.rs`, 7 pagination tests in `tests/pagination.rs`, and 9 real Brain
 gRPC / router integration tests in `tests/worker_tools.rs`. The direct-process test uses the actual Worker runner
 and OS processes for inline success (zero exit), definitive failure (nonzero
 exit), and cancellation only after confirmed process exit; it also checks the
-`Arc<dyn ToolBackend>` injection type. Three tests drive a real Engine
+`Arc<dyn ToolBackend>` injection type. Four tests drive a real Engine
 `RunDriver` with a scripted `ModelClient` and the injected `WorkerToolBackend`:
 - `real_worker_tool_approval_survives_full_restart_and_executes_once` parks the
   tool at `WaitKind::Approval`, checks the durable policy/Worker/payload binding,
@@ -577,8 +577,24 @@ exit), and cancellation only after confirmed process exit; it also checks the
   the persisted effect derives the same job id with no replay. It does not kill
   a process mid-call; it exercises the durable identity before settlement and
   after restart.
+- `http_model_approval_survives_full_restart_and_executes_real_worker_once`
+  drives the actual `V2Service::with_worker_tools` router with bearer auth and a
+  real durable Engine/Brain plus real Worker OS process. HTTP creates the
+  agent/thread, submits a message, observes `waiting/approval`, checks the
+  policy/Worker/payload binding through the approvals API, and verifies zero
+  tool effects and Worker jobs. After the detached actor explicitly unloads
+  from its idle wait, the test drops the full HTTP service graph, backend and
+  Engine, gracefully stops the Worker, shuts down Brain, reopens both durable
+  SQLite stores, reconnects with the issued Worker credential, and confirms
+  the same pending approval survives. HTTP approval decision auto-resumes to
+  `completed`: the model sees the verified inline JSON, the canonical HTTP
+  message transcript carries `tool_result` content and structured details
+  (derived `job_id`, Worker id, `inline_json`, content-delivered flag), and the
+  authenticated read-only effect endpoint returns exactly the same verified
+  success/details before and after repeated reads. The Worker report records
+  exactly one started/completed OS job and no failure or cancellation.
 
-The fourth test, `real_grpc_verified_text_artifact_delivery_honors_policy_and_budget`,
+The raw-gRPC artifact test, `real_grpc_verified_text_artifact_delivery_honors_policy_and_budget`,
 starts a real in-memory tonic Brain and uses a low-level protocol-conformant
 raw Worker peer (not an OS-process runner: the stock runner currently reports
 inline results only) to upload real artifact chunks and send Completed with
@@ -593,8 +609,19 @@ fallback and MetadataOnly cases) with no extra dispatch. The pure tests
 additionally cover every textual media-type accepted, malformed types, invalid
 UTF-8, and ordinary non-text binary types.
 
-These are injected-backend tests, not a claim that the HTTP binary configures
-Worker tools by default or that an HTTP submission exercises model->approval->Worker. The three new router tests use real in-process `oneshot` requests, real Brain state and (for settlement) a real Worker OS process, but execute the backend directly rather than submitting an HTTP model-driven run: they check missing/wrong-token 401, missing/blank/unknown query 400 `invalid_query`, `not_enqueued` plus absent Brain attempt, no route on generic `with_tools` (404), queued before and after the backend times out to Unknown, and exact verified inline settlement/details unchanged across repeated reads of attempt, job result and Worker queue. Only the opted-in strict UTF-8 textual subset is delivered; binary/image artifact bytes are not model-delivered. The pagination tests cover bounded
+These remain injected-backend tests: the HTTP binary and `run_from_env` still
+do not configure Worker tools by default. With the explicit
+`V2Service::with_worker_tools` builder, however, the HTTP model-driven path is
+now exercised end to end, including a full pending-approval restart and real
+Worker execution (see the final model-driven bullet above). The three direct
+router tests use real in-process `oneshot` requests, real Brain state and (for
+settlement) a real Worker OS process, but execute the backend directly rather
+than submitting an HTTP model-driven run: they check missing/wrong-token 401,
+missing/blank/unknown query 400 `invalid_query`, `not_enqueued` plus absent
+Brain attempt, no route on generic `with_tools` (404), queued before and after
+the backend times out to Unknown, and exact verified inline
+settlement/details unchanged across repeated reads of attempt, job result and
+Worker queue. Only the opted-in strict UTF-8 textual subset is delivered; binary/image artifact bytes are not model-delivered. The pagination tests cover bounded
 `after_seq`/`limit` message pages (multi-page walk, non-contiguous and exact
 boundary cursors, empty/terminal pages, mid-walk append, trailing partial line,
 malformed middle line -> `500 integrity_error`, strict 400 validation), default
