@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -374,6 +374,102 @@ impl ThreadLog {
         }
         validate_records(&self.path, &self.thread_id, &records)?;
         Ok(records)
+    }
+
+    /// Stream every committed message record in file order without retaining
+    /// the whole transcript (or all messages) in memory.
+    ///
+    /// Only newline-terminated records participate: bytes after the last
+    /// newline are an incomplete tail and are ignored without parsing. Empty
+    /// complete lines are skipped, exactly like [`ThreadLog::read_committed`].
+    /// Validation mirrors `read_committed`/`validate_records`: the first record
+    /// must be a valid header for this thread, message `seq` values must be
+    /// contiguous from 1, and entry ids must be unique. A malformed complete
+    /// record anywhere in the committed prefix is an integrity error. The
+    /// visitor sees only valid messages; each message is dropped after the
+    /// callback returns. (Bookkeeping kept across records is the header/seq
+    /// counter plus the set of message ids, not message bodies.)
+    pub fn scan_committed_messages<F>(&self, mut visit: F) -> Result<(), EngineError>
+    where
+        F: FnMut(MessageEntry) -> Result<(), EngineError>,
+    {
+        let file = File::open(&self.path).map_err(|e| {
+            EngineError::Integrity(format!("{}: cannot open thread: {e}", self.path.display()))
+        })?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut record_index = 0usize;
+        let mut header_seen = false;
+        let mut expected_seq = 1u64;
+        let mut ids: HashSet<String> = HashSet::new();
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line)?;
+            if read == 0 {
+                break;
+            }
+            if line.last() != Some(&b'\n') {
+                // Incomplete trailing record: never committed, never parsed.
+                break;
+            }
+            let raw = &line[..line.len() - 1];
+            if raw.is_empty() {
+                continue;
+            }
+            let record = serde_json::from_slice::<ThreadRecord>(raw).map_err(|e| {
+                EngineError::Integrity(format!(
+                    "{}: invalid complete record {record_index}: {e}",
+                    self.path.display()
+                ))
+            })?;
+            record_index += 1;
+            if !header_seen {
+                let header = match record {
+                    ThreadRecord::Header(header) => header,
+                    ThreadRecord::Message(_) => {
+                        return Err(EngineError::integrity(&self.path, "missing header record"));
+                    }
+                };
+                if header.version != THREAD_FORMAT_VERSION {
+                    return Err(EngineError::integrity(
+                        &self.path,
+                        format!("unsupported version {}", header.version),
+                    ));
+                }
+                if header.thread_id != self.thread_id {
+                    return Err(EngineError::integrity(
+                        &self.path,
+                        "header thread_id mismatch",
+                    ));
+                }
+                header_seen = true;
+                continue;
+            }
+            let message = match record {
+                ThreadRecord::Message(message) => message,
+                ThreadRecord::Header(_) => {
+                    return Err(EngineError::integrity(&self.path, "second header record"));
+                }
+            };
+            if message.seq != expected_seq {
+                return Err(EngineError::integrity(
+                    &self.path,
+                    format!("message seq {} does not follow {expected_seq}", message.seq),
+                ));
+            }
+            if !ids.insert(message.id.clone()) {
+                return Err(EngineError::integrity(
+                    &self.path,
+                    format!("duplicate entry id {}", message.id),
+                ));
+            }
+            expected_seq += 1;
+            visit(message)?;
+        }
+        if !header_seen {
+            return Err(EngineError::integrity(&self.path, "missing header record"));
+        }
+        Ok(())
     }
 
     /// Append one message line and fsync it. The caller must serialize appends

@@ -1,9 +1,10 @@
-//! Real-process integration tests for `OsProcessSupervisor` on Linux.
-//!
-//! These exercise the documented **process-group fallback** (`process_group(0)`,
-//! `kill(-pgid, SIGKILL)`, `kill(-pgid, 0)` confirmation) — not cgroup v2. They
-//! were authored alongside the Windows suite but could not be executed in the
-//! Windows-only development environment where the Unix backend was added.
+//! Real-process integration tests for `OsProcessSupervisor` on Linux in the
+//! documented **process-group fallback** mode (`process_group(0)`,
+//! `kill(-pgid, SIGKILL)`, `kill(-pgid, 0)` confirmation) — not cgroup v2.
+//! Every test here explicitly requests `.with_process_group_fallback()` so it
+//! keeps testing fallback behavior even when `PA_WORKER_CGROUP_ROOT` delegates a
+//! usable cgroup v2 root (as the Linux CI job does). Real cgroup v2 behavior is
+//! covered separately by `tests/os_process_supervisor_cgroup_linux.rs`.
 
 #![cfg(target_os = "linux")]
 
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use personal_agent_worker_v2::process_supervisor::OsProcessSupervisor;
+use personal_agent_worker_v2::process_supervisor::{IsolationMode, OsProcessSupervisor};
 use personal_agent_worker_v2::worker_session::{ProcessSpec, ProcessSupervisor, SupervisorError};
 use serde_json::{json, Value};
 
@@ -34,6 +35,22 @@ fn spec(job_id: &str, token: u64, arguments: Value) -> ProcessSpec {
         timeout_ms: 60_000,
         deadline_unix_ms: 0,
     }
+}
+
+/// Explicitly force the documented process-group fallback and verify the
+/// supervisor reports that mode honestly (never cgroup isolation).
+fn fallback_supervisor() -> OsProcessSupervisor {
+    let supervisor = OsProcessSupervisor::new().with_process_group_fallback();
+    assert_eq!(
+        supervisor.isolation_mode(),
+        IsolationMode::ProcessGroupFallback
+    );
+    assert!(supervisor.cgroup_root().is_none());
+    assert_eq!(
+        supervisor.isolation_mode().as_str(),
+        "unix-process-group-fallback"
+    );
+    supervisor
 }
 
 fn test_dir(label: &str) -> PathBuf {
@@ -84,7 +101,7 @@ fn assert_dead(pid: u32, what: &str) {
 
 #[test]
 fn natural_exit_of_short_lived_process_is_evidenced_and_idempotent() {
-    let mut supervisor = OsProcessSupervisor::new();
+    let mut supervisor = fallback_supervisor();
     let handle = supervisor
         .spawn(spec("linux-natural", 1, sh_script("exit 7")))
         .expect("sh -c 'exit 7' should spawn");
@@ -123,7 +140,7 @@ fn terminate_and_confirm_kills_the_whole_process_group() {
     let dir = test_dir("linux-tree");
     let mut arguments = sh_script("sleep 30 & echo $! > child.pid; wait");
     arguments["cwd"] = json!(dir.to_string_lossy());
-    let mut supervisor = OsProcessSupervisor::new();
+    let mut supervisor = fallback_supervisor();
     let handle = supervisor
         .spawn(spec("linux-tree", 2, arguments))
         .expect("sh should spawn");
@@ -175,7 +192,7 @@ fn natural_root_exit_terminates_lingering_descendants_before_evidence() {
     let dir = test_dir("linux-lingering");
     let mut arguments = sh_script("sleep 30 & echo $! > child.pid");
     arguments["cwd"] = json!(dir.to_string_lossy());
-    let mut supervisor = OsProcessSupervisor::new();
+    let mut supervisor = fallback_supervisor();
     let handle = supervisor
         .spawn(spec("linux-lingering", 3, arguments))
         .expect("sh should spawn");
@@ -203,7 +220,7 @@ fn forwards_working_directory_and_environment_overlay() {
     let mut arguments = sh_script("printf '%s' \"$PA_PROCESS_TEST\" > env.txt; pwd -P > cwd.txt");
     arguments["cwd"] = json!(dir.to_string_lossy());
     arguments["env"] = json!({ "PA_PROCESS_TEST": "hello-from-parent-env" });
-    let mut supervisor = OsProcessSupervisor::new();
+    let mut supervisor = fallback_supervisor();
     let handle = supervisor
         .spawn(spec("linux-env", 4, arguments))
         .expect("sh should spawn");
@@ -229,7 +246,7 @@ fn forwards_working_directory_and_environment_overlay() {
 
 #[test]
 fn invalid_program_and_invalid_arguments_fail_spawn_without_tracking_anything() {
-    let mut supervisor = OsProcessSupervisor::new();
+    let mut supervisor = fallback_supervisor();
     let missing = json!({ "argv": ["pa-worker-v2-no-such-program-9f3c1b"] });
     let error = supervisor
         .spawn(spec("linux-missing", 5, missing))
@@ -255,7 +272,7 @@ fn invalid_program_and_invalid_arguments_fail_spawn_without_tracking_anything() 
 
 #[test]
 fn dropping_the_supervisor_kills_still_running_process_groups() {
-    let mut supervisor = OsProcessSupervisor::new();
+    let mut supervisor = fallback_supervisor();
     let first = supervisor
         .spawn(spec("linux-drop-1", 7, sh_script("sleep 30")))
         .unwrap();

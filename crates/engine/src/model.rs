@@ -610,3 +610,40 @@ impl ApprovalRow {
         })
     }
 }
+
+// ---------------------------------------------------------------------------
+// Bounded pagination
+// ---------------------------------------------------------------------------
+
+/// Hard upper bound for `limit` on paged engine list reads.
+pub const MAX_LIST_PAGE_LIMIT: usize = 200;
+/// Hard upper bound for `limit` on paged transcript message reads.
+pub const MAX_MESSAGE_PAGE_LIMIT: usize = 200;
+/// Default `limit` applied by the V2 HTTP API when the query omits it.
+pub const DEFAULT_PAGE_LIMIT: usize = 100;
+
+/// One bounded page of committed transcript messages in ascending `seq` order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessagePage {
+    pub messages: Vec<crate::thread::MessageEntry>,
+    /// Cursor to pass as `after_seq` for the following page: the `seq` of the
+    /// last returned message when `has_more` is true, otherwise `None`.
+    pub next_after_seq: Option<u64>,
+    /// True when at least one further committed message exists after this page.
+    pub has_more: bool,
+}
+
+/// One bounded page of an engine list ordered by a stable `(timestamp, id)` key.
+#[derive(Debug, Clone)]
+pub struct ListPage<T> {
+    pub items: Vec<T>,
+    pub has_more: bool,
+}
+
+/// Keyset position of the last item of a page: `(timestamp, id)`, where the
+/// timestamp is `created_at` for threads/runs and `requested_at` for approvals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListCursor {
+    pub at: i64,
+    pub id: String,
+}

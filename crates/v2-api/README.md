@@ -62,20 +62,86 @@ Lower-level pieces for tests/embedders:
 | DELETE | `/v2/session` | cookie session + `X-CSRF-Token` | `200 {"status":"logged_out"}`, revokes the session row and clears both cookies with `Max-Age=0` |
 | POST | `/v2/agents` | `{name}` | `201 AgentDto` |
 | POST | `/v2/threads` | `{owner_agent_id, purpose?}` | `201 ThreadDto` |
-| GET | `/v2/threads?owner_agent_id=...` | query required | `200 {owner_agent_id, threads}` |
+| GET | `/v2/threads?owner_agent_id=...&limit=&cursor=` | `owner_agent_id` required; optional `limit`, opaque `cursor` | `200 {owner_agent_id, threads, has_more, next_cursor}` ordered by `(created_at, id)`; see Pagination |
 | GET | `/v2/threads/{id}` | — | `200 ThreadDto` |
 | POST | `/v2/threads/{id}/messages` | `{text}` | `202 {message_id, run_id, message}`; driver detached |
-| GET | `/v2/threads/{id}/messages` | — | `200 {thread_id, messages}` (MessageEntry incl. role/content/status/run_id) |
-| GET | `/v2/threads/{id}/runs` | — | `200 {thread_id, runs}` |
+| GET | `/v2/threads/{id}/messages?after_seq=&limit=` | optional `after_seq` (u64), `limit`; streams the JSONL log | `200 {thread_id, messages, next_after_seq, has_more}` (MessageEntry incl. role/content/status/run_id); see Pagination |
+| GET | `/v2/threads/{id}/runs?limit=&cursor=` | optional `limit`, opaque `cursor` | `200 {thread_id, runs, has_more, next_cursor}` ordered by `(created_at, id)`; see Pagination |
 | GET | `/v2/threads/{id}/events` | optional `?after_seq=<seq>`; optional `Last-Event-ID` header | `200 text/event-stream`: committed `message`/`run` events plus ephemeral, non-replayed `delta`/`delta_gap` events (see below) |
 | GET | `/v2/runs/{id}` | — | `200 RunDto` |
 | POST | `/v2/runs/{id}/cancel` | — | `200 RunDto` (durable cancel + live driver token via the thread actor) |
-| GET | `/v2/runs/{id}/approvals` | — | `200 {run_id, approvals}` |
+| GET | `/v2/runs/{id}/approvals?limit=&cursor=` | optional `limit`, opaque `cursor` | `200 {run_id, approvals, has_more, next_cursor}` ordered by `(requested_at, id)`; see Pagination |
 | GET | `/v2/approvals/{id}` | — | `200 ApprovalDto` |
 | POST | `/v2/approvals/{id}/decide` | `{approve, decided_by}` | `200 ApprovalDto`; the owning actor auto-resumes the waiting run |
 
 `RunDto.status` is one of `pending|running|waiting|cancelling|completed|failed|cancelled|unknown`;
 `ApprovalDto.status` is `pending|approved|denied|expired|cancelled`.
+
+### Pagination
+
+The four list routes are bounded by default and paginated; no route returns an
+unbounded list. Existing response array fields are unchanged and all metadata
+fields below are additive.
+
+| Route | Order | Parameters | Page metadata |
+| --- | --- | --- | --- |
+| `GET /v2/threads?owner_agent_id=...` | `(created_at, id)` ascending | `limit`, `cursor` | `has_more`, `next_cursor` |
+| `GET /v2/threads/{id}/messages` | `seq` ascending | `after_seq`, `limit` | `has_more`, `next_after_seq` |
+| `GET /v2/threads/{id}/runs` | `(created_at, id)` ascending | `limit`, `cursor` | `has_more`, `next_cursor` |
+| `GET /v2/runs/{id}/approvals` | `(requested_at, id)` ascending | `limit`, `cursor` | `has_more`, `next_cursor` |
+
+- `limit` — optional ASCII decimal integer in `1..=200`; default `100`.
+  `0`, over `200`, negative/signed, empty or non-numeric values are
+  `400 {"error":{"code":"invalid_query",...}}` (JSON, never plain text).
+  Omitting `limit` uses 100, so existing collections of at most 100 entries
+  are unchanged.
+- Message pages: `after_seq` — optional ASCII decimal `u64`. Only committed
+  messages with `seq > after_seq` are returned, in ascending `seq` order.
+  Omitting it (or passing `0`, since committed `seq` starts at 1) starts from
+  the first message. Empty, negative, signed, non-numeric, decimal
+  fraction/exponent or overflowing values are `400 invalid_query`. The value
+  need not be contiguous with the log: any strictly greater boundary works
+  (`after_seq` between messages, equal to an earlier `seq`, or beyond the
+  last message all have a deterministic meaning). Leading zeroes are parsed
+  as decimal digits.
+- Message metadata: `next_after_seq` is the `seq` of the last returned message
+  when `has_more` is `true`; it is `null` on the last page (whether or not it
+  is full) and on an empty page. Pass it as `after_seq` for the next request.
+  An empty page has `messages: []`, `has_more: false`, `next_after_seq: null`.
+- List pages: `cursor` is opaque. The only supported use is replaying the
+  `next_cursor` string returned by the previous page of the same route with
+  the same filter. `next_cursor` is a non-null string only when `has_more` is
+  `true`; the final page (including an empty first page) has `has_more: false`
+  and `next_cursor: null`. Internally a cursor is a keyset position
+  `(timestamp, id)` of the last item on the page, encoded as lowercase hex of
+  a versioned JSON object; clients must treat it as opaque and must not
+  construct, parse or edit it. Empty, non-hex, odd-length, oversized
+  (> 256 characters), non-JSON, wrong-version, wrong-shape, unknown-field or
+  out-of-range cursors are `400 invalid_query`.
+- Ordering is deterministic and the keyset predicate matches the `ORDER BY`
+  direction: `(at > cursor.at OR (at = cursor.at AND id > cursor.id))`, with
+  `LIMIT limit + 1` rows fetched so `has_more` is exact. Rows inserted after a
+  page with a key greater than the cursor appear on a later page without
+  duplicating or skipping earlier rows; timestamp ties are broken by `id`.
+- Page reads are independent views, not snapshots: a row inserted with a key
+  smaller than the current cursor (for example a clock that moved backwards),
+  or a row deleted between pages, is skipped; concurrent writers can make
+  separate pages mutually inconsistent. Do not reuse a cursor with another
+  route or filter.
+- Message pagination reads the thread JSONL log incrementally with a buffered
+  reader, retaining at most `limit` messages. Only newline-terminated records
+  count; a trailing partial line is uncommitted and ignored. Validation matches
+  `read_thread_messages` (header version/thread match, contiguous `seq` from 1,
+  unique entry ids): a malformed complete record, `seq` gap or duplicate id is
+  `500 integrity_error`, even when it appears after the requested page —
+  scanning continues to EOF to validate the log and determine `has_more`
+  truthfully without keeping later messages. Each page rescans from the start
+  of the log, so per-page cost grows with log size. The whole history is never
+  materialised in memory or returned by one call. New messages appended after
+  a page may appear in later pages; earlier pages remain stable because `seq`
+  only grows.
+- The SSE stream `?after_seq=`/`Last-Event-ID` cursor is separate and unchanged
+  (malformed values there remain `400 invalid_cursor`).
 
 ### Errors
 
@@ -87,6 +153,8 @@ All failures use `{"error":{"code":"...","message":"..."}}`:
   (duplicate purpose, conflicting approval decision, already-terminal cancel, ...).
 - `400 invalid_json` — malformed JSON, missing/mistyped field, wrong content type;
   `400 invalid_request` — empty/oversize semantic input; `400 invalid_query` / `invalid_path`.
+  `400 invalid_query` also covers every invalid pagination `after_seq`, `limit`
+  or `cursor` value described under Pagination.
 - `401 unauthorized` — missing/invalid static bearer token (`WWW-Authenticate: Bearer`),
   or missing/invalid/expired/revoked `pa_session` cookie, or an explicit
   `Authorization` header when no static token is configured. SSE before upgrade
@@ -447,9 +515,10 @@ $env:MY_LLM_KEY = '...'
   failed-login limiting, a background expired-session sweeper, per-agent or
   per-thread authorization, durable or replayable token-delta streaming,
   resumable delta cursors, WebSocket transport, Web UI cutover, file/artifact
-  endpoints, pagination, multi-process/worker scheduling. Committed-state SSE
-  plus ephemeral in-flight deltas and the optional single-operator session
-  layer (above) are implemented.
+  endpoints, snapshot-consistent pagination across concurrent writers,
+  multi-process/worker scheduling. Committed-state SSE plus ephemeral
+  in-flight deltas, bounded keyset/streaming pagination (above), and the
+  optional single-operator session layer (above) are implemented.
 - `POST .../cancel` is cooperative: a model/tool already dispatched may finish; the
   engine conservatively records an unobserved dispatched effect as `unknown`.
   A provider stream that observes its cancel token can settle the run as `cancelled`.
@@ -461,15 +530,23 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **45 tests**: the original 15
-integration tests plus 12 real-HTTP/SSE integration tests in `tests/api.rs`
-(9 committed-state SSE + 3 ephemeral-delta SSE), 16 real-HTTP session-auth
-integration tests in `tests/auth.rs`, and 2 unit tests in `src/events.rs`
-(cursor precedence/validation, default config). All 29 pre-existing tests are
-kept green unchanged in behaviour. The engine-side
+`cargo test --offline -p personal-agent-v2-api` — **52 tests**: the previous 45
+(15 original integration tests, 12 real-HTTP/SSE integration tests in
+`tests/api.rs` (9 committed-state SSE + 3 ephemeral-delta SSE), 16 real-HTTP
+session-auth integration tests in `tests/auth.rs`, and 2 unit tests in
+`src/events.rs` for cursor precedence/validation and default config) plus 7
+pagination tests in `tests/pagination.rs`. The pagination tests cover bounded
+`after_seq`/`limit` message pages (multi-page walk, non-contiguous and exact
+boundary cursors, empty/terminal pages, mid-walk append, trailing partial line,
+malformed middle line -> `500 integrity_error`, strict 400 validation), default
+100/max 200 behaviour, keyset thread/run/approval walks with tied timestamps,
+opaque invalid cursors, bearer-token enforcement on all paginated routes, and a
+real ephemeral TCP listener with reqwest. All pre-existing tests are kept green
+unchanged in behaviour. On the engine side, `crates/engine/tests/pagination.rs`
+adds 6 tests (streaming message pages, partial tail, malformed middle, seq gap /
+duplicate id, thread keyset ties, run + approval keyset ties) and
 `RunDriver::subscribe_stream()` has 5 dedicated tests in
-`crates/engine/tests/runtime_stream.rs` (`cargo test --offline -p
-personal-agent-engine --test runtime_stream`).
+`crates/engine/tests/runtime_stream.rs`; the engine suite is 87 passed, 1 ignored.
 
 Original 15 (all still green): health; agent/thread create/list/get; submission
 returns before a gated model completes and transcript updates; second submission

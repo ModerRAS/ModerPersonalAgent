@@ -21,8 +21,16 @@
 //! * [`process_supervisor`] — [`process_supervisor::OsProcessSupervisor`], a real
 //!   OS process supervisor implementing [`worker_session::ProcessSupervisor`]:
 //!   one Windows Job Object per job attempt (suspended create → assign → resume,
-//!   `KILL_ON_JOB_CLOSE`, no breakaway) or a Unix process-group fallback
-//!   (`process_group(0)`, `kill(-pgid, SIGKILL)`, `kill(-pgid, 0)` confirmation).
+//!   `KILL_ON_JOB_CLOSE`, no breakaway); on Linux a cgroup v2 subtree per attempt
+//!   when a delegated root is usable (`PA_WORKER_CGROUP_ROOT` or an auto-detected
+//!   writable `cgroup2` mount; child self-migrates in `pre_exec`, `cgroup.kill`,
+//!   `cgroup.events populated 0` confirmation, stale-scope startup cleanup);
+//!   otherwise the explicitly reported Unix process-group fallback
+//!   (`process_group(0)`, `kill(-pgid, SIGKILL)`, `kill(-pgid, 0)` confirmation),
+//!   which is **not** cgroup isolation. [`process_supervisor::IsolationMode`] and
+//!   [`process_supervisor::OsProcessSupervisor::isolation_mode`] report the real
+//!   mechanism: `windows-job-object`, `linux-cgroup-v2` or
+//!   `unix-process-group-fallback`.
 //! * [`grpc`] — a real tonic gRPC runtime: [`grpc::BrainGrpcServer`] serves the
 //!   `WorkerV2` service (bidi `Attach` stream, plus the three unary RPCs) on top of
 //!   a shared `BrainState` and `ArtifactUploadStore`; [`grpc::WorkerGrpcRunner`]
@@ -42,14 +50,36 @@
 //!   instead of being retried. The existing `connect` + `run` single-connection
 //!   API and its default behavior are unchanged.
 //!
+//! ## Linux cgroup v2 isolation (honest scope)
+//!
+//! Linux supervisors attempt real cgroup v2 per-attempt isolation only when a
+//! pre-created delegated root is usable: `PA_WORKER_CGROUP_ROOT` or the unified
+//! `cgroup2` mount from `/proc/self/mountinfo` must be an absolute, writable
+//! cgroup v2 directory on Linux 5.14+ (`cgroup.kill`) whose delegation permissions
+//! let this process migrate children into it. The child writes its own pid to
+//! its scope's `cgroup.procs` in `pre_exec` using only async-signal-safe raw
+//! syscalls, so descendants inherit the scope even across `setsid`/double-fork.
+//! Cancellation and natural exit with lingering descendants use `cgroup.kill`
+//! and are confirmed only after the root is reaped and `cgroup.events` reports
+//! `populated 0` with an empty `cgroup.procs`; empty scope directories are
+//! removed with bounded retry, and startup removes stale scopes owned by dead
+//! supervisor pids under a dedicated root. If the root is missing, not cgroup v2,
+//! not writable or lacks `cgroup.kill`, [`process_supervisor::OsProcessSupervisor`]
+//! reports [`process_supervisor::IsolationMode::ProcessGroupFallback`] (one-time
+//! stderr warning on automatic fallback) and the fallback is **not** cgroup
+//! isolation: a `setsid`/double-fork descendant can escape its process group.
+//! The supervisor does not mount cgroup2, configure controllers/resource limits,
+//! create a dedicated low-privilege account or claim full credential separation;
+//! stale-scope recovery is best effort only. Local verification was Windows-only;
+//! real Linux cgroup behavior is exercised by the Linux CI job.
+//!
 //! ## Explicitly out of scope for this round
 //!
-//! Linux cgroup v2 isolation (the Unix path is only a process-group fallback that
-//! `setsid`/double-fork can escape), restricted job tokens/OS accounts, orphan
-//! recovery after a supervisor crash, worker-side artifact upload, certificate
-//! rotation/revocation and TLS material persistence, pairing-code expiry/revocation
-//! or rate limiting, reconnect jitter, DNS refresh/address discovery, multi-Brain
-//! failover/HA, and job timeout/deadline enforcement are **not implemented**.
+//! Dedicated low-privilege job accounts/tokens, cgroup controller/resource
+//! limits, worker-side artifact upload, certificate rotation/revocation and TLS
+//! material persistence, pairing-code expiry/revocation or rate limiting,
+//! reconnect jitter, DNS refresh/address discovery, multi-Brain failover/HA, and
+//! job timeout/deadline enforcement are **not implemented**.
 //! Durable SQLite state is opt-in through [`grpc::BrainGrpcServer::open`]; the
 //! default in-memory runtime keeps its routing/registration/artifact state in
 //! memory only (lost on restart). The gRPC runtime accepts plaintext `http://` or

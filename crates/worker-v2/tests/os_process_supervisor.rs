@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use personal_agent_worker_v2::pb;
-use personal_agent_worker_v2::process_supervisor::OsProcessSupervisor;
+use personal_agent_worker_v2::process_supervisor::{IsolationMode, OsProcessSupervisor};
 use personal_agent_worker_v2::worker_session::{
     AttemptTerminal, CancelOutcome, ProcessSpec, ProcessSupervisor, StartOutcome, SupervisorError,
     WorkerSession, WorkerSessionConfig,
@@ -671,4 +671,21 @@ fn zero_timeout_termination_only_reports_confirmed_exit_or_retryable_timeout() {
         supervisor.release(&handle);
         assert_eq!(supervisor.tracked_process_count(), 0);
     }
+}
+
+#[test]
+fn windows_supervisor_reports_job_object_isolation_mode() {
+    let supervisor = OsProcessSupervisor::new();
+    assert_eq!(
+        supervisor.isolation_mode(),
+        IsolationMode::WindowsJobObject,
+        "Windows must keep using Job Objects and say so"
+    );
+    assert_eq!(supervisor.isolation_mode().as_str(), "windows-job-object");
+    assert!(!supervisor.isolation_mode().is_cgroup_v2());
+    assert!(!supervisor.isolation_mode().is_process_group_fallback());
+    assert_eq!(
+        OsProcessSupervisor::default().isolation_mode(),
+        IsolationMode::WindowsJobObject
+    );
 }

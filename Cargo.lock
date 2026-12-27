@@ -1444,6 +1444,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "personal-agent-v2-node"
+version = "0.1.0"
+dependencies = [
+ "personal-agent-worker-v2",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "personal-agent-worker"
 version = "0.1.0"
 dependencies = [

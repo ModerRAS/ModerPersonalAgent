@@ -9,12 +9,32 @@
 //!   and returns `Ok` only after the job handle is signaled and job accounting
 //!   reports zero active processes. Dropping the supervisor closes every job
 //!   handle, which kills the whole job.
-//! * **Unix** — a process-group fallback, *not* cgroup v2: the root starts in a
-//!   new process group (`process_group(0)`), termination sends `SIGKILL` to the
+//! * **Linux cgroup v2** — one delegated subtree per attempt under the
+//!   configured root (`PA_WORKER_CGROUP_ROOT`, default: the unified `cgroup2`
+//!   mount from `/proc/self/mountinfo`). A fresh, sanitized, unique scope
+//!   directory is created before spawn; the child writes its own pid to the
+//!   scope's `cgroup.procs` from `pre_exec` using only async-signal-safe raw
+//!   syscalls (`getpid`/`open`/`write`/`close`), so it is inside the scope
+//!   before any child-visible code runs and descendants inherit it even across
+//!   `setsid`/double-fork. Termination writes `1` to `cgroup.kill` and exit is
+//!   confirmed only after the root was reaped and `cgroup.events` reports
+//!   `populated 0` with an empty `cgroup.procs`; natural root exit reclaims
+//!   lingering descendants the same way before real exit-code evidence is
+//!   returned. Empty scope directories are removed (bounded retry on
+//!   `EBUSY`/`ENOTEMPTY`); startup cleanup best-effort reclaims stale scopes
+//!   whose owning supervisor pid is gone. The supervisor needs an already
+//!   delegated, writable cgroup v2 root (Linux 5.14+ for `cgroup.kill`); it does
+//!   not mount cgroup2, configure controllers or create a job account.
+//!   Inspect [`OsProcessSupervisor::isolation_mode`] to see what is really used.
+//! * **Unix process-group fallback** — used on non-Linux Unix targets and on
+//!   Linux when cgroup v2 is unavailable, unusable or explicitly disabled with
+//!   [`OsProcessSupervisor::with_process_group_fallback`]. The root starts in a
+//!   new process group (`process_group(0)`); termination sends `SIGKILL` to the
 //!   whole group and confirms it with `kill(-pgid, 0) == ESRCH` after reaping
-//!   the root. Descendants that call `setsid`/double-fork can escape a process
-//!   group; Linux cgroup v2 isolation (`cgroup.kill` + `cgroup.events`) is not
-//!   implemented yet and must not be claimed.
+//!   the root. **This is not cgroup isolation**: descendants that call
+//!   `setsid`/double-fork can escape a process group. On Linux it is reported
+//!   as [`IsolationMode::ProcessGroupFallback`] (with a one-time warning when
+//!   chosen automatically) and must never be described as cgroup isolation.
 //!
 //! # Command contract
 //!
@@ -63,14 +83,26 @@
 //!
 //! # Limits
 //!
-//! No Linux cgroup v2, no dedicated low-privilege job account/token, no orphan
-//! recovery after the supervisor process itself dies, and no gRPC/worker binary
-//! wiring are included here. Windows Job Objects require Windows 8 / Server 2012
-//! or later for nested jobs.
+//! Linux cgroup v2 mode is scope membership + `cgroup.kill` + `cgroup.events`
+//! confirmation only: it does not set resource controllers/limits, does not
+//! mount cgroup2 or elevate privileges, and relies on the caller providing a
+//! pre-created delegated root (for example a systemd `Delegate=yes` subtree or
+//! a CI-owned directory under `/sys/fs/cgroup`). The delegated root must allow
+//! the worker process to migrate children into it (cgroup v2 delegation
+//! containment: write access to the destination `cgroup.procs` and to the
+//! `cgroup.procs` of the common ancestor with the worker's current cgroup).
+//! If any of that is missing the supervisor reports
+//! [`IsolationMode::ProcessGroupFallback`] and that fallback is not cgroup
+//! isolation. Startup stale-scope cleanup only applies to dedicated roots
+//! whose `pa-w-*` directories were created by this crate. There is no dedicated
+//! low-privilege job account/token and no gRPC/worker binary wiring here.
+//! Windows Job Objects require Windows 8 / Server 2012 or later for nested jobs.
 
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -80,12 +112,21 @@ use crate::worker_session::{
     ExitEvidence, ProcessHandle, ProcessSpec, ProcessSupervisor, SupervisorError,
 };
 
-#[cfg(unix)]
+mod isolation;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod linux_cgroup;
+#[cfg(all(unix, not(target_os = "linux")))]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(unix)]
+pub use isolation::IsolationMode;
+
+#[cfg(target_os = "linux")]
+use linux::PlatformProcess;
+#[cfg(all(unix, not(target_os = "linux")))]
 use unix::PlatformProcess;
 #[cfg(windows)]
 use windows::PlatformProcess;
@@ -93,6 +134,13 @@ use windows::PlatformProcess;
 #[cfg(not(any(windows, unix)))]
 compile_error!("OsProcessSupervisor supports only Windows and Unix targets");
 
+/// Environment variable naming the pre-created delegated cgroup v2 directory
+/// used by Linux supervisors (`OsProcessSupervisor::new`). When unset or empty
+/// the first `cgroup2` mount in `/proc/self/mountinfo` is probed instead. An
+/// unusable/unwritable root is reported honestly as
+/// [`IsolationMode::ProcessGroupFallback`] with a one-time warning; it never
+/// claims cgroup isolation.
+pub const CGROUP_ROOT_ENV_VAR: &str = "PA_WORKER_CGROUP_ROOT";
 /// Exit code passed to `TerminateJobObject` on Windows for processes killed by
 /// [`OsProcessSupervisor::terminate_and_confirm`].
 pub const TERMINATED_EXIT_CODE: u32 = 137;
@@ -345,6 +393,8 @@ fn unknown_process(handle: &ProcessHandle) -> SupervisorError {
 pub struct OsProcessSupervisor {
     processes: HashMap<ProcessHandle, PlatformProcess>,
     release_wait_ms: u64,
+    #[cfg(target_os = "linux")]
+    linux: linux_cgroup::LinuxIsolation,
 }
 
 impl Default for OsProcessSupervisor {
@@ -355,10 +405,23 @@ impl Default for OsProcessSupervisor {
 
 impl OsProcessSupervisor {
     /// Create an empty supervisor that owns no processes yet.
+    ///
+    /// On Linux the isolation mode is resolved immediately:
+    /// [`CGROUP_ROOT_ENV_VAR`] (`PA_WORKER_CGROUP_ROOT`) names a pre-created
+    /// delegated cgroup v2 directory; when it is unset/empty the unified
+    /// `cgroup2` mount from `/proc/self/mountinfo` is probed. A usable root
+    /// selects [`IsolationMode::CgroupV2`] and performs a best-effort startup
+    /// cleanup of stale worker scopes owned by dead supervisor pids. Otherwise
+    /// the supervisor uses [`IsolationMode::ProcessGroupFallback`] and emits a
+    /// one-time warning to stderr; use [`Self::isolation_mode`] to inspect the
+    /// real mode. Windows always uses a Job Object; other Unix targets always
+    /// use the process-group fallback.
     pub fn new() -> Self {
         Self {
             processes: HashMap::new(),
             release_wait_ms: DEFAULT_RELEASE_WAIT_MS,
+            #[cfg(target_os = "linux")]
+            linux: linux_cgroup::LinuxIsolation::detect(),
         }
     }
 
@@ -367,6 +430,61 @@ impl OsProcessSupervisor {
     pub fn with_release_wait_ms(mut self, release_wait_ms: u64) -> Self {
         self.release_wait_ms = release_wait_ms;
         self
+    }
+
+    /// The OS isolation mechanism this supervisor actually uses: a Windows Job
+    /// Object, a Linux cgroup v2 per-attempt subtree (with `setsid`/double-fork
+    /// containment), or the documented Unix process-group fallback (not cgroup
+    /// isolation). Check this before claiming cgroup isolation in status or logs.
+    pub fn isolation_mode(&self) -> IsolationMode {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux.mode()
+        }
+        #[cfg(windows)]
+        {
+            IsolationMode::WindowsJobObject
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            IsolationMode::ProcessGroupFallback
+        }
+    }
+
+    /// Linux only: use `root` as the delegated cgroup v2 directory for this
+    /// supervisor, overriding [`CGROUP_ROOT_ENV_VAR`] and auto-detection.
+    ///
+    /// `root` must already exist and be writable/delegated to this process; the
+    /// supervisor never creates cgroup2 mounts or elevates privileges. Usability
+    /// is probed immediately (cgroup v2 marker, creatable child cgroup with
+    /// `cgroup.procs`/`cgroup.events`/`cgroup.kill`, and delegation permission
+    /// for this process to migrate children into it). If the probe fails the
+    /// supervisor degrades to [`IsolationMode::ProcessGroupFallback`] with a
+    /// one-time warning, never to fake cgroup isolation.
+    #[cfg(target_os = "linux")]
+    pub fn with_cgroup_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.linux = linux_cgroup::LinuxIsolation::from_root(
+            root.into(),
+            "OsProcessSupervisor::with_cgroup_root",
+        );
+        self
+    }
+
+    /// Linux only: explicitly disable cgroup v2 for this supervisor and use
+    /// the documented process-group fallback. No warning is emitted because the
+    /// fallback was requested; [`Self::isolation_mode`] still reports
+    /// [`IsolationMode::ProcessGroupFallback`] honestly.
+    #[cfg(target_os = "linux")]
+    pub fn with_process_group_fallback(mut self) -> Self {
+        self.linux = linux_cgroup::LinuxIsolation::forced_fallback();
+        self
+    }
+
+    /// Linux only: canonical delegated cgroup v2 root in use, or `None` when
+    /// this supervisor runs in process-group fallback mode.
+    #[cfg(target_os = "linux")]
+    pub fn cgroup_root(&self) -> Option<&Path> {
+        self.linux.root()
     }
 
     /// Number of handles currently tracked (spawned and not yet released).
@@ -381,9 +499,12 @@ impl OsProcessSupervisor {
     }
 
     /// Kernel accounting for the scope behind `handle`: the number of live
-    /// processes in the Windows Job Object, or `0`/`1` from the Unix process
-    /// group probe (Unix cannot count group members). Returns
-    /// [`SupervisorError::UnknownProcess`] for an untracked handle.
+    /// processes in the Windows Job Object; on Linux cgroup v2 the number of
+    /// pids listed in the scope's `cgroup.procs` (at least `1` while
+    /// `cgroup.events` reports populated); or on the process-group fallback
+    /// `0`/`1` from the group probe (Unix cannot count group members without
+    /// cgroups). Returns [`SupervisorError::UnknownProcess`] for an untracked
+    /// handle and an error when the backing scope state is unreadable.
     pub fn scope_process_count(&self, handle: &ProcessHandle) -> Result<u32, SupervisorError> {
         let process = self
             .processes
@@ -437,6 +558,10 @@ impl OsProcessSupervisor {
 impl ProcessSupervisor for OsProcessSupervisor {
     fn spawn(&mut self, spec: ProcessSpec) -> Result<ProcessHandle, SupervisorError> {
         let command = ProcessCommand::from_arguments_json(&spec.arguments_json, &spec.tool_name)?;
+        #[cfg(target_os = "linux")]
+        let process =
+            PlatformProcess::spawn(&command, &self.linux, &spec.job_id, &spec.attempt_id)?;
+        #[cfg(not(target_os = "linux"))]
         let process = PlatformProcess::spawn(&command)?;
         let handle = ProcessHandle {
             pid: process.pid(),

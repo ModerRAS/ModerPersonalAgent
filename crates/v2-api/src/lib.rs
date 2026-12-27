@@ -38,18 +38,28 @@
 //! | DELETE | `/v2/session` | cookie session + `X-CSRF-Token` -> revoke and clear cookies |
 //! | POST | `/v2/agents` | `{name}` -> 201 AgentDto |
 //! | POST | `/v2/threads` | `{owner_agent_id, purpose?}` -> 201 ThreadDto |
-//! | GET | `/v2/threads?owner_agent_id=...` | ThreadListDto |
+//! | GET | `/v2/threads?owner_agent_id=...&limit=&cursor=` | ThreadListDto: `threads`, `has_more`, `next_cursor` (keyset page) |
 //! | GET | `/v2/threads/{id}` | ThreadDto |
 //! | POST | `/v2/threads/{id}/messages` | `{text}` -> 202 `{message_id, run_id, message}` (detached run) |
-//! | GET | `/v2/threads/{id}/messages` | MessageListDto |
-//! | GET | `/v2/threads/{id}/runs` | RunListDto |
+//! | GET | `/v2/threads/{id}/messages?after_seq=&limit=` | MessageListDto: `messages`, `next_after_seq`, `has_more` (streamed page) |
+//! | GET | `/v2/threads/{id}/runs?limit=&cursor=` | RunListDto: `runs`, `has_more`, `next_cursor` (keyset page) |
 //! | GET | `/v2/threads/{id}/events` | SSE: committed `message`/`run` events plus ephemeral, non-replayed `delta`/`delta_gap` events |
 //! | GET | `/v2/runs/{id}` | RunDto |
 //! | POST | `/v2/runs/{id}/cancel` | RunDto (durable cancel + live token) |
-//! | GET | `/v2/runs/{id}/approvals` | ApprovalListDto |
+//! | GET | `/v2/runs/{id}/approvals?limit=&cursor=` | ApprovalListDto: `approvals`, `has_more`, `next_cursor` (keyset page) |
 //! | GET | `/v2/approvals/{id}` | ApprovalDto |
 //! | POST | `/v2/approvals/{id}/decide` | `{approve, decided_by}` -> ApprovalDto; actor auto-resumes |
 //!
+//!
+//! Pagination: the four list routes default to `limit=100`, accept `1..=200`,
+//! and reject invalid `limit`/`after_seq`/`cursor` with JSON `400 invalid_query`.
+//! `after_seq` is a strict decimal u64 lower bound on `seq`; `next_after_seq` is
+//! non-null only while `has_more` is true. List `cursor`/`next_cursor` values are
+//! opaque keyset positions and are non-null only while `has_more` is true; see
+//! the crate README for the full contract and consistency limits. Each page is
+//! an independent read, not a snapshot. Message pages stream the JSONL log
+//! (newline-complete records only; trailing partial lines ignored; integrity
+//! errors match `read_thread_messages`).
 //! `GET /v2/threads/{id}/events` is a Server-Sent Events stream with two
 //! classes of events. Durable state is still polled from the public Engine
 //! read APIs: `message` events carry committed transcript entries (`id` =

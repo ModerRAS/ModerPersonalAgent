@@ -21,13 +21,18 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::Extension;
 use axum::{Json, Router};
+use personal_agent_engine::{
+    ListCursor, DEFAULT_PAGE_LIMIT, MAX_LIST_PAGE_LIMIT, MAX_MESSAGE_PAGE_LIMIT,
+};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::auth;
 use crate::dto::{
     AgentDto, ApprovalDto, ApprovalListDto, CreateAgentRequest, CreateThreadRequest,
-    DecideApprovalRequest, HealthDto, ListThreadsQuery, MessageListDto, RunDto, RunListDto,
-    SubmitMessageRequest, SubmitMessageResponse, ThreadDto, ThreadListDto,
+    DecideApprovalRequest, HealthDto, ListApprovalsQuery, ListMessagesQuery, ListRunsQuery,
+    ListThreadsQuery, MessageListDto, RunDto, RunListDto, SubmitMessageRequest,
+    SubmitMessageResponse, ThreadDto, ThreadListDto,
 };
 use crate::error::ApiError;
 use crate::events::{stream_thread_events, SseConfig};
@@ -117,6 +122,106 @@ fn required_field(value: &str, field: &str) -> Result<String, ApiError> {
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Pagination query parsing
+// ---------------------------------------------------------------------------
+
+/// Version tag of the opaque list cursor payload; bump when its shape changes.
+const CURSOR_VERSION: u8 = 1;
+/// Upper bound on the textual cursor accepted from clients (256 hex chars).
+const MAX_CURSOR_BYTES: usize = 256;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CursorPayload {
+    v: u8,
+    at: i64,
+    id: String,
+}
+
+fn invalid_pagination(message: impl Into<String>) -> ApiError {
+    ApiError::bad_request("invalid_query", message)
+}
+
+/// Parse an optional `limit` query value strictly as decimal ASCII digits.
+/// Missing means [`DEFAULT_PAGE_LIMIT`]; zero, negative, non-numeric, empty
+/// and values above `max` are 400 `invalid_query`.
+fn parse_limit(raw: Option<&str>, max: usize) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_PAGE_LIMIT.min(max));
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid_pagination(format!(
+            "limit must be a decimal integer between 1 and {max}"
+        )));
+    }
+    let limit = raw
+        .parse::<usize>()
+        .map_err(|_| invalid_pagination(format!("limit must be between 1 and {max}")))?;
+    if limit == 0 || limit > max {
+        return Err(invalid_pagination(format!(
+            "limit must be between 1 and {max}"
+        )));
+    }
+    Ok(limit)
+}
+
+/// Parse an optional `after_seq` query value strictly as a decimal u64.
+/// Empty, negative, signed, non-numeric and out-of-range values are 400
+/// `invalid_query`; missing means start from the first message (`None`).
+fn parse_after_seq(raw: Option<&str>) -> Result<Option<u64>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid_pagination(
+            "after_seq must be an unsigned decimal integer",
+        ));
+    }
+    raw.parse::<u64>()
+        .map(Some)
+        .map_err(|_| invalid_pagination("after_seq is out of range"))
+}
+
+/// Encode a keyset position as an opaque cursor: lowercase hex of a small
+/// JSON object. Clients must treat it as opaque and only replay `next_cursor`.
+fn encode_cursor(at: i64, id: &str) -> String {
+    let payload = CursorPayload {
+        v: CURSOR_VERSION,
+        at,
+        id: id.to_owned(),
+    };
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    hex::encode(bytes)
+}
+
+/// Decode a cursor strictly: bounded length, even-length ASCII hex, exact JSON
+/// fields (unknown/missing fields rejected), matching version, non-empty id
+/// and a non-negative timestamp. Any failure is 400 `invalid_query`.
+fn decode_cursor(raw: &str) -> Result<ListCursor, ApiError> {
+    let invalid = || invalid_pagination("cursor is not a valid pagination cursor");
+    if raw.is_empty()
+        || raw.len() > MAX_CURSOR_BYTES
+        || raw.len() % 2 != 0
+        || !raw.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(invalid());
+    }
+    let bytes = hex::decode(raw).map_err(|_| invalid())?;
+    let payload: CursorPayload = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if payload.v != CURSOR_VERSION
+        || payload.at < 0
+        || payload.id.is_empty()
+        || payload.id.len() > 128
+    {
+        return Err(invalid());
+    }
+    Ok(ListCursor {
+        at: payload.at,
+        id: payload.id,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +351,9 @@ async fn create_thread(
     Ok((StatusCode::CREATED, Json(ThreadDto::from(thread))))
 }
 
-/// `GET /v2/threads?owner_agent_id=...` -> `ThreadListDto`.
+/// `GET /v2/threads?owner_agent_id=...&limit=...&cursor=...` -> `ThreadListDto`.
+/// Ordered by `(created_at, id)` ascending; keyset cursor pagination with
+/// default limit 100 and max 200.
 async fn list_threads(
     State(service): State<V2Service>,
     ApiQuery(query): ApiQuery<ListThreadsQuery>,
@@ -262,12 +369,27 @@ async fn list_threads(
             "owner_agent_id query parameter is required",
         ));
     };
+    let limit = parse_limit(query.limit.as_deref(), MAX_LIST_PAGE_LIMIT)?;
+    let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
     // Unknown owners are a 404 rather than an indistinguishable empty list.
     service.engine().get_agent(owner).await?;
-    let threads = service.engine().list_threads(owner).await?;
+    let page = service
+        .engine()
+        .list_threads_page(owner, after.as_ref(), limit)
+        .await?;
+    let next_cursor = if page.has_more {
+        page.items
+            .last()
+            .map(|thread| encode_cursor(thread.created_at, &thread.id))
+    } else {
+        None
+    };
+    let threads = page.items.into_iter().map(ThreadDto::from).collect();
     Ok(Json(ThreadListDto {
         owner_agent_id: owner.to_owned(),
-        threads: threads.into_iter().map(ThreadDto::from).collect(),
+        threads,
+        has_more: page.has_more,
+        next_cursor,
     }))
 }
 
@@ -315,30 +437,59 @@ async fn submit_message(
     ))
 }
 
-/// `GET /v2/threads/{id}/messages` -> `MessageListDto` (all committed entries).
+/// `GET /v2/threads/{id}/messages?after_seq=...&limit=...` -> `MessageListDto`.
+/// One bounded page of committed entries in ascending `seq` order: only
+/// `seq > after_seq` are returned, at most `limit` (default 100, max 200).
+/// The engine streams the JSONL log; the full history is never loaded here.
 async fn get_messages(
     State(service): State<V2Service>,
     ApiPath(thread_id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<ListMessagesQuery>,
 ) -> Result<Json<MessageListDto>, ApiError> {
-    let messages = service.manager().read_messages(&thread_id).await?;
+    let after_seq = parse_after_seq(query.after_seq.as_deref())?;
+    let limit = parse_limit(query.limit.as_deref(), MAX_MESSAGE_PAGE_LIMIT)?;
+    let page = service
+        .engine()
+        .read_thread_messages_page(&thread_id, after_seq, limit)
+        .await?;
     Ok(Json(MessageListDto {
         thread_id,
-        messages,
+        messages: page.messages,
+        next_after_seq: page.next_after_seq,
+        has_more: page.has_more,
     }))
 }
 
-/// `GET /v2/threads/{id}/runs` -> `RunListDto`.
+/// `GET /v2/threads/{id}/runs?limit=...&cursor=...` -> `RunListDto`.
+/// Ordered by `(created_at, id)` ascending; keyset cursor pagination with
+/// default limit 100 and max 200.
 async fn list_runs(
     State(service): State<V2Service>,
     ApiPath(thread_id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<ListRunsQuery>,
 ) -> Result<Json<RunListDto>, ApiError> {
+    let limit = parse_limit(query.limit.as_deref(), MAX_LIST_PAGE_LIMIT)?;
+    let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
     // Check existence explicitly: the engine's list query would return an empty
     // list for an unknown thread, but callers need a 404.
     service.engine().get_thread(&thread_id).await?;
-    let runs = service.engine().list_runs(&thread_id).await?;
+    let page = service
+        .engine()
+        .list_runs_page(&thread_id, after.as_ref(), limit)
+        .await?;
+    let next_cursor = if page.has_more {
+        page.items
+            .last()
+            .map(|run| encode_cursor(run.created_at, &run.id))
+    } else {
+        None
+    };
+    let runs = page.items.into_iter().map(RunDto::from).collect();
     Ok(Json(RunListDto {
         thread_id,
-        runs: runs.into_iter().map(RunDto::from).collect(),
+        runs,
+        has_more: page.has_more,
+        next_cursor,
     }))
 }
 
@@ -364,16 +515,34 @@ async fn cancel_run(
     Ok(Json(RunDto::from(cancelled)))
 }
 
-/// `GET /v2/runs/{id}/approvals` -> `ApprovalListDto`.
+/// `GET /v2/runs/{id}/approvals?limit=...&cursor=...` -> `ApprovalListDto`.
+/// Ordered by `(requested_at, id)` ascending; keyset cursor pagination with
+/// default limit 100 and max 200.
 async fn list_run_approvals(
     State(service): State<V2Service>,
     ApiPath(run_id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<ListApprovalsQuery>,
 ) -> Result<Json<ApprovalListDto>, ApiError> {
+    let limit = parse_limit(query.limit.as_deref(), MAX_LIST_PAGE_LIMIT)?;
+    let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
     service.engine().get_run(&run_id).await?;
-    let approvals = service.engine().approvals_for_run(&run_id).await?;
+    let page = service
+        .engine()
+        .approvals_for_run_page(&run_id, after.as_ref(), limit)
+        .await?;
+    let next_cursor = if page.has_more {
+        page.items
+            .last()
+            .map(|approval| encode_cursor(approval.requested_at, &approval.id))
+    } else {
+        None
+    };
+    let approvals = page.items.into_iter().map(ApprovalDto::from).collect();
     Ok(Json(ApprovalListDto {
         run_id,
-        approvals: approvals.into_iter().map(ApprovalDto::from).collect(),
+        approvals,
+        has_more: page.has_more,
+        next_cursor,
     }))
 }
 

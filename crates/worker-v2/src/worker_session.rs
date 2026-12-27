@@ -5,8 +5,9 @@
 //! `ConnectionGeneration` from `begin_connection` and a mutable
 //! `ProcessSupervisor`. `InMemorySupervisor` is the deterministic fake used by
 //! unit tests; `crate::process_supervisor::OsProcessSupervisor` is the real
-//! OS-backed implementation (Windows Job Objects / Unix process-group
-//! fallback) that can be injected in its place without changing this module.
+//! OS-backed implementation (Windows Job Objects / Linux cgroup v2 when a
+//! delegated root is usable, otherwise the Unix process-group fallback reported
+//! as such) that can be injected in its place without changing this module.
 //!
 //! Rules enforced here:
 //!
@@ -165,8 +166,10 @@ pub enum SupervisorError {
 /// `Ok(ExitEvidence)` from `terminate_and_confirm` after every process in that
 /// scope is gone. This crate ships two implementations: the real
 /// [`crate::process_supervisor::OsProcessSupervisor`] (one Windows Job Object per
-/// attempt; Unix process-group fallback, not cgroup v2) and the deterministic
-/// in-memory [`InMemorySupervisor`] fake used by tests.
+/// attempt; on Linux a cgroup v2 subtree per attempt when a delegated root is
+/// usable, otherwise the explicitly reported process-group fallback that is not
+/// cgroup isolation) and the deterministic in-memory [`InMemorySupervisor`]
+/// fake used by tests.
 pub trait ProcessSupervisor {
     /// Start the job process (tree). Returns a handle that identifies the whole
     /// scope for later termination.

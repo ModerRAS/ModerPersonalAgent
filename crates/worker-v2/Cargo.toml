@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Personal Agent V2 worker runtime core: pure routing, worker session, heartbeat and artifact state machines, a real OS process supervisor (Windows Job Objects, Unix process-group fallback), and a loopback-tested tonic gRPC Brain service + Worker runner with optional TLS/mTLS and an optional SQLite durable Brain with conservative restart recovery (no cgroup v2)"
+description = "Personal Agent V2 worker runtime core: pure routing, worker session, heartbeat and artifact state machines, a real OS process supervisor (Windows Job Objects, Linux cgroup v2 when a delegated root is usable, otherwise an explicitly reported Unix process-group fallback), and a loopback-tested tonic gRPC Brain service + Worker runner with optional TLS/mTLS and an optional SQLite durable Brain with conservative restart recovery"
 
 [dependencies]
 hex.workspace = true

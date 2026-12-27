@@ -4,6 +4,24 @@
 //! boundary around append-only thread logs, content-addressed objects, durable
 //! log intents and exactly-once effect attempts. It has no dependency on the
 //! frozen V1 database or agent runtime.
+//!
+//! ## Bounded pagination
+//!
+//! Read-only pagination is additive; the unpaged APIs keep their behaviour:
+//!
+//! - [`Engine::read_thread_messages_page`] streams the thread JSONL log with a
+//!   buffered reader and returns at most `limit` (1..=200) committed messages
+//!   after an optional `after_seq` as a [`MessagePage`] (`messages`,
+//!   `next_after_seq`, `has_more`). Only newline-terminated records count and
+//!   validation matches [`Engine::read_thread_messages`].
+//! - [`Engine::list_threads_page`], [`Engine::list_runs_page`] and
+//!   [`Engine::approvals_for_run_page`] return bounded keyset pages as a
+//!   [`ListPage`] (`items`, `has_more`) ordered by `(created_at, id)` or
+//!   `(requested_at, id)`; pass the last item as a [`ListCursor`] (`at`, `id`).
+//!
+//! Page reads are independent views (not a cross-call snapshot). `limit` values
+//! outside `1..=MAX_LIST_PAGE_LIMIT` / `1..=MAX_MESSAGE_PAGE_LIMIT` are
+//! rejected with [`EngineError::Conflict`].
 
 pub mod actor;
 pub mod engine;

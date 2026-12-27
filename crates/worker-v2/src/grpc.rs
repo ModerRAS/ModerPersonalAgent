@@ -90,10 +90,14 @@
 //!   blocks a worker thread while waiting for exit. Exit *confirmation* for
 //!   cancel/shutdown uses the supervisor's bounded blocking API inline.
 //!
-//! Linux cgroup v2, orphan recovery, a job allow-list/tool layer, HTTP/Web/auth,
-//! reconnect jitter, DNS refresh/address discovery, Brain failover,
-//! TLS certificate persistence and multi-process high availability are out of
-//! scope. Linux execution uses the existing Unix process-group fallback.
+//! Orphan recovery beyond best-effort startup cleanup of stale cgroup scopes,
+//! cgroup controller/resource limits, a dedicated low-privilege job account, a
+//! job allow-list/tool layer, HTTP/Web/auth, reconnect jitter, DNS
+//! refresh/address discovery, Brain failover, TLS certificate persistence and
+//! multi-process high availability are out of scope. Linux execution uses
+//! `OsProcessSupervisor`'s cgroup v2 mode only when a delegated root is usable;
+//! otherwise it honestly falls back to process-group isolation (not cgroup
+//! isolation). Inspect `OsProcessSupervisor::isolation_mode()`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

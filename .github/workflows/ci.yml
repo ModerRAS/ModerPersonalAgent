@@ -37,6 +37,36 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      # 尽力而为地为 Linux 测试准备一个独立的委托 cgroup v2 子目录并导出
+      # PA_WORKER_CGROUP_ROOT。准备失败只发 warning、不设 env、不让 workflow 失败；
+      # worker-v2 会诚实报告 ProcessGroupFallback，cgroup 测试打印 SKIP 并以退出码 0 返回。
+      # 非 root 迁移需要目标 cgroup.procs 与“源/目标公共祖先”的 cgroup.procs 可写
+      # （cgroup v2 delegation containment）；托管 runner 是全新的一次性 VM，因此这里把
+      # /sys/fs/cgroup 根自己的 cgroup.procs 也 chown 给 runner 用户。
+      - name: 准备 Linux cgroup v2 委托根（尽力而为）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -u
+          root="/sys/fs/cgroup/personal-agent-ci-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}"
+          if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
+            echo "::warning title=Linux cgroup v2 unavailable::/sys/fs/cgroup/cgroup.controllers 不存在；worker-v2 cgroup 测试会打印 SKIP 并验证诚实回退。"
+            exit 0
+          fi
+          if sudo mkdir -p "$root" \
+            && sudo chown -R "$(id -u):$(id -g)" "$root" \
+            && sudo chown "$(id -u):$(id -g)" /sys/fs/cgroup/cgroup.procs \
+            && [ -w "$root" ] \
+            && [ -w "$root/cgroup.procs" ] \
+            && [ -e "$root/cgroup.events" ] \
+            && [ -e "$root/cgroup.kill" ] \
+            && [ -w /sys/fs/cgroup/cgroup.procs ]; then
+            echo "PA_WORKER_CGROUP_ROOT=$root" >> "$GITHUB_ENV"
+            echo "Prepared delegated cgroup v2 root: $root"
+          else
+            echo "::warning title=Linux cgroup v2 unavailable::无法准备可写的委托 cgroup v2 根；worker-v2 cgroup 测试会打印 SKIP 并验证 ProcessGroupFallback 的诚实报告（不宣称 cgroup 隔离）。"
+          fi
+
       - name: 安装 protoc（Windows）
         if: runner.os == 'Windows'
         run: choco install protoc -y --no-progress

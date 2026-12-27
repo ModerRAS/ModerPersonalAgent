@@ -14,6 +14,7 @@ members = [
     "crates/agent-loop",
     "crates/engine",
     "crates/v2-api",
+    "crates/v2-node",
 ]
 
 [workspace.package]

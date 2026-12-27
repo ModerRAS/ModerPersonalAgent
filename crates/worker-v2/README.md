@@ -6,8 +6,10 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
  > **Status: protocol core + real OS process supervision + loopback-tested gRPC runtime**
  > (still not a production Worker or Brain). Routing, worker session, heartbeat and artifact-upload
  > state machines remain pure, deterministic, in-memory and clock-injected. `process_supervisor`
- > spawns and supervises **real** OS processes behind the `ProcessSupervisor` trait (one Windows Job
- > Object per attempt, or a Unix process-group fallback, not cgroup v2). `grpc` now implements the
+ > spawns and supervises **real** OS processes behind the `ProcessSupervisor` trait: one Windows Job
+ > Object per attempt; on Linux a cgroup v2 subtree per attempt when a delegated root is usable,
+ > otherwise the explicitly reported Unix process-group fallback (not cgroup isolation).
+ > `IsolationMode` / `OsProcessSupervisor::isolation_mode()` report what is really used. `grpc` now implements the
 > generated `WorkerV2` service (bidi `Attach` + three unary RPCs) and a real Worker runner using
 > the generated client stub: pairing/credential Hello, heartbeat/config ACK, two-phase job
 > handshake, real command execution, result/failure, confirmed cancellation and artifact frames.
@@ -20,8 +22,9 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 > exponential backoff and saved-credential reuse lives in `WorkerGrpcRunner::run_reconnecting`
 > (see "Worker automatic reconnect" below). Still absent: CSPRNG credentials, reconnect jitter,
 > DNS refresh/address discovery or Brain failover, job timeout enforcement, worker-side artifact
-> upload, cgroup v2 isolation, restricted job account, orphan recovery after a supervisor crash,
-> certificate rotation/revocation, secret storage, production TLS policy, runnable binaries or
+> upload, cgroup resource controllers/limits, restricted job account, full crash-proof orphan
+> recovery (only best-effort startup cleanup of stale cgroup scopes is implemented), certificate
+> rotation/revocation, secret storage, production TLS policy, runnable binaries or
 > production Brain. See "gRPC runtime" below.
 
 ## Layout
@@ -33,8 +36,11 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 | `src/routing.rs` | Brain-side routing and two-phase start state machine (`BrainState`), plus serializable snapshot export/validation and conservative `recover_after_restart` used by the durable runtime. |
 | `src/worker_session.rs` | Worker-side session state machine (`WorkerSession`), `ProcessSupervisor` trait and `InMemorySupervisor` fake. |
 | `src/process_supervisor/mod.rs` | Real `OsProcessSupervisor` (implements `ProcessSupervisor`), `ProcessCommand` + `arguments_json` command decoding, natural-exit observation (`try_wait` / `wait_for_exit`), job accounting (`scope_process_count`), release/drop cleanup policy. |
+| `src/process_supervisor/isolation.rs` | Public `IsolationMode` (`windows-job-object` / `linux-cgroup-v2` / `unix-process-group-fallback`) plus pure scope-name sanitization, cgroup parser and mountinfo helpers with 8 cross-platform unit tests. |
 | `src/process_supervisor/windows.rs` | Windows backend: Job Object per attempt (`KILL_ON_JOB_CLOSE`, no breakaway flags), `CreateProcessW` suspended → `AssignProcessToJobObject` → `ResumeThread`, `TerminateJobObject` + job-handle wait + accounting confirmation, NUL standard handles with a one-handle inheritance list. |
-| `src/process_supervisor/unix.rs` | Unix backend (**process-group fallback, not cgroup v2**): `process_group(0)`, `kill(-pgid, SIGKILL)`, `kill(-pgid, 0) == ESRCH` confirmation and root reaping. |
+| `src/process_supervisor/linux_cgroup.rs` | **Linux only** (`cfg(target_os = "linux")`): delegated cgroup v2 root probe (`PA_WORKER_CGROUP_ROOT` or the `cgroup2` mount from `/proc/self/mountinfo`), per-attempt `pa-w-...` scope creation, async-signal-safe `pre_exec` self-migration into `cgroup.procs`, `cgroup.kill` + `cgroup.events populated 0` + empty `cgroup.procs` confirmation, bounded empty-directory removal and best-effort startup cleanup of stale dead-owner scopes. |
+| `src/process_supervisor/linux.rs` | **Linux only**: `PlatformProcess` in cgroup v2 mode or the explicitly reported process-group fallback; spawn placement verification, terminate/natural-exit/drop confirmation, `scope_process_count` from `cgroup.procs` in cgroup mode. |
+| `src/process_supervisor/unix.rs` | Non-Linux Unix backend, unchanged (**process-group fallback, not cgroup v2**): `process_group(0)`, `kill(-pgid, SIGKILL)`, `kill(-pgid, 0) == ESRCH` confirmation and root reaping. On Linux this fallback lives in `linux.rs` so it can be reported explicitly. |
 | `src/heartbeat.rs` | Heartbeat configuration negotiation (`HeartbeatMonitor` on the Brain, `HeartbeatAgent` on the Worker) and ACK-gated offline thresholds. |
 | `src/artifact_upload.rs` | In-memory ordered, bounded, SHA-256-verified chunked artifact upload receiver (`ArtifactUploadStore`). |
 | `src/grpc.rs` | Shared gRPC runtime module (`pub mod grpc`): error type, protocol constants, re-exports of the Brain service, `BrainTlsConfig` and Worker runner; private `tls` helper module. |
@@ -48,11 +54,12 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 | `tests/grpc_persistence.rs` | 7 real restart/crash-recovery end-to-end tests over temp SQLite files + loopback gRPC + real marker processes: artifact/result survival, durably queued jobs executing once after reconnect, Running and Start-sent process-kill recovery to Unknown without replay, persisted credential/fence/pairing single-use/auto-id, artifact-backed result after restart, corrupt/foreign schema rejection. Contains one ignored child-process crash fixture driven by the two process-kill tests. |
 | `tests/grpc_tls.rs` | 11 real TLS/mTLS loopback tests with an in-memory `rcgen` PKI: TLS register + echo job, IP SAN without domain override, wrong CA, wrong domain, malformed/missing TLS config (Worker + Brain), mTLS success, mTLS without client certificate, mTLS with untrusted client CA, Debug redaction. |
 | `tests/os_process_supervisor.rs` | Windows real-process integration tests (natural exit, terminate + confirm, job tree kill, env/cwd forwarding, invalid spawn, drop cleanup, session cancel confirmed by a real Job Object). |
-| `tests/os_process_supervisor_linux.rs` | Linux-gated real-process tests for the process-group fallback. Authored but **not executed** on the Windows-only development host. |
+| `tests/os_process_supervisor_linux.rs` | 6 Linux-gated real-process tests that explicitly force `.with_process_group_fallback()` and keep exercising PGID behavior even when CI delegates cgroup v2. Not compiled/executed on the Windows host. |
+| `tests/os_process_supervisor_cgroup_linux.rs` | 8 Linux-gated real cgroup v2 tests (auto-detection, cancel with `setsid` + double-forked descendants, natural exit with lingering `setsid` descendant, short-lived natural exit, failed-spawn cleanup, invalid-root honest fallback, stale-scope startup cleanup, supervisor drop). Require `PA_WORKER_CGROUP_ROOT`; print a clear `SKIP` diagnostic with the reported mode when genuinely unavailable; authored on Windows, real execution is delegated to Ubuntu CI. |
 
 `#![deny(unsafe_op_in_unsafe_fn)]`; edition 2021, workspace `rust-version = "1.85"`. `unsafe` is confined
-to the OS FFI in `src/process_supervisor/{mod,windows,unix}.rs` (every `unsafe` block carries a `SAFETY:`
-comment) plus one `unsafe impl Send` for the private `SendSupervisor` newtype in `src/grpc_worker.rs`
+to the OS FFI in `src/process_supervisor/{mod,windows,unix,linux,linux_cgroup}.rs` (every `unsafe` block
+carries a `SAFETY:` comment) plus one `unsafe impl Send` for the private `SendSupervisor` newtype in `src/grpc_worker.rs`
 (see the gRPC section); the protocol state machines remain safe code. Dependencies reuse workspace crates (`prost`,
 `tonic` with its `tls` feature, `tokio` (direct, for the async runtime/net/sync/time), `tokio-stream` (with `sync` + `net` features enabled in this crate), `sha2`, `hex`, `thiserror`, `serde`, `serde_json`, `sqlx` 0.8 with `runtime-tokio` + `sqlite` + `migrate` + `macros`) plus direct dependency `rustls-pemfile = "2"` for eager PEM validation, build-dependency `tonic-build = 0.12`, and dev-dependencies `rcgen = "0.13"` for in-memory test certificates and `tempfile` for durable-store tests; target-specific `windows-sys 0.61.2` (Win32 Foundation/Security/FileSystem/JobObjects/Threading features) and `libc 0.2`.
 No root `Cargo.toml` was edited for this crate. Cargo added `serde`, `sqlx` and dev-dependency `tempfile` to the `personal-agent-worker-v2` dependency list in `Cargo.lock`; all were already workspace dependencies and no new package version was introduced.
@@ -199,25 +206,91 @@ It owns one OS scope per spawned attempt and tracks handles until `release`.
   A timeout returns `ConfirmationTimeout`, any API failure `ConfirmationFailed`; neither is exit evidence.
   Child descendants are not leaked: closing the last job handle (including in `Drop`) triggers
   `KILL_ON_JOB_CLOSE`. Nested jobs require Windows 8 / Server 2012 or later.
-* **Unix guarantees (fallback only).** The root starts via `std::process::Command` in a new process group
+* **Linux cgroup v2 guarantees (only when `isolation_mode() == IsolationMode::CgroupV2`).** A dedicated
+  delegated cgroup v2 directory (Linux 5.14+ for `cgroup.kill`) is probed once per supervisor: it must be
+  an absolute existing cgroup v2 directory (`cgroup.controllers` present), a throw-away child cgroup must
+  be creatable and expose `cgroup.procs`, `cgroup.events` and `cgroup.kill`, and cgroup v2 delegation
+  containment must allow this process to migrate children into it (write access to the destination
+  `cgroup.procs` and to the `cgroup.procs` of the common ancestor with the caller's current cgroup). The
+  probe directory is always removed with bounded retries on `EBUSY`/`ENOTEMPTY`. Each attempt creates a
+  fresh unique directory `pa-w-<owner_pid>-<seq>-<rand>-<sanitized job>-<sanitized attempt>` under the
+  root before spawn. In `pre_exec` the child writes its own pid to the scope's `cgroup.procs` using only
+  async-signal-safe raw syscalls (`getpid`/`open`/`write`/`close`) with the path and pid text prepared
+  before `fork`; a failed write fails `spawn`. After spawn the parent verifies the root pid is listed in
+  `cgroup.procs` (a root that already exited as a zombie is acceptable because the `pre_exec` write had
+  to succeed for `spawn` to return); an unlisted running root is killed and cleaned up before returning
+  `SpawnFailed`. Descendants inherit the cgroup across `setsid` and double-fork. `terminate_and_confirm`
+  writes `1` to `cgroup.kill` and returns `Ok(evidence)` only after the root was reaped and BOTH
+  `cgroup.events` reports `populated 0` AND `cgroup.procs` is empty; natural root exit with lingering
+  descendants kills them the same way and returns the real root exit code only after that confirmation.
+  Timeouts return `ConfirmationTimeout` and operation errors `ConfirmationFailed`; neither is success or
+  evidence. Empty scope directories are removed with a bounded retry on `EBUSY`/`ENOTEMPTY`; removal
+  failure leaves the real exit code intact and is reported as `scope directory removal pending` in
+  `evidence.detail`. `scope_process_count` returns the number of pids in `cgroup.procs` (at least 1 while
+  `populated` is set). Startup probes best-effort reclaim stale `pa-w-...` scopes whose recorded owner
+  supervisor pid no longer exists under the delegated root (kills via `cgroup.kill`, waits briefly for
+  `populated 0`, removes only when empty); live owners' scopes are never touched.
+* **Linux process-group fallback (not cgroup v2).** Used when `PA_WORKER_CGROUP_ROOT` / the auto-detected
+  `cgroup2` mount is missing, not writable, not cgroup v2, lacks `cgroup.kill`, or fails the delegation
+  permission check, and also when `.with_process_group_fallback()` is called explicitly. The supervisor
+  reports `IsolationMode::ProcessGroupFallback` (`unix-process-group-fallback`) and emits a one-time
+  stderr warning for automatic/unusable-root fallback (none for the explicit request). In this mode no
+  cgroup directory is created or claimed and `cgroup_root()` is `None`.
+* **Unix guarantees (process-group fallback, not cgroup v2).** The root starts via `std::process::Command` in a new process group
   (`process_group(0)`, `pgid == root pid`), stdio on `/dev/null`. `terminate_and_confirm` sends
   `SIGKILL` to `-pgid`, reaps the root (`try_wait`/`waitpid`) and returns `Ok` only once `kill(-pgid, 0)`
   reports `ESRCH`. `exit_code` is the real code on natural exit and `None` when the root was signaled.
-  `scope_process_count` only reports `1`/`0` (group non-empty/empty) on Unix. **This is not cgroup v2:**
-  a descendant that calls `setsid` or double-forks out of the group escapes the scope.
+  In fallback mode `scope_process_count` only reports `1`/`0` (group non-empty/empty). **This is not
+  cgroup isolation:** a descendant that calls `setsid` or double-forks out of the group escapes the
+  scope. On Linux this path lives in `linux.rs`; non-Linux Unix keeps `unix.rs` unchanged.
 * **Natural exit.** `try_wait(&handle) -> Result<Option<ExitEvidence>, SupervisorError>` (non-blocking) and
   `wait_for_exit(&handle, timeout_ms) -> Result<Option<ExitEvidence>, SupervisorError>` (`Ok(None)` on
   timeout, never evidence) report natural exit only when the whole scope is empty. If the root exits
-  while descendants remain, those leftovers are terminated first. `scope_process_count(&handle)`
-  returns kernel job accounting (`ActiveProcesses`) on Windows. `tracked_process_count()` /
-  `is_tracked(&handle)` expose bookkeeping.
+  while descendants remain, those leftovers are terminated first (cgroup v2: `cgroup.kill` +
+  `populated 0` + root reaped confirmation). `scope_process_count(&handle)` returns kernel job
+  accounting (`ActiveProcesses`) on Windows, pids listed in `cgroup.procs` in Linux cgroup v2 mode,
+  and `0`/`1` in process-group fallback. `tracked_process_count()` / `is_tracked(&handle)` expose
+  bookkeeping.
 * **Idempotence / retry / release.** Once exit is confirmed, repeated `terminate_and_confirm`, `try_wait`
   and `wait_for_exit` return the stored evidence until `release(&handle)`. A `ConfirmationTimeout` or
   `ConfirmationFailed` keeps the handle tracked so the call can be retried. `release` forgets an
   already-empty scope; if processes are still alive it terminates them and waits up to
   `release_wait_ms` (`with_release_wait_ms`, default 5 s), keeping the entry tracked if unconfirmed.
-  Dropping the supervisor calls `TerminateJobObject` / sends `SIGKILL` for every remaining scope, waits
-  up to 2 s per scope, then closes handles. Unknown handles yield `SupervisorError::UnknownProcess`.
+  Dropping the supervisor calls `TerminateJobObject` / `cgroup.kill` / sends `SIGKILL` for every
+  remaining scope, waits up to 2 s per scope, then closes handles / makes a final bounded attempt to
+  remove empty cgroup scopes. Unknown handles yield `SupervisorError::UnknownProcess`.
+
+### Linux cgroup v2 mode: API, environment, limits
+
+* **Mode reporting (all targets).** `OsProcessSupervisor::isolation_mode() -> IsolationMode` returns
+  `IsolationMode::WindowsJobObject` on Windows, `IsolationMode::CgroupV2` on Linux only when a delegated
+  cgroup v2 root was probed usable, and `IsolationMode::ProcessGroupFallback` otherwise (including all
+  non-Linux Unix targets). `IsolationMode::as_str()` yields `windows-job-object`, `linux-cgroup-v2` or
+  `unix-process-group-fallback`; `is_cgroup_v2()` / `is_process_group_fallback()` are convenience checks.
+* **Root selection (Linux).** `PA_WORKER_CGROUP_ROOT` (`CGROUP_ROOT_ENV_VAR`; read by
+  `OsProcessSupervisor::new()`) points at a pre-created delegated cgroup v2 directory. When it is unset or
+  empty, the first `cgroup2` mount in `/proc/self/mountinfo` is probed (usually `/sys/fs/cgroup`).
+  `OsProcessSupervisor::with_cgroup_root(path)` overrides the environment for one supervisor;
+  `with_process_group_fallback()` forces the documented fallback; `cgroup_root() -> Option<&Path>`
+  returns the canonical root in cgroup mode and `None` in fallback. The supervisor does not mount
+  cgroup2, chown directories, enable controllers or elevate privileges.
+* **Delegation requirement.** Because the worker process is normally not root, cgroup v2 delegation
+  containment requires write access to the destination `cgroup.procs` and to the `cgroup.procs` of the
+  common ancestor between the worker's current cgroup and the delegated root. The Linux CI preparation
+  step creates a child of `/sys/fs/cgroup`, chowns it to the runner user and makes
+  `/sys/fs/cgroup/cgroup.procs` writable by the runner user for the ephemeral hosted VM; without that,
+  the probe honestly reports fallback (and cgroup tests print `SKIP` with the mode).
+* **Not claimed.** No cgroup resource controllers or limits (`cpu.max`, `memory.max`, ...), no cgroup
+  namespace/mount setup, no dedicated low-privilege job account or Worker credential separation. Stale
+  scope recovery is best-effort startup cleanup under a dedicated root only; there is no daemon or
+  cross-process recovery protocol, and pid reuse simply makes cleanup skip a stale scope. If PID 1 in a
+  container never reaps reparented zombies, `cgroup.events populated` can remain `1` after `cgroup.kill`;
+  the supervisor then reports `ConfirmationTimeout` rather than false success.
+* **Verification honesty.** Real Linux cgroup v2 tests (`tests/os_process_supervisor_cgroup_linux.rs`, 8
+  tests) were authored on a Windows host and cannot be executed there. Local verification covers
+  Windows behavior, cross-platform pure parser/name unit tests and Linux-target `cargo clippy
+  --all-targets -D warnings` using a scratch crate with stubbed `worker_session` types. Real execution is
+  performed by the Ubuntu GitHub Actions job.
 
 ### `heartbeat`
 
@@ -650,8 +723,10 @@ derivation, persistence gaps or any other limitation below.
   (`arguments_json` is executed as given by the supervisor).
 * Worker-side artifact upload is not implemented; artifact frames are Brain-side only (tested with a
   raw generated client). No stdout/stderr capture or artifact-backed results from the default handler.
-* Linux was not executed here (Windows-only host): Unix code paths compile-gated only; cgroup v2 is not
-  implemented (Unix remains a process-group fallback).
+* Linux real-process tests were not executed on the Windows development host. Linux cgroup v2 mode is
+  implemented and gated by an honest capability probe; without a usable delegated root it reports
+  `IsolationMode::ProcessGroupFallback` (not cgroup isolation). Real cgroup v2 behavior is verified only
+  by the Ubuntu CI job (see the Linux cgroup v2 section above).
 
 ### Loopback test evidence (`tests/grpc_e2e.rs`, 9 tests, Windows)
 
@@ -808,6 +883,44 @@ deterministic backoff sequence, builder/validation errors, retry-classification 
 aggregation, and the missing-`with_reconnect` config error.
 ## Tests and verification
 
+### After adding Linux cgroup v2 isolation (this round)
+
+Local Windows host verification used exclusive target/temp directories
+`C:\Users\ModerRAS\AppData\Local\Temp\pa-cgroup-r7-target` and
+`C:\Users\ModerRAS\AppData\Local\Temp\pa-cgroup-r7-temp`:
+
+```powershell
+$env:CARGO_TARGET_DIR='C:\Users\ModerRAS\AppData\Local\Temp\pa-cgroup-r7-target'
+$env:TEMP='C:\Users\ModerRAS\AppData\Local\Temp\pa-cgroup-r7-temp'; $env:TMP=$env:TEMP
+cargo fmt -p personal-agent-worker-v2 -- --check
+cargo clippy --offline -p personal-agent-worker-v2 --all-targets -- -D warnings
+cargo test --offline -p personal-agent-worker-v2 --no-fail-fast -- --test-threads=1
+```
+
+Results: `cargo fmt --check` clean; `cargo clippy ... -D warnings` clean; **146 passed, 0 failed,
+1 ignored** = 95 lib unit tests (87 previous + 8 new `process_supervisor::isolation` tests for
+`IsolationMode`, scope-name sanitization/traversal rejection, `cgroup.events`/`cgroup.procs` parsers,
+`mountinfo` unescaping and common-ancestor calculation) + 49 Windows integration tests across
+`grpc_e2e`, `grpc_persistence` (1 ignored child-process crash fixture), `grpc_reconnect`, `grpc_tls`,
+`handshake_flow` and `os_process_supervisor` (including a new test that Windows reports
+`IsolationMode::WindowsJobObject`) + 2 doc-tests. Windows behavior is unchanged and the
+public API changes are additive (`IsolationMode`, `CGROUP_ROOT_ENV_VAR`, `isolation_mode()`,
+`with_cgroup_root`, `with_process_group_fallback`, `cgroup_root`).
+
+The Linux-gated files (6 fallback tests explicitly using `.with_process_group_fallback()` in
+`tests/os_process_supervisor_linux.rs` + 8 new real cgroup v2 tests in
+`tests/os_process_supervisor_cgroup_linux.rs`) are not compiled on Windows. Because the full crate's C
+dependencies need `x86_64-linux-gnu-gcc` (absent here), a temporary scratch crate with only
+`worker_session` types stubbed was used to compile the real `process_supervisor/{mod,isolation,linux,linux_cgroup}.rs`
+and both Linux test files for `x86_64-unknown-linux-gnu`; `cargo clippy --offline --target
+x86_64-unknown-linux-gnu --all-targets -- -D warnings` passed. That is a compile/lint check only:
+**real Linux cgroup v2 execution has not been observed on this host** and depends on the Ubuntu CI job
+(push by Lead), whose Linux test step is preceded by a cgroup v2 preparation step that exports
+`PA_WORKER_CGROUP_ROOT` only when a delegated root could actually be prepared. If the variable is
+absent, cgroup tests print explicit `SKIP` diagnostics (including the reported `IsolationMode`); if it
+is set, the auto-detection test requires `IsolationMode::CgroupV2` and fails loudly instead of
+silently passing in fallback. The explicit process-group fallback suite always runs.
+
 ```powershell
 $env:CARGO_TARGET_DIR='C:\Users\ModerRAS\AppData\Local\Temp\pa-grpc-tls-target'
 $env:TEMP='C:\Users\ModerRAS\AppData\Local\Temp\pa-grpc-tls-temp'; $env:TMP=$env:TEMP
@@ -858,9 +971,13 @@ personal-agent-worker-v2 -- --check` and `cargo clippy --offline -p personal-age
 --all-targets -- -D warnings` are clean, built offline with rustc 1.99.1 / cargo against the local
 cache and workspace `rust-version = 1.85`.
 
-**Linux is unverified-run here.** Only the `x86_64-pc-windows-msvc` Rust target is installed and WSL is
-absent, so `src/process_supervisor/unix.rs` and `tests/os_process_supervisor_linux.rs` (6 tests) were
-source-reviewed but could not be compiled or executed. Do not claim cgroup v2 or a verified Linux run.
+**Historical note (process-group fallback round):** at that stage Linux was unverified-run here;
+only `x86_64-pc-windows-msvc` was exercised and `unix.rs` / `tests/os_process_supervisor_linux.rs` (6
+tests) were source-reviewed. The current round adds the cgroup v2 backend above; local Windows
+compilation of the Linux modules and tests was checked with the Linux target through the scratch
+crate described in the current-round subsection, but **no real Linux run or cgroup v2 execution has
+been observed on the Windows host**. Do not claim a verified Linux cgroup run until the Ubuntu CI
+job reports its results.
 At that stage, the Windows-only edits were confined to `crates/worker-v2/**`, the root `Cargo.toml` (two workspace
 dependency lines: `libc = "0.2"`, `windows-sys = "0.61.2"`) and `Cargo.lock` (three dependency names
 added to the existing `personal-agent-worker-v2` package entry; no new package/version). No commit or push.
@@ -877,17 +994,21 @@ Coverage highlights (in-module `#[cfg(test)]` tests plus the integration tests n
 | Cross-module flow | Brain routing + Worker session + fake supervisor driven with generated frames: dispatch -> accept -> commit -> take start -> spawn -> started -> natural result; cancel request -> confirmed JobCancelled -> Brain Cancelled with late result rejected; disconnect before start handed out requeues attempt 2/token 2 across reconnect; disconnect after start handed out -> Unknown on both sides, next FIFO job dispatched under a fresh connection. |
 | Process command decoding (unit) | `argv` form with `cwd`/`env`/`clear_env`; `program`+`args` form; bare-array shorthand using `tool_name`; invalid JSON/ambiguous mixing/empty argv/missing program; unknown keys and wrong types; empty program, embedded NUL, empty or `=`-containing env names; builder. |
 | Real process supervisor (Windows integration) | `cmd.exe /D /C exit 7` natural exit evidenced with code 7 and `active_processes=0`, stable repeated observation, idempotent terminate, `UnknownProcess` after release; running PowerShell `Start-Sleep 30` terminated with code 137 within 5 s, no leak, idempotent repeat, `wait_for_exit` timeout is `Ok(None)`; invalid program (CreateProcessW error), invalid arguments and missing cwd fail spawn with nothing tracked; env overlay + inherited env + working directory observed from the child; PowerShell root spawning a real PowerShell child via .NET with `UseShellExecute=false` — job accounting sees >= 2 and `TerminateJobObject` kills both root and child; root exits naturally leaving a 30 s descendant — natural exit is evidenced with the root's code only after the descendant is killed; `release` on a root-exited scope with a live descendant kills it; `WorkerSession::handle_cancel` with `OsProcessSupervisor` emits `JobCancelled { exit_confirmed: true }` only after the real job is empty, releases the handle, late cancel is `AlreadyTerminal`; dropping the supervisor kills two running scopes; zero-timeout termination returns either confirmed evidence or a retryable `ConfirmationTimeout`, never unconfirmed success. |
-| Real process supervisor (Linux integration, not run here) | Gated `target_os = "linux"`: natural exit; SIGKILL of `sh` + background `sleep` process group; natural root exit with lingering descendant; env/cwd forwarding; invalid spawn; drop cleanup. |
+| Real process supervisor (Linux fallback integration, not run on the Windows host) | Gated `target_os = "linux"`: 6 tests explicitly forcing `.with_process_group_fallback()` — natural exit; SIGKILL of `sh` + background `sleep` process group; natural root exit with lingering descendant; env/cwd forwarding; invalid spawn; drop cleanup. |
+| Real process supervisor (Linux cgroup v2 integration, not run on the Windows host) | Gated `target_os = "linux"`: 8 tests requiring `PA_WORKER_CGROUP_ROOT` — auto-detection reporting `linux-cgroup-v2`; `setsid` + double-forked descendants share the root's cgroup scope, are listed in `cgroup.procs`, and `cgroup.kill` confirms `populated 0` + removal; natural root exit with lingering `setsid` descendant reclaims it and returns the real exit code (7); short-lived natural exit evidence includes removal; failed spawn/bad cwd leave no scope; invalid/relative/missing roots report `ProcessGroupFallback` honestly while still supervising; startup cleanup reclaims a stale dead-owner scope and leaves a live-owner scope; dropping the supervisor kills the scope and removes its directory. |
 
-## Explicitly not implemented (next round)
+## Explicitly not implemented (remaining gaps)
 
 * Production auth: pairing-code expiry, revocation API, rate limiting and OS-random (CSPRNG)
   credentials. Pairing-code/credential persistence as SHA-256 verifiers and hashed-at-rest storage are
   implemented for the opt-in durable Brain (see "Durable SQLite runtime" above).
-* Linux cgroup v2 isolation (`cgroup.kill`, `cgroup.events` `populated=0`), per-job cgroup scopes and
-  persistent/system-level cleanup of scopes after a supervisor crash; the Unix path here is only a
-  process-group fallback that `setsid`/double-fork can escape. Container PID-namespace/systemd
-  control-group deployment wiring is also absent.
+* Cgroup v2 resource controllers/limits (`cpu.max`, `memory.max`, ...), cgroup namespace/mount setup,
+  and full persistent/system-level cleanup of scopes after a supervisor crash beyond best-effort
+  startup cleanup of stale dead-owner `pa-w-...` scopes under a dedicated delegated root. Per-job
+  cgroup v2 scopes with `cgroup.kill` + `cgroup.events populated=0` confirmation ARE implemented when a
+  delegated root is usable (see the Linux cgroup v2 sections above); without one the supervisor
+  reports `ProcessGroupFallback` and that fallback remains escapable by `setsid`/double-fork. Container
+  PID-namespace/systemd unit deployment wiring is also absent.
 * Dedicated low-privilege OS account/restricted token for jobs (design §3.6 separation of the Worker
   supervisor from job execution privileges),
   tool/command allow-lists, filesystem/workspace policy, and approval enforcement — the real supervisor

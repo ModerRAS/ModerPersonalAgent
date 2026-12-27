@@ -254,6 +254,45 @@ impl Engine {
         rows.into_iter().map(ThreadRow::into_info).collect()
     }
 
+    /// Bounded keyset page of threads owned by `owner_agent_id`, ordered by
+    /// `(created_at, id)` ascending. `after` is the position of the last item
+    /// of the previous page; rows strictly after it are returned. At most
+    /// `limit` items are returned and at most `limit + 1` rows are fetched to
+    /// report `has_more`. `limit` must be in `1..=MAX_LIST_PAGE_LIMIT`.
+    pub async fn list_threads_page(
+        &self,
+        owner_agent_id: &str,
+        after: Option<&ListCursor>,
+        limit: usize,
+    ) -> Result<ListPage<ThreadInfo>, EngineError> {
+        validate_list_limit(limit)?;
+        let fetch = (limit + 1) as i64;
+        let rows = match after {
+            Some(cursor) => {
+                sqlx::query_as::<_, ThreadRow>(
+                    "SELECT id, owner_agent_id, purpose, metadata_json, head_entry_id, head_seq, next_seq, revision, created_at FROM threads WHERE owner_agent_id = ? AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT ?"
+                )
+                .bind(owner_agent_id)
+                .bind(cursor.at)
+                .bind(cursor.at)
+                .bind(&cursor.id)
+                .bind(fetch)
+                .fetch_all(&self.inner.db)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, ThreadRow>(
+                    "SELECT id, owner_agent_id, purpose, metadata_json, head_entry_id, head_seq, next_seq, revision, created_at FROM threads WHERE owner_agent_id = ? ORDER BY created_at, id LIMIT ?"
+                )
+                .bind(owner_agent_id)
+                .bind(fetch)
+                .fetch_all(&self.inner.db)
+                .await?
+            }
+        };
+        finish_list_page(rows, limit, ThreadRow::into_info)
+    }
+
     pub async fn read_thread_messages(
         &self,
         thread_id: &str,
@@ -268,6 +307,61 @@ impl Engine {
                 ThreadRecord::Header(_) => None,
             })
             .collect())
+    }
+
+    /// Read one bounded page of committed transcript messages in ascending
+    /// `seq` order, starting strictly after `after_seq` (from seq 1 when
+    /// `None`), with at most `limit` messages returned.
+    ///
+    /// The JSONL log is scanned incrementally from the start with a buffered
+    /// reader; the whole file is never materialised in memory. Only
+    /// newline-terminated records count: a trailing partial line is ignored,
+    /// and validation matches [`Engine::read_thread_messages`] / recovery
+    /// (`read_committed`): a malformed complete record, a non-contiguous `seq`
+    /// or a duplicate entry id is an integrity error, including corruption
+    /// after the requested page. Only the first `limit` eligible messages are
+    /// retained; scanning continues to EOF to validate the log and to report
+    /// `has_more` accurately without keeping later messages.
+    ///
+    /// Each call is an independent read, not a snapshot: messages appended
+    /// after a page can appear in the next page. `limit` must be in
+    /// `1..=MAX_MESSAGE_PAGE_LIMIT`; the HTTP layer rejects other values with
+    /// 400 before calling this method.
+    pub async fn read_thread_messages_page(
+        &self,
+        thread_id: &str,
+        after_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<MessagePage, EngineError> {
+        if limit == 0 || limit > MAX_MESSAGE_PAGE_LIMIT {
+            return Err(EngineError::Conflict(format!(
+                "message page limit must be between 1 and {MAX_MESSAGE_PAGE_LIMIT}"
+            )));
+        }
+        let info = self.get_thread(thread_id).await?;
+        let log = ThreadLog::attach(self.thread_path(&info.id), &info.id);
+        let mut messages = Vec::with_capacity(limit.min(MAX_MESSAGE_PAGE_LIMIT));
+        let mut has_more = false;
+        log.scan_committed_messages(|message| {
+            if after_seq.is_none_or(|after| message.seq > after) {
+                if messages.len() < limit {
+                    messages.push(message);
+                } else {
+                    has_more = true;
+                }
+            }
+            Ok(())
+        })?;
+        let next_after_seq = if has_more {
+            messages.last().map(|message| message.seq)
+        } else {
+            None
+        };
+        Ok(MessagePage {
+            messages,
+            next_after_seq,
+            has_more,
+        })
     }
 
     /// Append one complete message through a durable log intent.
@@ -670,6 +764,48 @@ impl Engine {
             .fetch_all(&self.inner.db)
             .await?;
         rows.into_iter().map(RunRow::into_run).collect()
+    }
+
+    /// Bounded keyset page of runs for `thread_id`, ordered by `(created_at,
+    /// id)` ascending. `after` is the position of the previous page's last
+    /// item; rows strictly after it are returned. `limit` must be in
+    /// `1..=MAX_LIST_PAGE_LIMIT`.
+    pub async fn list_runs_page(
+        &self,
+        thread_id: &str,
+        after: Option<&ListCursor>,
+        limit: usize,
+    ) -> Result<ListPage<Run>, EngineError> {
+        validate_list_limit(limit)?;
+        let fetch = (limit + 1) as i64;
+        let sql = match after {
+            Some(_) => format!(
+                "SELECT {RUN_COLUMNS} FROM runs WHERE thread_id = ? AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT ?"
+            ),
+            None => format!(
+                "SELECT {RUN_COLUMNS} FROM runs WHERE thread_id = ? ORDER BY created_at, id LIMIT ?"
+            ),
+        };
+        let rows = match after {
+            Some(cursor) => {
+                sqlx::query_as::<_, RunRow>(&sql)
+                    .bind(thread_id)
+                    .bind(cursor.at)
+                    .bind(cursor.at)
+                    .bind(&cursor.id)
+                    .bind(fetch)
+                    .fetch_all(&self.inner.db)
+                    .await?
+            }
+            None => {
+                sqlx::query_as::<_, RunRow>(&sql)
+                    .bind(thread_id)
+                    .bind(fetch)
+                    .fetch_all(&self.inner.db)
+                    .await?
+            }
+        };
+        finish_list_page(rows, limit, RunRow::into_run)
     }
 
     pub async fn renew_run_lease(
@@ -1196,6 +1332,48 @@ impl Engine {
         rows.into_iter().map(ApprovalRow::into_approval).collect()
     }
 
+    /// Bounded keyset page of approvals for `run_id`, ordered by
+    /// `(requested_at, id)` ascending. `after` is the position of the previous
+    /// page's last item; rows strictly after it are returned. `limit` must be
+    /// in `1..=MAX_LIST_PAGE_LIMIT`.
+    pub async fn approvals_for_run_page(
+        &self,
+        run_id: &str,
+        after: Option<&ListCursor>,
+        limit: usize,
+    ) -> Result<ListPage<Approval>, EngineError> {
+        validate_list_limit(limit)?;
+        let fetch = (limit + 1) as i64;
+        let sql = match after {
+            Some(_) => format!(
+                "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE run_id = ? AND (requested_at > ? OR (requested_at = ? AND id > ?)) ORDER BY requested_at, id LIMIT ?"
+            ),
+            None => format!(
+                "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE run_id = ? ORDER BY requested_at, id LIMIT ?"
+            ),
+        };
+        let rows = match after {
+            Some(cursor) => {
+                sqlx::query_as::<_, ApprovalRow>(&sql)
+                    .bind(run_id)
+                    .bind(cursor.at)
+                    .bind(cursor.at)
+                    .bind(&cursor.id)
+                    .bind(fetch)
+                    .fetch_all(&self.inner.db)
+                    .await?
+            }
+            None => {
+                sqlx::query_as::<_, ApprovalRow>(&sql)
+                    .bind(run_id)
+                    .bind(fetch)
+                    .fetch_all(&self.inner.db)
+                    .await?
+            }
+        };
+        finish_list_page(rows, limit, ApprovalRow::into_approval)
+    }
+
     /// Decide a pending approval exactly once. Expiry is checked at the decision
     /// boundary, so an approval whose deadline elapsed can never authorize a new Job.
     pub async fn decide_approval(
@@ -1570,4 +1748,25 @@ pub fn payload_hash(bytes: &[u8]) -> String {
 /// Hash a JSON value with deterministic canonical storage (serde_json map order rules apply).
 pub fn sha256_json<T: serde::Serialize>(value: &T) -> Result<String, EngineError> {
     Ok(sha256_hex(&serde_json::to_vec(value)?))
+}
+
+fn validate_list_limit(limit: usize) -> Result<(), EngineError> {
+    if limit == 0 || limit > MAX_LIST_PAGE_LIMIT {
+        return Err(EngineError::Conflict(format!(
+            "list page limit must be between 1 and {MAX_LIST_PAGE_LIMIT}"
+        )));
+    }
+    Ok(())
+}
+
+/// Turn an over-fetched (`limit + 1`) ordered row set into one bounded page.
+fn finish_list_page<T, R>(
+    mut rows: Vec<R>,
+    limit: usize,
+    map: impl FnMut(R) -> Result<T, EngineError>,
+) -> Result<ListPage<T>, EngineError> {
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    let items = rows.into_iter().map(map).collect::<Result<Vec<_>, _>>()?;
+    Ok(ListPage { items, has_more })
 }

@@ -35,6 +35,45 @@ pub struct DecideApprovalRequest {
 pub struct ListThreadsQuery {
     #[serde(default)]
     pub owner_agent_id: Option<String>,
+    /// Page size as a decimal string (`1..=200`, default 100).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Opaque keyset cursor copied from a previous `next_cursor`.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// Query for `GET /v2/threads/{id}/runs`.
+#[derive(Debug, Deserialize)]
+pub struct ListRunsQuery {
+    /// Page size as a decimal string (`1..=200`, default 100).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Opaque keyset cursor copied from a previous `next_cursor`.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// Query for `GET /v2/runs/{id}/approvals`.
+#[derive(Debug, Deserialize)]
+pub struct ListApprovalsQuery {
+    /// Page size as a decimal string (`1..=200`, default 100).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Opaque keyset cursor copied from a previous `next_cursor`.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// Query for `GET /v2/threads/{id}/messages`.
+#[derive(Debug, Deserialize)]
+pub struct ListMessagesQuery {
+    /// Return only messages with `seq` strictly greater than this decimal u64.
+    #[serde(default)]
+    pub after_seq: Option<String>,
+    /// Page size as a decimal string (`1..=200`, default 100).
+    #[serde(default)]
+    pub limit: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -103,6 +142,10 @@ impl From<ThreadInfo> for ThreadDto {
 pub struct ThreadListDto {
     pub owner_agent_id: String,
     pub threads: Vec<ThreadDto>,
+    /// True when at least one further thread exists after this page.
+    pub has_more: bool,
+    /// Opaque cursor for the next page; `null` when `has_more` is false.
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -154,12 +197,21 @@ impl From<Run> for RunDto {
 pub struct RunListDto {
     pub thread_id: String,
     pub runs: Vec<RunDto>,
+    /// True when at least one further run exists after this page.
+    pub has_more: bool,
+    /// Opaque cursor for the next page; `null` when `has_more` is false.
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct MessageListDto {
     pub thread_id: String,
     pub messages: Vec<MessageEntry>,
+    /// `seq` of the last returned message when `has_more` is true; otherwise
+    /// `null`. Pass it as `after_seq` to fetch the following page.
+    pub next_after_seq: Option<u64>,
+    /// True when at least one further committed message exists after this page.
+    pub has_more: bool,
 }
 
 /// Returned by `POST /v2/threads/{id}/messages` with `202 Accepted` once the
@@ -213,4 +265,8 @@ impl From<Approval> for ApprovalDto {
 pub struct ApprovalListDto {
     pub run_id: String,
     pub approvals: Vec<ApprovalDto>,
+    /// True when at least one further approval exists after this page.
+    pub has_more: bool,
+    /// Opaque cursor for the next page; `null` when `has_more` is false.
+    pub next_cursor: Option<String>,
 }
