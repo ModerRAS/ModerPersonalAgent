@@ -31,11 +31,11 @@ pub const WORKER_GRPC_REGISTER_TIMEOUT_MS: u64 = 10_000;
 /// Polling cadence of the runner loop (heartbeats, process exit, cleanup retry).
 pub const WORKER_GRPC_TICK_INTERVAL_MS: u64 = 10;
 /// How long a shutting-down runner waits for the Brain to end its half of the
-/// stream after the runner half-closed it. Three seconds keeps the graceful
+/// stream after the runner half-closed it. Five seconds keeps the graceful
 /// half-close bounded while leaving headroom for a loaded Windows CI runner;
-/// the previous one-second bound intermittently expired only under full-suite
-/// scheduling pressure, making unrelated existing E2E tests flaky.
-pub const WORKER_GRPC_SHUTDOWN_DRAIN_TIMEOUT_MS: u64 = 3_000;
+/// the previous one-second bound intermittently expired under full-suite and
+/// GitHub-hosted Windows scheduling pressure, making existing E2E tests flaky.
+pub const WORKER_GRPC_SHUTDOWN_DRAIN_TIMEOUT_MS: u64 = 5_000;
 
 /// Deterministic reconnect policy for
 /// [`WorkerGrpcRunner::run_reconnecting`].

@@ -267,10 +267,13 @@ fn platform_try_lock(file: &File, exclusive: bool) -> io::Result<bool> {
         if error.kind() == io::ErrorKind::Interrupted {
             continue;
         }
+        // EWOULDBLOCK and EAGAIN are the same constant on Linux; compare in
+        // a guard instead of duplicate match alternatives (which would be an
+        // unreachable-pattern warning on that platform).
         if error.kind() == io::ErrorKind::WouldBlock
             || matches!(
                 error.raw_os_error(),
-                Some(libc::EWOULDBLOCK) | Some(libc::EAGAIN) | Some(libc::EACCES)
+                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN || code == libc::EACCES
             )
         {
             return Ok(false);

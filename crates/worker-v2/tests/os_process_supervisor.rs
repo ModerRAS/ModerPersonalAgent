@@ -371,10 +371,15 @@ fn forwards_working_directory_and_environment_overlay() {
         .trim()
         .trim_end_matches('\\')
         .to_string();
-    let expected_dir = dir.to_string_lossy().trim_end_matches('\\').to_string();
-    assert!(
-        cwd_text.eq_ignore_ascii_case(&expected_dir),
-        "child reported cwd {cwd_text:?}, expected {expected_dir:?}"
+    // A GitHub-hosted Windows runner's temp directory may be reached through
+    // an 8.3 short alias (for example RUNNER~1), while PowerShell reports the
+    // resolved long path (runneradmin). Both name the same directory: compare
+    // canonical paths instead of raw short/long spellings.
+    let actual_dir = std::fs::canonicalize(&cwd_text).expect("child reported cwd must resolve");
+    let expected_dir = std::fs::canonicalize(&dir).expect("test temp dir must resolve");
+    assert_eq!(
+        actual_dir, expected_dir,
+        "child reported cwd {cwd_text:?}, expected canonical {expected_dir:?}"
     );
     supervisor.release(&handle);
     let _ = std::fs::remove_dir_all(&dir);

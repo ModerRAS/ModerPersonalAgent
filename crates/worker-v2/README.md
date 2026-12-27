@@ -451,8 +451,8 @@ let task = tokio::spawn(runner.run(ExitStatusHandler, async move { let _ = shutd
   `Err(BrainRejected { code, message })` (else `Err(StreamClosed)` / `Err(Status)`). Only caller shutdown
   returns `Ok(WorkerRunReport)` after `handle_disconnect` terminates and confirms any real process tree
   (archives `Unknown`, never `Cancelled`), drops the outbound sender (half-close) and waits up to
-  `WORKER_GRPC_SHUTDOWN_DRAIN_TIMEOUT_MS` (3000 ms; raised from 1000 ms after loaded Windows
-  full-suite runs occasionally exceeded the old bound) for the Brain to end its half. Report fields: `worker_id`,
+  `WORKER_GRPC_SHUTDOWN_DRAIN_TIMEOUT_MS` (5000 ms; raised from 1000 ms after loaded local and
+  GitHub-hosted Windows runs exceeded the old bound) for the Brain to end its half. Report fields: `worker_id`,
   `credential`, `credential_issued`, `exit`, `jobs_started`, `jobs_completed`, `jobs_failed`,
   `cancellations_confirmed`, `heartbeats_sent`, `config_acks_sent`, `cleanup_unconfirmed`,
   `drained_cleanly`.
