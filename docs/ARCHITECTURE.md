@@ -1,8 +1,8 @@
-# 架构
+# 架构（V1 现状快照）
 
-> **2026-12-25 重新设计提示：** 本文描述 V1 已实现结构；数据、Worker 与部署的目标方案已更新到 `specs/personal-agent/design.md` 的 V2 章节和 `docs/DECISIONS.md` ADR-038～044。V2 实施完成前，文档中的 SQLite 内联消息、FTS、Worker 启动参数和共享网络/单 Compose 描述均视为过时。
+> **适用版本：V1 现状快照（可运行，已冻结），不是 V2 目标架构。** 本文的 SQLite 内联消息与 FTS5、同步 Runtime、`model-gateway`、池化 Worker、内置浏览器工具、共享网络/单 Compose 与 systemd 备用描述均为 V1 实现。V2 目标见 [design.md §V2](../specs/personal-agent/design.md) 与 [DECISIONS.md](DECISIONS.md) ADR-038～054；当前权威状态见 [V2_STATUS.md](V2_STATUS.md)。
 
-Personal Agent 是自托管的 Cloud Brain 加以后接入的 Local Worker。Cloud Brain 不运行本地大模型，也不操作桌面或浏览器。模型使用外部 API。数据留在用户自己的服务器上，但发送给模型供应商的内容仍由该供应商处理。
+Personal Agent 是自托管的 Cloud Brain 加 Local Worker（V1 已实现 gRPC Worker；V2 目标为独立机器部署）。Cloud Brain 不运行本地大模型，也不操作桌面或浏览器。模型使用外部 API。数据留在用户自己的服务器上，但发送给模型供应商的内容仍由该供应商处理。
 
 ## 进程
 
@@ -56,8 +56,8 @@ personal-agent-database ----> SQLite WAL
 5. 步骤成功后，依赖它的步骤才可能变为 `ready`。
 6. `unknown` 停止任务，不重试，不启动新步骤。`manual_recovery` 停在 waiting，只有显式 resume 才继续与失败无关的步骤。
 
-## 还没有运行的模块
+## 已实现的后续模块（V1）
 
-Tool Gateway 已执行云端只读工具，并提供 `delegate`。需要审批的调用会停下，直到决定携带相同的 payload hash。Task Engine 已按依赖执行步骤，步骤停在审批时会在批准后继续。委派会写入 Agent 消息，并为目标新建私有 Thread；调用方拿不到对方的原有对话。记忆按拥有者和授权注入上下文，默认不共享私有记忆。反思是平行 Run，不改主 Run，接受后才把发现注入后续上下文。事件先落库，再按触发器投递；调度到点后写入同一条入口。Worker 从本机主动连接 gRPC。没有 TLS 时只能绑定环回地址；配置证书和私钥后可以接受非环回连接。云端不执行 `execution_location=worker` 的工具。文件、shell 和浏览器在 Worker 进程里执行，读到的文件可以按内容哈希上传。配置密码后，管理 API 需要会话。进程在 `/` 提供 React 管理界面。产物可以显式共享，审计可以查询，Reconciliation 每秒补投递且不重试 unknown。Secret Store 只登记环境变量名。管理界面可以登记密钥引用、查询审计，并共享产物。`worker_jobs_limit` 限制同时进行的 Worker 任务。写入器按批次取走队列，但每条业务写入仍单独提交。不要从目录名称推断未写进状态文档的行为已经可执行。
+Tool Gateway 已执行云端只读工具，并提供 `delegate`。需要审批的调用会停下，直到决定携带相同的 payload hash。Task Engine 已按依赖执行步骤，步骤停在审批时会在批准后继续。委派会写入 Agent 消息，并为目标新建私有 Thread；调用方拿不到对方的原有对话。记忆按拥有者和授权注入上下文，默认不共享私有记忆。反思是平行 Run，不改主 Run，接受后才把发现注入后续上下文。事件先落库，再按触发器投递；调度到点后写入同一条入口。Worker 从本机主动连接 gRPC。没有 TLS 时只能绑定环回地址；配置证书和私钥后可以接受非环回连接。云端不执行 `execution_location=worker` 的工具。文件、shell 和浏览器（V1 的内置浏览器工具已被 ADR-048 从 V2 删除）在 Worker 进程里执行，读到的文件可以按内容哈希上传。配置密码后，管理 API 需要会话。进程在 `/` 提供 React 管理界面。产物可以显式共享，审计可以查询，Reconciliation 每秒补投递且不重试 unknown。Secret Store 只登记环境变量名。管理界面可以登记密钥引用、查询审计，并共享产物。`worker_jobs_limit` 限制同时进行的 Worker 任务。写入器按批次取走队列，但每条业务写入仍单独提交。以上均为 V1 实现，不代表 V2 目标已实现，也不要从目录名称推断未写进状态文档的行为已经可执行。
 
 目标形态仍然是规格中的模块化单体：Router、常驻专业 Agent、临时 Agent、平行 Reflection、Webhook 加 Reconciliation、出站 Worker。拆分服务或增加基础设施之前，必须先有测试证明单进程方案不够。

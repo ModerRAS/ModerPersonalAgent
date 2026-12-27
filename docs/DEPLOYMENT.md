@@ -1,6 +1,8 @@
 # 部署
 
-生产环境首选 **Docker Compose**：一个镜像同时包含 `personal-agent`（brain）和 `personal-agent-worker`，worker 与 brain 共享网络命名空间，通过 `127.0.0.1:50051` 走内部 gRPC。systemd 只作为不使用 Docker 时的可选备用方案。开发环境可以直接在仓库里运行：
+> **适用版本：V1 现状（已冻结），不是 V2 部署目标。** 本文描述当前可运行的 V1：一个镜像包含 brain/worker、根 `docker-compose.yml` 中 worker 共享 brain 的网络命名空间、Worker 镜像预装 Chromium 供浏览器工具、systemd 仅作为“不使用 Docker 时”的备用，以及 V1 的共享网络 Compose。V2 目标（Brain 与 Worker 分机部署、各自独立镜像与 Compose、GHCR 多架构、Docker 与 systemd 均为一等部署）尚未实现，见 [V2_STATUS.md](V2_STATUS.md)、[design.md §V2](../specs/personal-agent/design.md) 与 ADR-042/043/048/054。下文命令仅用于运行或复现 V1。
+
+V1 的部署方式是 **Docker Compose**：一个镜像同时包含 `personal-agent`（brain）和 `personal-agent-worker`，worker 与 brain 共享网络命名空间，通过 `127.0.0.1:50051` 走内部 gRPC。systemd 在 V1 中只作为不使用 Docker 时的可选备用方案。开发环境可以直接在仓库里运行：
 
 ```bash
 cargo run -p personal-agent
@@ -8,14 +10,14 @@ cargo run -p personal-agent
 
 它读取 `config/config.toml`，把数据库放到 `data/agent.db`。
 
-## Docker Compose（推荐）
+## Docker Compose（V1 现状，非 V2 目标）
 
 ### 前置条件
 
 - Linux 主机，已安装 Docker Engine 与 Compose v2（`docker compose version` 可用），构建使用 BuildKit（Docker 23+ 默认启用）。
 - 宿主机不需要 Rust、protoc 或 Node。Dockerfile 在 `rust:1-bookworm` 构建阶段用 `protobuf-compiler` 编译 proto，并直接使用仓库中已跟踪的 `web/dist`（API crate 通过 `include_dir!` 把它编进二进制，不在镜像里构建前端）。
 - 首次构建需要联网下载基础镜像和 Cargo 依赖。
-- 镜像以非 root 用户 `personal-agent`（uid/gid 10001）运行，包含 `tini` 作为 PID 1 和 `curl` 供健康检查使用。两个目标都含 brain 和 worker 两个二进制；`worker` 目标额外安装 Chromium 与字体供浏览器工具使用，因此镜像明显更大，`brain` 目标不含浏览器。如果不需要浏览器工具，可以把 compose 里 worker 的 `build.target` 改成 `brain`（并去掉 `PA_WORKER_BROWSER_BIN`），否则请使用默认的 `worker` 目标。
+- 镜像以非 root 用户 `personal-agent`（uid/gid 10001）运行，包含 `tini` 作为 PID 1 和 `curl` 供健康检查使用。两个目标都含 brain 和 worker 两个二进制；`worker` 目标额外安装 Chromium 与字体供 V1 的浏览器工具使用，因此镜像明显更大，`brain` 目标不含浏览器。如果不需要 V1 浏览器工具，可以把 compose 里 worker 的 `build.target` 改成 `brain`（并去掉 `PA_WORKER_BROWSER_BIN`），否则请使用默认的 `worker` 目标。**V1 专属：V2 目标明确不预装 Chromium，也不设 `local_browser`（ADR-043/048）。**
 
 ### 目录和默认配置
 
@@ -34,7 +36,7 @@ deploy/docker/.env.example         compose 环境变量示例
 - `[server] bind = "0.0.0.0:8080"`：容器内监听所有地址；compose 默认只把 8080 发布到宿主机 `127.0.0.1`。
 - `[server] public_url = "http://localhost:8080"`：放到域名和反向代理后改成外部可访问的 URL（例如 `https://agent.example.com`）。
 - `[database] path = "/data/agent.db"`、`[artifacts] root = "/data/artifacts"`：数据库、WAL/SHM 和产物都在持久化卷 `/data` 内。
-- `[worker] grpc_bind = "127.0.0.1:50051"`、`offline_timeout_seconds = 45`：gRPC 只监听 brain 容器内的环回地址，由共享该网络命名空间的 worker 访问，因此不需要 TLS，也不会被 `ports` 暴露。
+- `[worker] grpc_bind = "127.0.0.1:50051"`、`offline_timeout_seconds = 45`：gRPC 只监听 brain 容器内的环回地址，由共享该网络命名空间的 worker 访问，因此 V1 这个 Compose 不需要 TLS，也不会被 `ports` 暴露。**这是 V1 共享网络现状；V2 的 Worker 在另一台机器，必须按 design §3.3 校验 TLS 链与主机名，不共享网络命名空间。**
 - `[auth] password_env = "PA_AUTH_PASSWORD"`：密码只从环境变量读取；compose 缺少 `PA_AUTH_PASSWORD` 或少于 8 个字符时 brain 启动失败。
 - `[secrets] master_key_env = ""`：默认不启用主密钥，启用方法见下文“主密钥轮换”。
 - `[model] provider = "mock"`：默认 Mock，不访问网络。接入真实模型时改成 `openai_compatible`，填写 `endpoint`、`model`、`secret_ref`（如 `OPENAI_API_KEY`），并在 `.env` 里设置对应密钥。
@@ -90,7 +92,7 @@ LOGIN=$(curl -fsS -c /tmp/pa.cookies -H 'Content-Type: application/json' \
   "$PA_URL/api/v1/session")
 CSRF=$(printf '%s' "$LOGIN" | jq -r .csrf_token)
 
-# 创建一次性配对码（10 分钟内有效，明文只在这一次响应里出现）。
+# 创建一次性配对码（V1 当前实现 10 分钟内有效，明文只在这一次响应里出现；V2 目标默认 1 小时，见 ADR-042，尚未实现）。
 PAIRING=$(curl -fsS -b /tmp/pa.cookies -H "X-CSRF-Token: $CSRF" \
   -H 'Content-Type: application/json' --data '{"name":"docker-worker"}' \
   "$PA_URL/api/v1/worker-pairings" | jq -r .code)
@@ -281,7 +283,7 @@ sudo env PA_CONFIG=/etc/personal-agent/config.toml \
 sudo systemctl restart personal-agent
 ```
 
-## 安装和升级（systemd，可选备用）
+## 安装和升级（systemd，V1 可选备用；V2 目标中与 Docker 并列）
 
 只有不使用 Docker 时才需要这一节。仓库同时提供 `deploy/install.sh`、`deploy/personal-agent.service` 和 `deploy/config.example.toml`。服务单元 `deploy/personal-agent.service` 使用 `/opt/personal-agent/personal-agent`、`Environment=PA_CONFIG=/etc/personal-agent/config.toml`、`WorkingDirectory=/var/lib/personal-agent`。
 

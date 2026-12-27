@@ -2,6 +2,8 @@
 
 这里记录已经落地的决定。后续如果要改，先补一条新记录，不要直接改掉旧行为。
 
+> **版本口径（2026-12-27 标注）：** 本文件是按时间累积的决策日志，条目本身不表示已实现。ADR-001～036 主要是 V1 已实施决定；**V2 目标以 ADR-038～054 为准**。已被后续 ADR 取代的旧条目只加标注、保留原文作历史，不重写旧决定。哪些已实现只看 [V2_STATUS.md](V2_STATUS.md)；V2 目标设计见 [design.md §V2](../specs/personal-agent/design.md)。
+
 ## ADR-001 模块化单体
 
 Cloud Brain 是一个 Rust 进程。模块通过 Rust 接口和数据库通信，不拆微服务，不引入 Redis、PostgreSQL、NATS、Kafka、Temporal 或 Kubernetes。
@@ -142,6 +144,8 @@ Messages 和 Memory Versions 使用 FTS5 trigram，`case_sensitive` 为 0，内�
 
 ## ADR-035 Worker 心跳、凭据文件与取消
 
+> **已被 ADR-042 取代（V2 目标）。** V1 当前实现仍沿用本条描述的 CLI 心跳、凭据文件与“收到取消即标 cancelled”行为，见 [WORKER_PROTOCOL.md](WORKER_PROTOCOL.md) 的 V1 标注；不要把它当作 V2 目标。
+
 Worker 客户端注册成功后启动独立心跳任务，默认每 15 秒发送 `Heartbeat`，`--heartbeat-interval-ms` 可调；服务端收到心跳后刷新 `workers.last_seen_at`，每秒的 `reconcile_workers` 在超过 `offline_timeout_seconds` 后把 Worker 标为 offline 并按既有规则处理在途任务。首次配对成功时，若指定 `--credential-file`，客户端把 `{worker_id, credential}` 原子写入该 JSON 文件（Unix 权限 0600，目录自动创建）；后续启动优先读取该文件并发空 `pairing_code`，不重复消费一次性配对码。服务端在取消 Run 或 Task 时把未完成 Worker Job 和对应工具调用标为 cancelled，通过连接通知下发 `JobCancel`，Worker 在执行任务期间同时读取入站帧并以 `JobCancelled` 确认；已取消任务的迟到结果或产物不会把取消改回失败，也不会打断连接。
 
 ## ADR-036 调度步进与备份恢复完整性
@@ -149,6 +153,8 @@ Worker 客户端注册成功后启动独立心跳任务，默认每 15 秒发送
 五段 cron 的单值步长（如 `1/5`）按标准从该值走到字段域上界。`tick_schedules` 逐条处理到期任务，单条失败记录后继续其余任务并在结束时返回首个错误。备份在任何写入前检查目标（非空目录拒绝覆盖、目录嵌套拒绝且不留目录），在同一父目录的 staging 目录完成 `VACUUM INTO`、产物复制和 manifest 后原子 rename 发布，失败清理 staging。恢复先验证 manifest 格式、文件数、字节数和产物目录，再复制；中途失败清理本次新建的 DB 与产物。
 
 ## ADR-037 Docker 优先部署
+
+> **已被 ADR-043 取代（V2 目标）。** 下文仅作 V1 历史：共享网络单 Compose、Worker 镜像预装 Chromium 与 systemd 仅作可选备用，均不再是 V2 目标；V2 为分机双镜像、Docker 与 systemd 并列。V1 当前可运行方式见 [DEPLOYMENT.md](DEPLOYMENT.md)（已标 V1）。
 
 生产部署首选仓库根目录的 Dockerfile 与 docker-compose.yml：多阶段镜像同时构建 brain 和 worker 两个二进制，运行镜像非 root（uid 10001），brain 以 `/data` 卷保存数据库与产物，worker 通过 `network_mode: service:brain` 共享环回网络连接 gRPC（不需要对外暴露 50051 或 TLS），用独立卷 `/credentials` 持久化凭据文件、`/workspace` 保存工作目录。`PA_AUTH_PASSWORD` 由 compose 强制必填，配置默认启用认证；worker 镜像安装 Chromium 以支持浏览器工具。systemd 与 `deploy/install.sh` 保留为不使用 Docker 的可选方案。
 
@@ -170,6 +176,8 @@ Worker 客户端注册成功后启动独立心跳任务，默认每 15 秒发送
 
 ## ADR-042 Worker 注册、自动重连与取消确认
 
+> **部分被取代/细化（2026-12-27 标注）：** 其中“Worker 崩溃遗留进程通过 Job Object/容器 PID 命名空间/systemd control-group 与启动清理处理”的粗粒度清理，已被 [design.md §3.6](../specs/personal-agent/design.md) 与 ADR-054 的**每 Job 独立 JobScope**（Linux 每 Job cgroup v2 子树、Windows 每 Job Job Object，取消/结束须确认全部子进程消失）取代；Artifact 上传由 ADR-044 改为分块。注册/心跳配置下发与确认、两阶段 Job 握手、单 Worker 单 Job、取消确认、显式 `worker_id`/FIFO 不自动改派仍是 V2 依据。**V1 当前实现未达到本 ADR（见 [V2_STATUS.md](V2_STATUS.md) 与 [WORKER_PROTOCOL.md](WORKER_PROTOCOL.md)）。**
+
 取代 ADR-035 的 CLI 心跳和“收到取消即标 cancelled”语义。Worker 使用本地 `worker.toml` 加受保护权限的 `credentials.json`，按 GitHub Actions self-hosted runner 模式提供 `register`（一次性配对码换长期凭据）/`run`（重启复用本地身份）/`reset`；配对码默认 1 小时过期、单次消费、只存哈希，响应丢失需重新签发。断流后 Worker 在进程内指数退避重连（1–60 秒带抖动），不是退出靠服务重启。心跳与离线参数由 Brain 下发：RegisterAck 及后续 HeartbeatAck 携带最新心跳间隔，默认 15 秒心跳/45 秒离线超时且离线超时必须大于心跳安全倍数。单个 Worker 同时只执行一个 Job，服务端也只派发一个；Job 必须经 `JobDispatch → JobAccepted → 服务端提交并发 JobStart → 进程启动` 两阶段握手，避免把已启动任务误重排。取消必须实际终止该 Job 的完整进程树/Windows Job Object 并等待退出确认后，Worker 才回 JobCancelled，Brain 才能标记 cancelled；断线或失联时 Worker 终止活跃任务，服务端把未发 JobStart 的 Job 重新排队、已开始 Job 与 Run 标 unknown 不自动重做。Worker 崩溃遗留进程通过 Job Object/容器 PID 命名空间/systemd control-group 与启动清理处理。
 
 ## ADR-043 分机部署、GHCR 多架构镜像与双平台 Worker
@@ -190,10 +198,12 @@ Worker ArtifactUpload 改为元数据/分块/完成三段式，大输出、DOM�
 
 ## ADR-047 Actor 模型的补充边界
 
+> **注（2026-12-27）：第 4 条已被 ADR-048 取代。** V2 不设 `local_browser` 工具及相应 `browser_bin`/`host_allow`/浏览器环回豁免；其余条款仍适用。第 4 条原文仅保留作 V1 历史。
+
 1. 并发上限沿用需求 4.3：pending/running/waiting Run 都计入 Agent 的非终止执行数，达上限的新请求在写消息前拒绝；未达上限但同 Thread 已有活跃 Run 时排队为 pending，不再以 `RUN_ACTIVE` 拒绝。Agent 直接消息计目标上限，已满返回 `target_busy`，不追加接收条目、不创建 Run、不丢已有请求也不越限。
 2. 逐 token 的模型增量不进入 mailbox；流任务直接推 SSE、节流写 staging 文件，Actor 只接收开始/完成/失败/取消等生命周期消息。客户端断开不取消 Run。
 3. `delegate` 按需求 10 为每次任务新建私有 Thread，只把最终助手回复返回；`send_agent_message` 投递到目标 Agent 懒创建的 `agent_inbox` Thread，异步多轮交流，目标回复需通过自己的发送工具回到发送方，不自动回灌全部助手输出。
-4. `local_browser` 只启动 Worker 配置中明确给出的可执行文件路径，不做 PATH/workspace 自动发现、安装监听或热更新；缺失/不可执行报错。Agent 自行安装浏览器是普通文件安装，若要交给 `local_browser` 使用需部署者配置路径并重启 Worker；外部命令只有 Actor 持久化状态后才对调用方确认。
+4. **【已被 ADR-048 取代，仅 V1 历史】** ~~`local_browser` 只启动 Worker 配置中明确给出的可执行文件路径，不做 PATH/workspace 自动发现、安装监听或热更新；缺失/不可执行报错。Agent 自行安装浏览器是普通文件安装，若要交给 `local_browser` 使用需部署者配置路径并重启 Worker；外部命令只有 Actor 持久化状态后才对调用方确认。~~ V2 改为由 Agent 通过 `local_shell`/`local_fs_write` 安装并运行普通程序，不设 `local_browser`。
 5. 空闲 Thread Actor 在没有活跃 Run、staging 和待处理队列时按 LRU/TTL 卸载，从 JSONL 与 SQLite 懒重建，避免每 Thread 常驻任务和内存。
 6. 收到或发送的 Agent 消息都是不可信外部内容，只进入接收方普通上下文并记录 `untrusted_sources`，不能提升为系统提示或携带发送方的权限/记忆/私有 Thread。
 

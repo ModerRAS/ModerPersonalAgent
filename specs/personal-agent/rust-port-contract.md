@@ -1,10 +1,10 @@
 # PI 内核 Rust 重写：首批实现边界
 
-本文件约束 `crates/pi-ai` 与 `crates/agent-loop` 的首批并行实现。目标设计见 [design.md §8](design.md#8-pi-风格-agent-loop-与-provider-接入)，决策见 [DECISIONS.md](../../docs/DECISIONS.md) 的 ADR-050、ADR-051。
+本文件约束 `crates/pi-ai` 与 `crates/agent-loop` 的首批并行实现。目标设计见 [design.md §8](design.md#8-agent-loop-内核与-provider-层实施基线)，决策见 [DECISIONS.md](../../docs/DECISIONS.md) 的 ADR-050～054。总体现状（V1 冻结、这两个库已落地但未接线、V2 主链路未实现）见 [docs/V2_STATUS.md](../../docs/V2_STATUS.md)。
 
 ## 实施状态（2026-12-26）
 
-首批两个独立库 crate 已落地并通过离线验收：`personal-agent-pi-ai` 52 个测试，`personal-agent-agent-loop` 45 个测试；两个 crate 的 `cargo fmt --check` 和带依赖的 `cargo clippy --all-targets -- -D warnings` 通过，完整 workspace 的既有测试保持通过。两 crate 尚未接入 `model-gateway`、`agent-runtime`、API 或 Worker；本轮不宣称 V2 调度/持久化已实现。
+首批两个独立库 crate 已落地并通过离线验收：`personal-agent-pi-ai` 52 个测试，`personal-agent-agent-loop` 45 个测试；两个 crate 的 `cargo fmt --check` 和带依赖的 `cargo clippy --all-targets -- -D warnings` 通过，完整 workspace 的既有测试保持通过（以上为 2026-12-26 的 `HEAD 0846cfb` 基线；当前状态见 [docs/V2_STATUS.md](../../docs/V2_STATUS.md)）。两 crate 尚未接入 `model-gateway`、`agent-runtime`、API 或 Worker；本轮不宣称 V2 调度/持久化已实现。接入前必须按 ADR-052/053 补齐外层持久驱动、已发出/结果不明分类与 `unknown` 边界，不能把纯内存内核直接当完整 Run 状态机。
 
 - **pi-ai 已实现：** 14 个 OpenAI、Anthropic、Google 直连模型预设；OpenAI Chat Completions、Anthropic Messages、Google Generative AI 三个流式协议；环境变量 API key 解析与脱敏、JSON 目录覆盖、OpenAI/Anthropic 兼容端点注册、SSE 分帧、增量累计、取消与 usage/费用规范化。
 - **pi-ai 未实现：** OpenAI Responses/Azure/Codex、Google Vertex、Bedrock、Mistral 适配器；真实 OAuth/浏览器/设备码登录、受保护凭据文件、刷新与撤销；自动重试、共享 Provider 限流；Google thinking/signature 重放和 Chat Completions reasoning 回放。`Provider` 的终态事件尚未结构化区分“明确未发出”与“发出后结果不明”，接入层不能仅凭收到 `Error` 事件判定请求未执行，必须先把请求分类补到驱动层/适配器。

@@ -1,4 +1,6 @@
-# 后续开发约束
+# 后续开发约束（V1 历史）
+
+> **适用版本：V1 历史开发约定，不是当前 V2 的任务入口。** V2 实施以 [tasks.md](../specs/personal-agent/tasks.md) 的 V2 清单、[design.md §V2](../specs/personal-agent/design.md) 与 ADR-038～054 为准；V2 现状见 [V2_STATUS.md](V2_STATUS.md)。下面“先读 IMPLEMENTATION_STATUS 选 READY 任务”的流程只属于 V1；通用工程纪律（Mock、无测试不标完成、不引入列出的基础设施、保留未提交改动等）仍适用，但不得据此保留或恢复已被 ADR-048/054 取消的 `local_browser`、池化调度等 V1 设计，也不要把“V1 已实现”当作 V2 规格。
 
 下一轮开发先读 `docs/IMPLEMENTATION_STATUS.md`，再选一个依赖已经满足的 `READY` 任务。一次只完成一个可以测试的任务。
 

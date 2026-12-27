@@ -1,4 +1,6 @@
-# 测试
+# 测试（V1 现状）
+
+> **适用版本：V1 现状（可运行，已冻结），不是 V2 验收计划。** 下文的命令、模块与测试统计描述 V1 与两个独立库的离线测试；浏览器、共享网络 Compose、池化 Worker、SQLite 内联/FTS 等测试点属于 V1，不是 V2 验收依据。V2 验收矩阵见 [design.md §6](../specs/personal-agent/design.md)，按 V2 设计实现的测试尚待补齐；当前状态与已落地库的测试证据见 [V2_STATUS.md](V2_STATUS.md)。
 
 日常命令：
 

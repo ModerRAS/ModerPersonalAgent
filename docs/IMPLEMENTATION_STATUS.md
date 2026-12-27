@@ -1,16 +1,18 @@
-# 实施状态
+# 实施状态（V1 历史快照）
 
-更新时间：2026-12-25 08:00 CST
+> **适用版本：V1 历史快照（已冻结），不是当前状态页，不代表 V2 进度。** 本页记录 2026-12-25 时点的 V1 实现/测试情况；其中“生产部署首选 Docker Compose、systemd 可选备用、Worker 预装浏览器/`local_browser`、SQLite 内联消息与 FTS5、池化 Worker、152 项测试”等均为 V1 历史，不是 V2 目标，也不能说明 V2 已实现。**当前权威状态请看 [V2_STATUS.md](V2_STATUS.md)**；V2 目标见 [design.md §V2](../specs/personal-agent/design.md) 与 [DECISIONS.md](DECISIONS.md) ADR-038～054。
+
+历史快照时点：2026-12-25 08:00 CST（V1）。本页的测试数字是当时记录；2026-12-26 在 `HEAD 0846cfb` 上的审计实测为 249 passed / 2 ignored（见 [V2_STATUS.md](V2_STATUS.md)）。
 
 长期目标里的工具执行、任务、多 Agent 协作、记忆、反思、事件与调度、本地 Worker、认证审批和管理界面都已经可运行，并且有自动化测试。产物可以按内容哈希共享给指定 Agent。上下文在调用模型前由独立检查器复核。每秒 Reconciliation 补投递，不重试 unknown。Secret Store 只登记环境变量名。审计可以查询，表仍然只追加。数据库和产物可以一起备份、恢复。Worker 周期发送 Heartbeat，首次配对后可用 `--credential-file` 持久化长期身份并在重启后复用，Run 取消会下发 JobCancel。生产部署首选 Docker Compose；`deploy/install.sh` 的 systemd 仅作为可选备用，安装后会启动、升级后会重启服务。
 
-## 当前总体进度
+## V1 当时总体进度（历史）
 
 Phase 0 到 Phase 10 的工程项里，除 P1-09 外都已有实现和测试。系统可以在单进程里创建 Agent、Thread、Message、Agent Run 和 Task，调用 Mock 模型，保存上下文快照，执行已注册的云端工具，按依赖推进步骤，并在数据库重新打开后保留历史。等待审批的工具只有在 payload hash 一致时才会执行，然后继续原来的 Run。Router 和专业 Agent 可以把一条指令委派给另一个专业或临时 Agent；对方只看到这条指令，调用方只拿回复。Agent 只会把自己的记忆、当前对话用户的记忆，以及显式授权的记忆放进上下文。调用模型前，独立检查器要求系统轮次只等于 Agent 提示词和已授权记忆。反思使用单独的 Run 和私有 Thread，不改主 Run；接受后以 user 角色注入一条 context_injection。事件先写入数据库，外部 ID 或载荷哈希重复时返回原记录。匹配的触发器经 Outbox 启动一次 `trigger_type=event` 的 Run。调度到点后走同一条入口。进程每秒做一次 Reconciliation：补缺失的 Outbox、排空队列、恢复事件、检查到期调度，并保持 unknown 不动。Worker 主动连上双向 gRPC。没有同时配置证书和私钥时只能绑定环回地址；配置后使用 TLS。配对码和长期凭据在数据库只存哈希；Worker 可用 `--credential-file` 本地保存凭据并恢复连接。客户端默认每 15 秒（`--heartbeat-interval-ms` 可调）发送 Heartbeat，服务端按 `offline_timeout_seconds` 检查离线。`local_echo`、文件读取、shell 和浏览器在 Worker 上执行，云端不代跑。写入、shell 和浏览器要先审批。读到的文件按内容哈希上传，并记到该 Run 的 Agent。取消 Run 或 Task 时会把未完成的 Worker Job 标为 cancelled 并向 Worker 下发 JobCancel；Worker 执行任务期间并行读取并遵守取消帧。操作者可以把 ready 产物显式共享给另一个 Agent，不复制文件。配置 `auth.password_env` 后，管理 API 需要会话和 CSRF，审批决定者是已登录操作者。`/` 提供 React 管理界面，可以查看产物共享、密钥引用和审计。cron 接受标准五段表达式，单值步进 `1/5` 与标准一致；单条调度失败不阻断本轮其余到期 job。Outbox 可以把 `http.delivery` 发到外部 HTTP；连接失败可重试，发出后无法确认则不再重试。模型密钥、Webhook、外部 HTTP 和主密钥都只保存环境变量名。`personal-agent backup` 先在临时 staging 目录写入再发布，目标非空拒绝覆盖；`restore` 校验 manifest、产物数量和字节数后才写入，失败清理本次半成品。`deploy/install.sh` 安装或升级，不覆盖配置、数据库和产物；Docker Compose 是首选部署方式。
 
 未配置 `auth.password_env` 时，HTTP 仍是本机开放模式。
 
-## 已完成阶段
+## V1 已完成阶段（历史）
 
 - Phase 0：Workspace、配置、日志、Axum、SQLite WAL、十一个迁移、单写入器、Docker Compose（首选）与 systemd 示例。
 - Phase 1 的最小闭环：Agent Definition / Version、Thread、Message、Run、Context Snapshot、Model Request、Mock Provider、OpenAI 兼容客户端、Runtime、最小 HTTP API。
@@ -25,7 +27,7 @@ Phase 0 到 Phase 10 的工程项里，除 P1-09 外都已有实现和测试。�
 - Phase 9：单用户登录、HttpOnly 会话、CSRF、登录频率限制。审批决定者是已登录操作者，批准时复核 payload hash 并一次性消费。Secret Store 没有密钥列。审计查询是只读的。React 管理界面由进程提供。
 - Phase 10：`VACUUM INTO` 备份数据库并复制产物，备份在 staging 完成后原子发布并拒绝非空目标，恢复校验清单与产物计数并拒绝覆盖已有数据。故障注入由现有 unknown 测试和 Reconciliation 测试覆盖。16 个 Run、最多 8 个同时模型请求，且进程 VmRSS 低于 1 GiB（Linux 读 /proc，Windows 调 GetProcessMemoryInfo）。安装脚本支持升级、不替换数据并重启 systemd 服务；Docker Compose 为生产首选。
 
-## 正在执行的阶段
+## 当时执行状态（V1 历史）
 
 没有进行中的实现任务。
 
@@ -33,11 +35,11 @@ Phase 0 到 Phase 10 的工程项里，除 P1-09 外都已有实现和测试。�
 
 没有阻塞编译或测试的问题。真实模型供应商的计费和工具调用格式还没有用线上密钥验证。CI 不依赖 API Key。
 
-## 下一步任务
+## V1 当时记录的下一步（历史，不代表 V2 待办）
 
 1. P1-09 用真实供应商密钥做一次线上冒烟。当前没有密钥，测试和 CI 不能依赖它。
 
-## 最近一次测试结果
+## V1 历史测试结果（2026-12-25，非当前基线）
 
 命令：`cargo test --workspace`
 
@@ -47,7 +49,7 @@ CI 在 `.github/workflows/ci.yml`。`push` 和 `pull_request` 上运行 Rust 的
 
 管理界面增加了产物、密钥引用和审计页面。浏览器走查覆盖登录后的这三个页面，以及原来的对话路径。
 
-## 已实现但不等于完成的部分
+## V1 已实现但不等于完成的部分（历史）
 
 - `model_requests_limit` 已用于模型调用的信号量，默认 8，许可在工具派发前释放。`worker_jobs_limit` 限制同时处于 dispatched、acknowledged 或 running 的 Worker 任务，超出的任务保持 queued。`default_max_iterations` 和 `default_max_tool_calls` 会限制工具循环。
 - `batch_size` 和 `batch_interval_ms` 控制写入器一次连续取走多少条已经排队的任务。每条任务仍是独立事务，失败不回滚同一批里已经提交的其他任务。
@@ -57,6 +59,6 @@ CI 在 `.github/workflows/ci.yml`。`push` 和 `pull_request` 上运行 Rust 的
 - 委派不复制对方的 Thread。目标 Run 若仍在 waiting，工具结果只报告 `waiting`，不把对方历史交回调用方。产物共享不复制对方的对话或文件字节。
 - 启动时先恢复 Run：已经发出的模型请求标成 UNKNOWN，running 的工具调用标成 UNKNOWN，两者都没有的 RUNNING 标成 FAILED。然后恢复 running 的任务，再收口反思，再投递仍是 received 或 processing 的事件，检查一次到期调度，并核对心跳超时的 Worker。之后每秒 Reconciliation。步骤对应的 Run 是 unknown 时，任务标成 unknown，不自动继续，也不重试。不会把 RUNNING 重置成 PENDING。事件 Run 为 unknown 时，投递记为失败，不自动再跑一次。
 
-## 不要在下一轮做的事
+## V1 当时记录的约束与禁止事项（历史）
 
 不要引入 Redis、PostgreSQL、NATS、Kafka、Temporal 或 Kubernetes。不要把每个模块拆成独立进程。不要在没有测试的情况下把后续工作标成完成。不要为了 P1-09 把真实 API Key 放进测试或 CI。

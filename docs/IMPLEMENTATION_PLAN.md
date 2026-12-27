@@ -1,4 +1,6 @@
-# 实施计划
+# 实施计划（V1 历史）
+
+> **适用版本：V1 历史归档，不是 V2 待办清单。** 本页的 Phase 0～10 与任务状态记录 V1 已完成/历史工作，不代表 V2 已实现。V2 的当前状态见 [V2_STATUS.md](V2_STATUS.md)，V2 实施清单见 [tasks.md](../specs/personal-agent/tasks.md)（全部未完成；仅两个独立库先行落地且未接线），目标见 [design.md §V2](../specs/personal-agent/design.md) 与 ADR-038～054。不要再把本页的 V1 任务当作 `READY` 工作；V1 的 `local_browser`、共享网络单 Compose、池化 Worker 等已被取消或取代。
 
 Phase 是里程碑。下表里的任务才是可验收单元。状态：`TODO`、`READY`、`IN_PROGRESS`、`BLOCKED`、`PARTIAL`、`REVIEW`、`DONE`。
 

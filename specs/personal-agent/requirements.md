@@ -1,8 +1,12 @@
 # 需求文档
 
+> **适用版本说明（2026-12-27）：** 本文件以 V1 验收基线为基础，并已按 ADR 修订 V2 目标条款；凡注明 ADR 依据的新增或修改条款描述 V2 目标，尚未在当前可运行的 V1 中实现。V1 的实际行为以 V1 代码与测试为准；当前状态见 [docs/V2_STATUS.md](../../docs/V2_STATUS.md)，目标见 [design.md](design.md) 的 V2 章节与 [docs/DECISIONS.md](../../docs/DECISIONS.md) ADR-038～054。
+
 ## 介绍
 
-Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负责交互、Agent、模型调用、历史和以后的事件调度。Local Worker 以后负责访问云端碰不到的本机资源。第一轮只要求工程骨架和一条可验证的对话闭环。后续阶段不得把本文件里的 V1 约束删掉。
+Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负责交互、Agent、模型调用、历史和以后的事件调度。Local Worker 以后负责访问云端碰不到的本机资源。第一轮（V1）只要求工程骨架和一条可验证的对话闭环。
+
+后续阶段不得静默删除或改写本文件里的 V1 约束。对 V1 验收的真实修订只以 `design.md` 的 V2 目标设计（从第 76 行起）和 `docs/DECISIONS.md` ADR-038～054 的明文为准，并逐条记录在文末“V2 修订依据”。被 ADR 取消或取代的条款（例如 ADR-048 取消 `local_browser`）只对 V2 生效，不得据此改写 V1 已实现行为；V2 条款是否已落地以 `docs/V2_STATUS.md` 为准。
 
 ## 需求
 
@@ -105,8 +109,8 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 5. When 幂等工具已经有相同参数的成功结果时，Personal Agent shall 复用该结果，并且 shall 不再次执行处理函数。
 6. When 工具执行位置不是 cloud 时，Personal Agent shall 不在云端代为执行。
 7. While 本次 Run 的工具调用次数达到上限，Personal Agent shall 在执行这批工具之前停止。
-8. When 用户批准等待中的工具且提交的 payload hash 与当前参数一致时，Personal Agent shall 执行该工具并继续原来的 Run。
-9. When payload hash 不一致、审批被拒绝或审批已过期时，Personal Agent shall 不执行处理函数。
+8. When 用户批准等待中的工具且提交的 payload hash 与当前参数一致时，Personal Agent shall 执行该工具并继续原来的 Run。对 Worker 工具，还须满足需求 14 第 13 条的目标绑定：`worker_id`、规范化工作目录与参数、payload hash 和策略版本一致，且绑定目标可用。
+9. When payload hash 不一致、审批被拒绝、审批已过期，或对 Worker 工具绑定目标不可用/已变化时，Personal Agent shall 不执行处理函数，也不得自动改派到另一台 Worker。
 
 ### 需求 9 - 任务执行
 
@@ -183,11 +187,11 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 
 ### 需求 14 - 本地 Worker
 
-**用户故事：** 作为操作者，我希望本机 Worker 主动连上 Cloud Brain，由它执行云端碰不到的工具，并且在结果不确定时不要自动再做一次。
+**用户故事：** 作为操作者，我希望本机 Worker 主动连上 Cloud Brain，由 Agent 显式选择具体 Worker 执行云端碰不到的工具，并且在结果不确定时不要自动再做一次。
 
 #### 验收标准
 
-1. When 创建一个配对码时，Personal Agent shall 只保存哈希，并且 shall 只在当次响应返回明文。
+1. When 创建一个配对码时，Personal Agent shall 按 ADR-042 默认 1 小时过期（可配置）、单次消费、只保存哈希，并且 shall 只在当次响应返回明文；响应丢失时旧码作废并需重新签发。
 2. When 配对码过期、已使用或不存在时，Personal Agent shall 拒绝连接，并且 shall 不回显提交的码。
 3. When Worker 使用已吊销的凭据连接时，Personal Agent shall 拒绝连接，并且 shall 不回显凭据。
 4. While 工具的执行位置是 worker，when 模型请求调用它，Personal Agent shall 把任务排队并把 Run 标为 waiting，并且 shall 不在云端执行该工具。
@@ -195,6 +199,12 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 6. When Worker 在任务开始前断开，Personal Agent shall 把任务放回队列。
 7. When Worker 在任务开始后断开，Personal Agent shall 把任务和 Run 标为 unknown，并且 shall 不自动再执行。
 8. While 尚未启用 TLS，when 配置把 Worker gRPC 绑定到非环回地址，Personal Agent shall 拒绝启动。
+9. Personal Agent shall 向 Agent 暴露可用 Worker 清单（`worker_id`、在线状态、平台、允许目录与用途）；Worker 是 Agent 显式选择的命名执行机器，不是调度器分配的通用算力池。
+10. When 模型请求的 Worker 工具没有携带 `worker_id`，且 Agent 配置中也没有明确的默认目标时，Personal Agent shall 拒绝该调用，不得猜测或分配目标。
+11. Brain shall 只对 `worker_id`（或 Agent 配置中明确的默认目标）做鉴权、排队、派发与结果接收；不得按空闲情况分配 Worker，不得跨 Worker 负载均衡、透明故障转移或自动改派；`worker_jobs_limit` 只限制全局在途容量，不改变目标。
+12. While 目标 Worker 在线但忙，Personal Agent shall 使新 Job 进入该 Worker 的持久 FIFO 队列，工具调用带着自身 deadline 等待或可被显式取消；当目标离线、禁用了该工具或策略不符时，shall 立即返回明确失败，由 Agent 决定稍后用新调用重试或显式改用另一台机器，Brain shall 不自动换机。
+13. When 需要审批的调用（`local_fs_write`、`local_shell` 等）等待批准时，Personal Agent shall 将审批绑定到 `worker_id`、规范化工作目录与参数、payload hash 和策略版本；批准后 shall 只向该绑定目标派发，目标不可用或参数/策略变化时 shall 不派发，也不得把批准漂移到另一台 Worker；Worker 权限白名单与路径限制是第二道防线，shall 不能绕过云端审批，不存在单独的浏览器审批项。
+14. When 取消一个已派发的 Worker Job 时，Personal Agent shall 仅在 Worker 终止该 Job 的完整进程树/隔离域（Linux cgroup v2 / Windows Job Object）并确认全部退出后才把 Worker 尝试标为 `cancelled`；Worker 不可达或无法确认退出时 shall 记 `unknown` / `cancel_unconfirmed`，shall 不自动重做，也不得提前伪报“已终止”。
 
 ### 需求 15 - 登录与管理界面
 
@@ -236,6 +246,7 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 5. When 模型请求 local_fs_write 或 local_shell（包括通过 shell 启动浏览器等程序），Personal Agent shall 先等待审批，批准后才把任务派给 Worker。
 6. When Worker 执行 shell，Personal Agent shall 只运行允许列表中的命令名，并且 shall 不经过 shell 解释器。
 7. Personal Agent shall 不抽象独立的 local_browser 工具；浏览器、Playwright 等由 Agent 通过 shell 和文件工具安装、运行，并统一受命令白名单、审批和 JobScope 进程树管理，网络限制由部署者的系统/容器网络策略负责。
+8. 对 `local_fs_write`、`local_shell` 的审批 shall 按需求 14 第 13 条绑定 `worker_id`、规范化工作目录与参数、payload hash 和策略版本；目标不可用时 shall 不派发、不自动改派。第 7 条已按 ADR-048 取消 `local_browser`、`browser_bin`、`host_allow` 和浏览器专用环回豁免；V1 仍保留的内置浏览器工具只属于 V1 历史。
 
 ### 需求 18 - React 管理界面
 
@@ -246,3 +257,18 @@ Personal Agent 是用户自己部署的个人智能体系统。Cloud Brain 负�
 1. When 操作者打开 `/` 或 `/console`，Personal Agent shall 返回构建后的 React 页面。
 2. When 页面请求 `/assets/` 下的脚本或样式，Personal Agent shall 在未登录时也能返回这些静态文件。
 3. While 已启用登录，when 操作者在页面中登录，Personal Agent shall 允许继续创建 Agent、发送消息和决定审批。
+
+## V2 修订依据（2026-12-27 记录）
+
+下表只记录已被 V2 设计/ADR 明确修订或需要解释口径的条款；“V2 条款”是目标，不代表 V1 已实现，落地状态见 [docs/V2_STATUS.md](../../docs/V2_STATUS.md)。
+
+| 条款 | 依据 | 修订与说明 |
+| --- | --- | --- |
+| 介绍：原“后续阶段不得把 V1 约束删掉” | ADR-038～054（尤其 ADR-048）、design.md §V2 | 改为：V1 约束仍不得静默删改；对 V1 验收的修订必须有 design §V2/ADR 明文依据并在此记录，取消项只对 V2 生效。这样既保留 V1 基线，也不与需求 17 已按 ADR-048 删除 `local_browser` 相矛盾。 |
+| 需求 14 第 1 条 | ADR-042、design §3.2 | 配对码默认 1 小时过期（可配置）、单次消费、只存哈希，响应丢失需重新签发。V1 当前实现为 10 分钟，V2 条款尚未实现。 |
+| 需求 14 第 9～14 条（新增） | ADR-054；ADR-042/044/053；design §3.5～§3.7 | 写入显式 `worker_id`/Agent 明确默认目标、只向目标派发、禁止自动改派/负载均衡/透明故障转移、单 Worker 单 Job 与持久 FIFO、审批绑定（`worker_id`、规范化工作目录与参数、payload hash、策略版本）、取消须确认 JobScope 全部退出、`unknown`/`cancel_unconfirmed` 不重做。 |
+| 需求 8 第 8～9 条 | ADR-054 | 为 Worker 工具的审批补充目标/目录/参数/策略版本绑定，与需求 14 第 13 条一致；目标不可用或已变化时不执行、不改派。 |
+| 需求 17 第 5、7、8 条 | ADR-048、ADR-054 | 需求 17 原文已按 ADR-048 取消 `local_browser`，改为 Agent 通过 shell/文件工具安装运行浏览器并由 JobScope 清理；本次补充审批目标绑定引用，并说明 V1 的内置浏览器工具只是 V1 历史。 |
+| 需求 4 第 4～6 条、需求 8 第 4 条（口径说明，未改原文） | ADR-053、design §1.2 | V2 恢复以已提交完整消息为界，外部副作用另记尝试与唯一终态；活跃进程内取消/超时保留部分正文，硬崩溃丢弃 staging；模型请求或 Worker `JobStart` 已派发而无终态即 `unknown`，不重发。原文不删除，按此口径执行。 |
+| 需求 10（口径说明，未改原文）与需求 7 第 1 条 | ADR-045、ADR-047 第 3 条、ADR-048 | `delegate` 仍为每次任务新建私有 Thread、只回传最终回复，不因 ADR-045 的直接消息改动。ADR-045 新增的 `send_agent_message` 是双方各自 Thread 的一等对话条目，不共享私有上下文；需求 7 的“保留数据边界”不豁免已被 ADR-048 取消的浏览器抽象。 |
+| 需求 17 第 1～4、6 条及其他未列条款 | design §V2、ADR-038～054 | 复核未发现与 V2 直接冲突，原文保留作为 V1/V2 共同验收基线；V2 目标尚未实现的部分以 design 与 ADR 为准。 |

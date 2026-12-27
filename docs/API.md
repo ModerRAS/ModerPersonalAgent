@@ -1,4 +1,6 @@
-# HTTP API
+# HTTP API（V1 现状）
+
+> **适用版本：V1 现状（可运行，已冻结），不是 V2 目标 API 契约；V2 目标尚未实现。** 本文记录 V1 实际路由与行为：当前 Worker 走 `WorkerService.Attach`，内置 `local_browser`，`ConfigUpdate` 未生成，框架级错误体尚未统一，Artifact 仍为单帧上传。V2 目标见 [design.md §V2](../specs/personal-agent/design.md)（§5、§8）与 ADR-044/048/054：统一所有失败响应为带稳定 code 的 JSON 错误体、Webhook HMAC 强制 `sha256=`、Artifact 分块上传、Worker 显式选机/审批绑定/JobScope 取消确认等；现状见 [V2_STATUS.md](V2_STATUS.md)。
 
 基路径是 `/api/v1`。请求体上限 1 MB。响应带 `x-request-id`。由 `ApiError` / `AppError` 产生的业务错误使用以下统一格式：
 

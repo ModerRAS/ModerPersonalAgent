@@ -1,8 +1,8 @@
-# 数据模型
+# 数据模型（V1 现状快照）
 
-> **2026-12-25 重新设计提示：** 下文记录的是 V1 已实现的内联消息 schema，已被 `specs/personal-agent/design.md` 的 V2 目标设计取代：消息历史改为 JSONL，对象外置，删除 FTS 并重建初始 schema。本文件将在 V2 实施时整体重写，当前内容不再作为目标方案。
+> **适用版本：V1 现状（可运行，已冻结），不是 V2 目标数据模型。** 下文记录审计基线 `HEAD 0846cfb` 时的 V1 十一个迁移与 SQLite 内联消息、`message_parts`、`agent_messages`、FTS5 等已实现 schema；其后并行 V1 修复新增的迁移以 `crates/database/migrations/` 为准，未纳入本摘要。V2 目标已由 [design.md §V2](../specs/personal-agent/design.md) 与 ADR-038～041/045/053 取代：Thread 历史改为追加式 JSONL，SQLite 只作控制面，大对象内容寻址外置，删除 FTS 与旧消息表，并重建初始 schema（不保留兼容迁移）。当前权威状态见 [V2_STATUS.md](V2_STATUS.md)。
 
-事实来源是 `crates/database/migrations/`。下面是当前十一个迁移的约束摘要。改表时先加迁移，再改这段说明。
+事实来源是 `crates/database/migrations/`。下面是审计基线 `HEAD 0846cfb` 的 V1 十一个迁移的约束摘要（不是 V2 目标 schema）。改 V1 表时先加迁移，再改这段说明；V2 实施时按 ADR-038～041 重建。
 
 通用约定：主键 TEXT，存 UUIDv7。时间是 UTC Unix 毫秒 INTEGER。JSON 列使用 `json_valid()`。可空幂等键使用部分唯一索引，避免多个 NULL 互相冲突。
 

@@ -1,4 +1,6 @@
-# 安全
+# 安全（V1 现状）
+
+> **适用版本：V1 现状（可运行，已冻结），不是 V2 目标安全模型或验收。** 下文“已落实/未落实”事项均为 V1 实现：Worker 工具仍含 `local_browser`/`--host-allow`/浏览器环回豁免，审批只复核 payload hash，TLS 客户端固定校验 `localhost`，凭据与心跳仍为 V1 CLI 语义。V2 目标（删除 `local_browser`/`browser_bin`/`host_allow` 与浏览器环回豁免；Worker 仅通用文件/shell 原语；每 Job 独立 JobScope；审批绑定 `worker_id`、工作目录、参数、payload hash 与策略版本；分机部署与 TLS 主机名校验；统一 JSON 错误体等）见 [design.md §V2](../specs/personal-agent/design.md)（§3、§5）与 ADR-042～054，均尚未实现。现状见 [V2_STATUS.md](V2_STATUS.md)。
 
 默认绑定 `127.0.0.1:8080`。未配置 `auth.password_env` 时，HTTP 是本机开放模式，不能改绑到非环回地址。配置后，管理 API 需要登录会话和 CSRF。Webhook 仍用 HMAC，不走会话。
 
