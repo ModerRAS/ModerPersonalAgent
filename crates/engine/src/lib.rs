@@ -28,7 +28,8 @@
 //! [`Engine::begin_maintenance`] returns an owned [`MaintenanceWriteGuard`].
 //! Supported public Engine write methods (agents, threads, messages, run
 //! lifecycle, effects, approvals, budgets and the actor/driver paths that call
-//! them) take a shared operation admission before their first storage access.
+//! them, plus the operator-session schema/create/revoke methods)
+//! take a shared operation admission before their first storage access.
 //! Beginning maintenance claims the gate, rejects a second maintenance request
 //! immediately with [`EngineError::Conflict`], blocks new writes, and waits for
 //! admitted writes to return or be cancelled. Dropping the guard reopens the
@@ -47,6 +48,7 @@ pub mod maintenance;
 pub mod maintenance_lease;
 pub mod model;
 pub mod objects;
+pub mod operator_session;
 pub mod runtime;
 pub mod thread;
 pub mod tools;
@@ -65,6 +67,7 @@ pub use maintenance::{
 pub use maintenance_lease::{LeaseMode, MaintenanceLease};
 pub use model::*;
 pub use objects::{ObjectRef, ObjectStore};
+pub use operator_session::OperatorSessionRecord;
 pub use runtime::{
     DeltaKind, DriveOutcome, NoTools, ProviderModelClient, RunDriver, RunStreamEvent,
     RUN_STREAM_CAPACITY,

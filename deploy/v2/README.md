@@ -1,10 +1,12 @@
 # Personal Agent V2 Brain / Worker 独立部署资产（实验性）
 
 > **状态：实验性，不是生产硬化部署。** 本目录及根目录的 `Dockerfile.v2.*`、
-> `docker-compose.v2.*.yml` 只提供可审查的独立部署骨架。本次交付只做了本地静态校验和
-> Cargo 清单/编译检查；交付环境没有可用的 Docker CLI/daemon，所以**未实际构建镜像、
+> `docker-compose.v2.*.yml` 只提供可审查的独立部署骨架。本地交付环境没有可用的
+> Docker CLI/daemon，只做了静态校验和 Cargo 清单/编译检查，所以本地**未实际构建镜像、
 > 未实际启动容器、未执行 `docker compose up`，也没有启动任何 systemd unit**。
-> 详见[实际验证与未执行项](#8-实际验证与未执行项)。这不是完整部署验收，也不代表仓库已有 CI 覆盖。
+> 仓库 `.github/workflows/ci.yml` 已新增独立的 `v2-container-smoke` job 做真实构建与最小冒烟，
+> 但本地没有执行该 workflow，是否通过以 GitHub Actions run 日志为准。
+> 详见[实际验证与未执行项](#8-实际验证与未执行项)。这不是完整部署验收。
 
 对应节点实现与精确行为以 `crates/v2-node/README.md`、`crates/worker-v2/README.md` 和源码为准。
 `crates/v2-node/README.md` 的 “Limitations & non-goals” 里“未提供 Docker/systemd”描述的是该 crate 自身；
@@ -13,7 +15,7 @@
 ## 1. 范围、能力与明确缺口
 
 新增内容（不修改现有 V1 `Dockerfile`、`docker-compose.yml`、`deploy/docker`、Rust 源码、
-`Cargo.toml`、`Cargo.lock`、CI 或 `docs/V2_STATUS.md`）：
+`Cargo.toml`、`Cargo.lock` 或 `docs/V2_STATUS.md`；`.github/workflows/ci.yml` 的既有 `test`/`web-dist` 保持不变，只追加独立的 `v2-container-smoke` job）：
 
 | 路径 | 作用 |
 | --- | --- |
@@ -26,6 +28,7 @@
 | `deploy/v2/systemd/personal-agent-v2-worker.service.d/10-cgroup-delegation.conf.example` | 可选的 Worker cgroup v2 委派示例，未启用、未实测 |
 | `deploy/v2/secrets/.gitkeep`、`deploy/v2/.gitignore` | TLS PEM 目录占位；忽略生成的环境文件和密钥文件 |
 | `scripts/verify_v2_deploy_assets.py` | Python 标准库静态校验脚本（不装依赖、不联网、不构建） |
+| `scripts/smoke_v2_images.sh` | CI 构建后的镜像元数据/内容/`--help`/Brain 只读容器冒烟脚本；本地无 Docker，仅静态检查与模拟流程演练，真实结果以 CI run 为准 |
 
 ### 能做什么
 
@@ -83,7 +86,7 @@
 * 构建上下文 allowlist 只放行 `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml` 与各 workspace member 的 crate 源（`crates/`，排除 `tests/`、`*.md`、`.gitignore` 及所有 VCS/web/deploy/文档等无关文件）。之所以不裁掉其它 crate，是因为 `Cargo.lock` 覆盖整个 workspace，只拷两个 crate 时 `cargo build --locked` 会因锁文件需更新而失败（已实测；`--no-deps` metadata 通过并不代表 `--locked` 构建通过）。因此保持清单与锁文件原样，只用 `cargo build --release --locked -p personal-agent-v2-node --bin <对应角色>` 选择构建一个二进制；不编译其它 workspace crate。
 * 仓库 `rust-toolchain.toml` 写的是 `channel = "stable"`；builder 在拷贝后删除该文件，避免 rustup 再下载一个浮动 stable，而是使用 `RUST_IMAGE` 镜像内置的工具链；但 `rust:1-bookworm` 本身是浮动 tag（无 digest），所以这只是减少漂移、不是可复现的版本锁定。运行镜像只安装 `ca-certificates`、`tini`；不安装 curl/wget/Chromium/Rust 工具链（Debian slim 自带基础 `/bin/sh`/coreutils）。Brain 固定以 UID/GID `10001:10001` 运行，数据目录 `/data`；Worker 固定以 `10002:10002` 运行，工作目录 `/workspace`。
 * `ENTRYPOINT` 为 exec 形式 `tini -g -- /usr/local/bin/personal-agent-v2-<role>`；`STOPSIGNAL SIGINT`，因为二进制用 `tokio::signal::ctrl_c()` 处理优雅退出，直接发 SIGTERM 不会走该路径。Tini 作为 PID 1 转发信号和回收子进程。
-* 本仓库当前只对这些定义做静态检查；Docker build/run 状态见第 8 节。
+* 本地交付环境只对这些定义做了静态检查；已新增的 CI job 会真实构建/运行镜像，但本地尚未观测其结果，以 GitHub Actions run 日志为准（见第 8 节）。
 
 ## 4. 容器部署（Linux，Docker Compose v2）
 
@@ -189,10 +192,16 @@ sudo systemctl enable --now personal-agent-v2-brain.service personal-agent-v2-wo
 * 反例记录：把 workspace 临时裁成只剩 `worker-v2` + `v2-node` 时，`cargo metadata --offline --no-deps --locked` 虽 exit 0，但 `cargo check --offline --locked` 以 exit 101 失败（`cannot update the lock file ... because --locked was passed`）。因此最终 Dockerfile 不裁 workspace，只按 `-p/-bin` 选择构建目标。
 * `git check-ignore -v --no-index deploy/v2/brain.env deploy/v2/worker.env deploy/v2/secrets/test.key` 确认生成的 env/TLS 文件被 `deploy/v2/.gitignore` 忽略，`.gitkeep` 不被忽略。
 
+### CI 真实构建 job（已添加，本地未观测运行结果）
+
+* `.github/workflows/ci.yml` 新增独立的 `v2-container-smoke` job（`ubuntu-latest`，`actions/checkout@v7.0.1`）。它先输出 `docker version`/`docker buildx version` 诊断，再真实执行 `docker build -f Dockerfile.v2.brain -t personal-agent-v2-brain:ci .` 与 `docker build -f Dockerfile.v2.worker -t personal-agent-v2-worker:ci .`，最后运行 `scripts/smoke_v2_images.sh`。
+* `scripts/smoke_v2_images.sh`：inspect `Config.User`/`Config.Entrypoint`/`Config.StopSignal`；在镜像内以 `/bin/sh` 检查只存在对应节点二进制且无 Chromium/ChromeDriver；调用真实入口执行 `--help`（退出码 0，且不回显植入的哑环境变量值，不传真实密钥）；启动 in-memory、只读根文件系统、`--tmpfs /tmp`、`--cap-drop ALL`、`no-new-privileges`、loopback 随机端口发布的 Brain 容器，有界等待真实 `ready addr=...` 日志，再用 `docker stop -t 10`（镜像 `STOPSIGNAL SIGINT`）验证退出码 0 与 `stopped addr=...` 日志。失败时打印 Docker 诊断，并由 trap 强制删除冒烟容器。
+* Worker 只做元数据、镜像内容与 `--help` 检查，不在 CI 中启动会无限重连的 Worker 进程。该 job 的 YAML/脚本只在本机做过 YAML 解析、`bash -n` 与模拟 `docker` CLI 的流程演练；本地没有 Docker，**没有真实运行该 job、没有真实构建镜像或启动容器**。是否通过、耗时与失败原因以 push 后 GitHub Actions 真实 run 日志为准。
+
 ### 未执行（诚实标注）
 
-* **未构建任何 Docker 镜像，未运行任何容器，未执行 `docker compose config/up/down`**：交付环境 PATH 上没有 `docker`（`Get-Command docker` 缺失）。所以镜像层内容、实际 `cargo build --release --locked` 在容器内结果、tmpfs 挂载选项、Compose 解析器兼容性都未得到运行时验证。
+* **本地交付环境未构建任何 Docker 镜像，未运行任何容器，未执行 `docker compose config/up/down`**：交付环境 PATH 上没有 `docker`（`Get-Command docker` 缺失）。所以镜像层内容、实际 `cargo build --release --locked` 在容器内结果、tmpfs 挂载选项、Compose 解析器兼容性在本机都未得到运行时验证；这些运行时结果只能等 CI 真实 run 日志确认。
 * 也因此 `rust:1-bookworm` 这个官方浮动 tag 当前解析到的 rustc 版本、`debian:bookworm-slim` 包版本都未在此环境核实；若镜像内置 rustc 低于 Cargo.lock 依赖所需 MSRV，容器构建会失败（本任务未改 Cargo.lock/工具链；`rust:1-bookworm` 与仓库根 Dockerfile 一致，但未做 digest 锁定）。
 * **未启动/测试 systemd unit 或 cgroup 委派**：环境为 Windows，且可选 drop-in 本身标注为 host-specific 未实测。
-* 这些资产未在 CI 中构建或测试；静态校验脚本只检查文件结构、allowlist、配置引用、风险项与源码头中的变量/二进制名，不能证明镜像可构建或部署可运行。
+* 在本轮新增 `v2-container-smoke` job 之前，这些资产未在 CI 中构建或测试；本轮只新增了该 job 与 `scripts/smoke_v2_images.sh`，本地没有执行它，不能用静态校验或模拟演练宣称 CI 已通过。静态校验脚本只检查文件结构、allowlist、配置引用、风险项与源码头中的变量/二进制名，不能证明镜像可构建或部署可运行。
 * `crates/v2-node/README.md` 已同步注明：crate 自身不发布服务单元或镜像，根目录与 `deploy/v2/` 只是新增的实验性、仅静态校验的部署骨架，不改变其非生产硬化支持声明。

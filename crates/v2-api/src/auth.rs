@@ -30,10 +30,10 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use personal_agent_engine::{Engine, OperatorSessionRecord};
 use personal_agent_pi_ai::EnvSource;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
 
 use crate::error::ApiError;
 use crate::http::ApiJson;
@@ -362,12 +362,16 @@ impl SessionAuth {
 
     /// Create the session table on first use. CREATE TABLE IF NOT EXISTS is
     /// idempotent, so a fresh V2Service on the same data directory reuses the
-    /// durable rows without an engine migration.
-    pub(crate) async fn ensure_schema(&self, db: &SqlitePool) -> Result<()> {
+    /// durable rows without an engine migration. The Engine owns the DDL and
+    /// holds a maintenance write admission for it.
+    pub(crate) async fn ensure_schema(&self, engine: &Engine) -> Result<()> {
         if self.schema_ready.load(Ordering::Acquire) {
             return Ok(());
         }
-        init_session_store(db).await?;
+        engine
+            .ensure_operator_session_schema()
+            .await
+            .context("failed to initialise operator session storage")?;
         self.schema_ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -376,7 +380,7 @@ impl SessionAuth {
     /// correct password clears the failure window; once the window is full
     /// every attempt (even a correct password) is rate limited before any
     /// password comparison, so 429 never reveals whether the password matched.
-    pub(crate) async fn login(&self, db: &SqlitePool, password: &str) -> Result<LoginOutcome> {
+    pub(crate) async fn login(&self, engine: &Engine, password: &str) -> Result<LoginOutcome> {
         let now = self.now_ms();
         {
             let mut limiter = self
@@ -392,29 +396,24 @@ impl SessionAuth {
             }
             limiter.clear();
         }
-        self.ensure_schema(db).await?;
+        self.ensure_schema(engine).await?;
         let session_token = random_token().context("failed to generate a session token")?;
         let csrf_token = random_token().context("failed to generate a CSRF token")?;
         let token_hash = sha256_hex(session_token.as_bytes());
         let csrf_hash = sha256_hex(csrf_token.as_bytes());
         let ttl_ms = (self.config.session_ttl_secs as i64).saturating_mul(1000);
         let expires_at = now.saturating_add(ttl_ms);
-        sqlx::query("DELETE FROM v2_operator_sessions WHERE expires_at <= ?")
-            .bind(now)
-            .execute(db)
+        engine
+            .create_operator_session_and_prune(
+                &token_hash,
+                &csrf_hash,
+                &self.config.operator,
+                now,
+                expires_at,
+                now,
+            )
             .await
-            .context("failed to clean expired operator sessions")?;
-        sqlx::query(
-            "INSERT INTO v2_operator_sessions (token_hash, csrf_hash, operator, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)",
-        )
-        .bind(&token_hash)
-        .bind(&csrf_hash)
-        .bind(&self.config.operator)
-        .bind(now)
-        .bind(expires_at)
-        .execute(db)
-        .await
-        .context("failed to store operator session")?;
+            .context("failed to store operator session")?;
         Ok(LoginOutcome::Authenticated {
             operator: self.config.operator.clone(),
             expires_at,
@@ -424,29 +423,12 @@ impl SessionAuth {
     }
 }
 
-/// Idempotent session table creation plus an expiry index for cleanup.
-pub(crate) async fn init_session_store(db: &SqlitePool) -> Result<()> {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS v2_operator_sessions (token_hash TEXT PRIMARY KEY NOT NULL, csrf_hash TEXT NOT NULL, operator TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER)",
-    )
-    .execute(db)
-    .await
-    .context("failed to create operator session table")?;
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_v2_operator_sessions_expires_at ON v2_operator_sessions (expires_at)",
-    )
-    .execute(db)
-    .await
-    .context("failed to create operator session expiry index")?;
-    Ok(())
-}
-
 /// Look up a session by raw token: hash it, fetch by primary key, then
 /// constant-time compare the stored hash and reject revoked or expired rows.
-/// The SQL filters only on the hash; revocation and expiry are checked here
-/// against the injectable clock as well.
+/// The Engine read filters only on the hash; revocation and expiry are
+/// checked here against the injectable clock as well.
 pub(crate) async fn find_active_session(
-    db: &SqlitePool,
+    engine: &Engine,
     auth: &SessionAuth,
     token: &str,
 ) -> Result<Option<SessionRecord>> {
@@ -454,21 +436,21 @@ pub(crate) async fn find_active_session(
         return Ok(None);
     }
     let token_hash = sha256_hex(token.as_bytes());
-    let row = sqlx::query(
-        "SELECT token_hash, csrf_hash, operator, expires_at, revoked_at FROM v2_operator_sessions WHERE token_hash = ?",
-    )
-    .bind(&token_hash)
-    .fetch_optional(db)
-    .await
-    .context("failed to read operator session")?;
-    let Some(row) = row else {
+    let Some(row) = engine
+        .find_operator_session(&token_hash)
+        .await
+        .context("failed to read operator session")?
+    else {
         return Ok(None);
     };
-    let stored_hash: String = row.try_get("token_hash").context("invalid session row")?;
-    let csrf_hash: String = row.try_get("csrf_hash").context("invalid session row")?;
-    let operator: String = row.try_get("operator").context("invalid session row")?;
-    let expires_at: i64 = row.try_get("expires_at").context("invalid session row")?;
-    let revoked_at: Option<i64> = row.try_get("revoked_at").context("invalid session row")?;
+    let OperatorSessionRecord {
+        token_hash: stored_hash,
+        csrf_hash,
+        operator,
+        expires_at,
+        revoked_at,
+        ..
+    } = row;
     let now = auth.now_ms();
     let hash_matches = constant_time_eq(stored_hash.as_bytes(), token_hash.as_bytes());
     if !hash_matches || revoked_at.is_some() || expires_at <= now {
@@ -662,12 +644,12 @@ pub(crate) async fn require_auth(
         let Some(token) = session_token_from_headers(request.headers()) else {
             return session_unauthorized(service.api_token().is_some());
         };
-        let db = service.engine().db();
-        if let Err(error) = auth.ensure_schema(db).await {
+        let engine = service.engine();
+        if let Err(error) = auth.ensure_schema(engine).await {
             tracing::error!(%error, "failed to initialise operator session storage");
             return internal_auth_error();
         }
-        let session = match find_active_session(db, auth, &token).await {
+        let session = match find_active_session(engine, auth, &token).await {
             Ok(Some(session)) => session,
             Ok(None) => return session_unauthorized(service.api_token().is_some()),
             Err(error) => {
@@ -789,8 +771,8 @@ pub(crate) async fn login_session(
         )
         .into_response();
     }
-    let db = service.engine().db();
-    match auth.login(db, &body.password).await {
+    let engine = service.engine();
+    match auth.login(engine, &body.password).await {
         Ok(LoginOutcome::Authenticated {
             operator,
             expires_at,
@@ -855,12 +837,12 @@ async fn lookup_request_session(
     let Some(token) = session_token_from_headers(headers) else {
         return Ok(None);
     };
-    let db = service.engine().db();
-    if let Err(error) = auth.ensure_schema(db).await {
+    let engine = service.engine();
+    if let Err(error) = auth.ensure_schema(engine).await {
         tracing::error!(%error, "failed to initialise operator session storage");
         return Err(internal_auth_error());
     }
-    find_active_session(db, auth, &token)
+    find_active_session(engine, auth, &token)
         .await
         .map_err(|error| {
             tracing::error!(%error, "failed to validate operator session");
@@ -952,12 +934,12 @@ pub(crate) async fn logout_session(
     let Some(token) = session_token_from_headers(&headers) else {
         return session_unauthorized(service.api_token().is_some());
     };
-    let db = service.engine().db();
-    if let Err(error) = auth.ensure_schema(db).await {
+    let engine = service.engine();
+    if let Err(error) = auth.ensure_schema(engine).await {
         tracing::error!(%error, "failed to initialise operator session storage");
         return internal_auth_error();
     }
-    let session = match find_active_session(db, auth, &token).await {
+    let session = match find_active_session(engine, auth, &token).await {
         Ok(Some(session)) => session,
         Ok(None) => return session_unauthorized(service.api_token().is_some()),
         Err(error) => {
@@ -969,13 +951,9 @@ pub(crate) async fn logout_session(
         return csrf_forbidden();
     }
     let now = auth.now_ms();
-    if let Err(error) = sqlx::query(
-        "UPDATE v2_operator_sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
-    )
-    .bind(now)
-    .bind(&session.token_hash)
-    .execute(db)
-    .await
+    if let Err(error) = engine
+        .revoke_operator_session(&session.token_hash, now)
+        .await
     {
         tracing::error!(%error, "failed to revoke operator session");
         return internal_auth_error();

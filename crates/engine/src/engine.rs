@@ -150,7 +150,7 @@ impl Engine {
     /// while it is held (internal helpers are ungated and only call cold
     /// reads). This keeps the gate free of self-deadlock and lets maintenance
     /// drain in-flight work.
-    async fn begin_write(&self) -> OperationAdmission {
+    pub(crate) async fn begin_write(&self) -> OperationAdmission {
         self.inner.gate.admit().await
     }
 

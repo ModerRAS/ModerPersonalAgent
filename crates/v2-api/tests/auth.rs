@@ -2048,3 +2048,170 @@ async fn server_config_env_wiring_enforces_auth_and_cookie_rules_without_touchin
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Maintenance write gate (Round 9): operator-session persistence is Engine API
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn maintenance_guard_blocks_login_schema_and_persistence_until_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(BASE_MS);
+    let app = AuthApp::start(dir.path(), Some(PASSWORD), None, &clock, None, None).await;
+    let engine = app.service.engine().clone();
+
+    let guard = engine.begin_maintenance().await.unwrap();
+    let router = app.router.clone();
+    let mut login = tokio::spawn(async move {
+        call(
+            &router,
+            request(
+                Method::POST,
+                "/v2/session",
+                Some(json!({ "password": PASSWORD })),
+                &[],
+            ),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut login)
+            .await
+            .is_err(),
+        "POST /v2/session must wait while maintenance holds the write gate"
+    );
+
+    // Neither schema initialisation nor the login INSERT happened yet.
+    let table_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'v2_operator_sessions'",
+    )
+    .fetch_one(engine.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        table_count, 0,
+        "schema init must not run during maintenance"
+    );
+
+    drop(guard);
+    let (status, headers, text) = tokio::time::timeout(Duration::from_secs(5), login)
+        .await
+        .expect("login must finish after maintenance")
+        .expect("login task must not panic");
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let body = parse_json(&text);
+    assert_eq!(body["operator"], OPERATOR);
+    let cookies = cookies_from_login(&headers);
+    assert_hex_token(&cookies.session);
+    assert_hex_token(&cookies.csrf);
+
+    // One login persists exactly one row, hashed, after the release.
+    let row: (String, String) =
+        sqlx::query_as("SELECT token_hash, csrf_hash FROM v2_operator_sessions")
+            .fetch_one(engine.db())
+            .await
+            .expect("login must persist one session row");
+    assert_eq!(row.0, sha256_hex_text(&cookies.session));
+    assert_eq!(row.1, sha256_hex_text(&cookies.csrf));
+    assert_ne!(
+        row.0, cookies.session,
+        "raw session token must not be stored"
+    );
+
+    // The newly issued cookie authenticates reads as before.
+    let cookie_only = [(header::COOKIE.as_str(), cookies.header.as_str())];
+    let (status, _, text) = call(
+        &app.router,
+        request(Method::GET, "/v2/session", None, &cookie_only),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(parse_json(&text)["operator"], OPERATOR);
+}
+
+#[tokio::test]
+async fn maintenance_guard_blocks_logout_revoke_while_session_reads_stay_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new(BASE_MS);
+    let app = AuthApp::start(dir.path(), Some(PASSWORD), None, &clock, None, None).await;
+    let engine = app.service.engine().clone();
+    let cookies = login_ok(&app, PASSWORD).await;
+    let cookie_only = [(header::COOKIE.as_str(), cookies.header.as_str())];
+    let session_hash = sha256_hex_text(&cookies.session);
+
+    let guard = engine.begin_maintenance().await.unwrap();
+    let router = app.router.clone();
+    let cookie_header = cookies.header.clone();
+    let csrf = cookies.csrf.clone();
+    let mut logout = tokio::spawn(async move {
+        call(
+            &router,
+            request(
+                Method::DELETE,
+                "/v2/session",
+                None,
+                &[
+                    (header::COOKIE.as_str(), cookie_header.as_str()),
+                    (CSRF_HEADER, csrf.as_str()),
+                ],
+            ),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut logout)
+            .await
+            .is_err(),
+        "DELETE /v2/session must wait while maintenance holds the write gate"
+    );
+
+    // The read-only lookup is exempt: a GET still reports the session, and
+    // the pending logout has not revoked it.
+    let (status, _, text) = call(
+        &app.router,
+        request(Method::GET, "/v2/session", None, &cookie_only),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(parse_json(&text)["operator"], OPERATOR);
+    let revoked_at: Option<i64> =
+        sqlx::query_scalar("SELECT revoked_at FROM v2_operator_sessions WHERE token_hash = ?")
+            .bind(&session_hash)
+            .fetch_one(engine.db())
+            .await
+            .expect("session row exists");
+    assert_eq!(
+        revoked_at, None,
+        "logout must not revoke the session row during maintenance"
+    );
+
+    drop(guard);
+    let (status, headers, text) = tokio::time::timeout(Duration::from_secs(5), logout)
+        .await
+        .expect("logout must finish after maintenance")
+        .expect("logout task must not panic");
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(parse_json(&text)["status"], "logged_out");
+    let cleared = set_cookies(&headers);
+    assert_eq!(
+        cleared.len(),
+        2,
+        "logout must clear both cookies: {cleared:?}"
+    );
+    let revoked_at: Option<i64> =
+        sqlx::query_scalar("SELECT revoked_at FROM v2_operator_sessions WHERE token_hash = ?")
+            .bind(&session_hash)
+            .fetch_one(engine.db())
+            .await
+            .expect("session row exists");
+    assert_eq!(revoked_at, Some(BASE_MS), "logout must persist revocation");
+
+    // The old cookie no longer authenticates after the revoked write landed.
+    let (status, _, text) = call(
+        &app.router,
+        request(Method::GET, "/v2/session", None, &cookie_only),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert_eq!(error_code(&text), "unauthorized");
+}

@@ -111,3 +111,61 @@ jobs:
         run: |
           git diff --exit-code -- web/dist
           test -z "$(git status --porcelain -- web/dist)"
+
+  # V2 Brain/Worker 镜像的真实构建与最小运行冒烟。独立 job：不 needs 其它 job，
+  # 失败单独可见，不影响也不改变既有 test/web-dist 行为。
+  # 构建用 runner 自带的 BuildKit（DOCKER_BUILDKIT=1），不引入第三方缓存 action；
+  # 冷缓存下重新拉 rust:1-bookworm/debian:bookworm-slim 并编译两个 release 二进制。
+  # 本机交付环境无 Docker：脚本只做过 bash -n、静态演练与模拟 docker 的流程演练，
+  # 真实镜像构建/容器结果以 push 后 GitHub Actions run 日志为准。
+  v2-container-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    permissions:
+      contents: read
+    env:
+      DOCKER_BUILDKIT: "1"
+      BUILDKIT_PROGRESS: plain
+    steps:
+      # 与 test job 相同：本仓库是 SHA-256，checkout v7.0.1 才能按提交号 fetch。
+      - name: 检出代码
+        uses: actions/checkout@v7.0.1
+
+      - name: 诊断 Docker 环境
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker version
+          docker buildx version
+          docker info --format 'Docker server={{.ServerVersion}} driver={{.Driver}}'
+
+      - name: 真实构建 V2 Brain 镜像
+        shell: bash
+        run: docker build -f Dockerfile.v2.brain -t personal-agent-v2-brain:ci .
+
+      - name: 真实构建 V2 Worker 镜像
+        shell: bash
+        run: docker build -f Dockerfile.v2.worker -t personal-agent-v2-worker:ci .
+
+      # 镜像 inspect（User/Entrypoint/StopSignal）、/bin/sh 内容检查（仅本角色
+      # 二进制、无 Chromium）、真实入口 --help、Brain 只读容器 ready→SIGINT→exit 0。
+      - name: 校验镜像元数据、内容与 Brain 最小运行冒烟
+        shell: bash
+        run: bash scripts/smoke_v2_images.sh
+
+      - name: 失败诊断（镜像、容器与日志）
+        if: failure()
+        shell: bash
+        run: |
+          set -u
+          echo '===== docker images ====='
+          docker images --format '{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}' || true
+          echo '===== docker ps -a ====='
+          docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}' || true
+          echo '===== leftover smoke containers ====='
+          for cid in $(docker ps -aq --filter 'name=^/pa-v2-smoke-brain-' || true); do
+            docker inspect --format '{{.Name}} status={{.State.Status}} running={{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$cid" || true
+            docker logs "$cid" 2>&1 || true
+          done
+          echo '===== docker system df ====='
+          docker system df || true
