@@ -1,0 +1,21 @@
+//! Personal Agent V2 durable control plane.
+//!
+//! This crate owns the clean SQLite control schema and the transactional
+//! boundary around append-only thread logs, content-addressed objects, durable
+//! log intents and exactly-once effect attempts. It has no dependency on the
+//! frozen V1 database or agent runtime.
+
+pub mod engine;
+pub mod error;
+pub mod model;
+pub mod objects;
+pub mod thread;
+
+pub use engine::{payload_hash, sha256_json, Engine, EngineOptions};
+pub use error::EngineError;
+pub use model::*;
+pub use objects::{ObjectRef, ObjectStore};
+pub use thread::{
+    AssistantMetadata, ContentPart, EntryStatus, MessageEntry, MessageRole, RecoveryReport,
+    ThreadHeader, ThreadLog, ThreadRecord, THREAD_FORMAT_VERSION,
+};

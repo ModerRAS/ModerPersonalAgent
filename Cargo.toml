@@ -11,6 +11,7 @@ members = [
     "crates/worker",
     "crates/pi-ai",
     "crates/agent-loop",
+    "crates/engine",
 ]
 
 [workspace.package]

@@ -1316,6 +1316,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "personal-agent-engine"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "personal-agent-agent-loop",
+ "personal-agent-pi-ai",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "personal-agent-model"
 version = "0.1.0"
 dependencies = [
