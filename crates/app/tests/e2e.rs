@@ -17,6 +17,15 @@ use personal_agent_database::{Database, DatabaseSettings};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 
+/// Cold-compiled Windows runners and CI can take well beyond 15 seconds to
+/// start all concurrent app processes and finish their first SQLite WAL setup.
+/// This is a test-readiness budget only; production startup has its own logic.
+const READY_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Bound each readiness HTTP attempt so one stalled TCP connection cannot
+/// bypass the overall deadline while retaining the child logs on failure.
+const READY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn toml_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -152,18 +161,29 @@ grpc_bind = "127.0.0.1:0"
 
     async fn wait_until_ready(&self) {
         let client = http_client();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let started = Instant::now();
+        let deadline = started + READY_TIMEOUT;
         loop {
             if self.exited() {
                 panic!("进程在就绪前退出\n{}", self.logs());
             }
-            if let Ok(response) = client.get(format!("{}/health", self.base)).send().await {
+            if let Ok(response) = client
+                .get(format!("{}/health", self.base))
+                .timeout(READY_PROBE_TIMEOUT)
+                .send()
+                .await
+            {
                 if response.status().is_success() {
                     return;
                 }
             }
             if Instant::now() > deadline {
-                panic!("等待健康检查超时\n{}", self.logs());
+                panic!(
+                    "等待健康检查超时：有界预算 {} ms（实际已等待 {} ms）\n{}",
+                    READY_TIMEOUT.as_millis(),
+                    started.elapsed().as_millis(),
+                    self.logs()
+                );
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
