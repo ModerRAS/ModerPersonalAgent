@@ -23,6 +23,7 @@ use tokio::net::TcpListener;
 use crate::auth::{SessionAuth, SessionClock, V2SessionAuthConfig, ENV_AUTH_PASSWORD};
 use crate::http::router;
 use crate::provider::{build_provider, build_provider_with_env, env_nonempty_in, ProviderSettings};
+use crate::worker_tools::{WorkerToolBackend, WorkerToolEffectProbe};
 
 /// Clean V2 data directory (SQLite control DB + per-thread JSONL logs + objects).
 /// Required by [`V2Config::from_env`]; must not be a V1 data directory.
@@ -173,6 +174,7 @@ pub struct V2Service {
     api_token: Option<Arc<str>>,
     session_auth: Option<Arc<SessionAuth>>,
     active_event_streams: Arc<AtomicUsize>,
+    worker_effect_probe: Option<Arc<WorkerToolBackend>>,
 }
 
 /// Alias kept for callers that prefer the `V2App` name.
@@ -204,6 +206,27 @@ impl V2Service {
         Self::build(engine, model, system_prompt.into(), Some(tools))
     }
 
+    /// Explicit opt-in to Worker tools *and* the protected read-only effect
+    /// probe route (`GET /v2/worker-tool-effects`). Unlike the generic
+    /// [`V2Service::with_tools`], this constructor retains the concrete
+    /// backend so HTTP can call its non-mutating `probe_effect`; it is never
+    /// enabled automatically by `run_from_env`, `from_config` or `open`.
+    pub fn with_worker_tools(
+        engine: Engine,
+        model: Arc<dyn ModelClient>,
+        system_prompt: impl Into<String>,
+        worker_tools: Arc<WorkerToolBackend>,
+    ) -> Self {
+        let mut service = Self::build(
+            engine,
+            model,
+            system_prompt.into(),
+            Some(worker_tools.clone()),
+        );
+        service.worker_effect_probe = Some(worker_tools);
+        service
+    }
+
     fn build(
         engine: Engine,
         model: Arc<dyn ModelClient>,
@@ -223,7 +246,26 @@ impl V2Service {
             api_token: None,
             session_auth: None,
             active_event_streams: Arc::new(AtomicUsize::new(0)),
+            worker_effect_probe: None,
         }
+    }
+
+    /// Whether this service was explicitly built with a Worker backend whose
+    /// read-only effect observations are exposed to authenticated operators.
+    pub(crate) fn has_worker_effect_probe(&self) -> bool {
+        self.worker_effect_probe.is_some()
+    }
+
+    /// Borrow the attached Worker backend for one observation. Returns `None`
+    /// when this service was not built with [`V2Service::with_worker_tools`].
+    pub(crate) async fn probe_worker_effect(
+        &self,
+        effect_key: &str,
+    ) -> Option<WorkerToolEffectProbe> {
+        self.worker_effect_probe
+            .as_ref()?
+            .probe_effect(effect_key)
+            .await
     }
 
     /// Open (or initialise) a clean V2 data directory and build a service with

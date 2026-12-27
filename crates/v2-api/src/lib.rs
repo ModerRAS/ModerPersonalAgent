@@ -39,6 +39,10 @@
 //!   Brain state/result without enqueueing, cancelling, retrying or modifying
 //!   Engine state. It is not wired automatically by run_from_env or any default
 //!   deployment.
+//!   An embedder may explicitly call [`V2Service::with_worker_tools`] to install
+//!   the concrete backend and enable the same-auth read-only operator route
+//!   `GET /v2/worker-tool-effects?effect_key=...`; generic `with_tools`,
+//!   `new`, `open`, `from_config` and the binary do not enable it.
 //!
 //! [`ToolBackend`]: personal_agent_engine::ToolBackend
 //!
@@ -63,6 +67,7 @@
 //! | GET | `/v2/runs/{id}/approvals?limit=&cursor=` | ApprovalListDto: `approvals`, `has_more`, `next_cursor` (keyset page) |
 //! | GET | `/v2/approvals/{id}` | ApprovalDto |
 //! | POST | `/v2/approvals/{id}/decide` | `{approve, decided_by}` -> ApprovalDto; actor auto-resumes |
+//! | GET | `/v2/worker-tool-effects?effect_key=...` | opt-in read-only Worker effect observation; absent unless built with `with_worker_tools` |
 //!
 //!
 //! Pagination: the four list routes default to `limit=100`, accept `1..=200`,

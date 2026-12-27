@@ -29,6 +29,7 @@ Lower-level pieces for tests/embedders:
 - `V2Service::new(engine, Arc<dyn ModelClient>, system_prompt)` — injected model,
   always built with `ActorManager::with_driver` (auto-drive).
 - `V2Service::with_tools(engine, model, prompt, Arc<dyn ToolBackend>)` — adds tools.
+- `V2Service::with_worker_tools(engine, model, prompt, Arc<WorkerToolBackend>)` — adds the concrete Worker backend and opt-in read-only `GET /v2/worker-tool-effects` inspection route.
 - `V2Service::open(data_dir, model, prompt)` — opens a fresh V2 engine.
 - `V2Service::from_config(config)` / `from_config_with_env(config, &MemoryEnv)` —
   real `ProviderModelClient` over a pi-ai `Provider`.
@@ -59,6 +60,10 @@ Lower-level pieces for tests/embedders:
 `approval_requirement` returns `ApprovalRequirement::new(policy_version).with_worker(target_worker_id)` for required tools (the existing Engine binds exact run/tool/payload and re-vets after restart); `without_approval` is an explicit opt-out for a fixed trusted schema. This port is not its own authorization gate: `execute` trusts the Engine to have dispatched only after approval. Arguments must be a JSON object and are forwarded as the Worker job's `arguments_json`; the real V2 process runner interprets those as OS command coordinates. There is no fixed command template here, so keep approval required unless that target/schema is trusted. Model arguments cannot change the configured Worker/tool name/timeout/policy.
 
 A direct call to `execute` allocates a fresh random `engine-worker-<uuid>` job id. When the real Engine dispatches the tool it calls `ToolBackend::execute_for_effect` with the durable `(run_id, absolute turn, tool_call_id, effect_key)`; the default trait method delegates to `execute` unchanged for other backends, while `WorkerToolBackend` derives `engine-worker-<64 lowercase hex>` as SHA-256 over the domain `personal-agent.worker-tool.effect.v1\0` followed by `effect_key`. `WorkerToolBackend::job_id_for_effect(effect_key)` exposes the same stable mapping (golden tested, empty/whitespace keys rejected), so an operator holding only the persisted Engine effect can derive the Brain job id even if the process died before a ToolResult/details were written. This is read-only correlation guidance: it does not itself query, cancel, retry, replay, rewrite Unknown, or clean up a remote job. `WorkerToolBackend::probe_effect(effect_key) -> Option<WorkerToolEffectProbe>` is the explicit read-only observation of that derived job: `None` for an empty/whitespace key; `NotEnqueued { job_id }` when this Brain handle has no such attempt (absence does not prove dispatch never happened in another/reopened Brain state and probing creates nothing); `NonTerminal { job_id, state }` for a Queued/Dispatched/Accepted/StartCommitted/Running attempt; `Settled { job_id, outcome }` for a terminal attempt, reusing the same verified/Unknown classification and configured artifact delivery policy as execution (MetadataOnly if the tool is not configured on this backend). Probe only reads `attempt` and, for Completed, `resolved_job_result`; it never calls enqueue/cancel, writes neither Engine nor transcript, and reports the remote nonterminal state even when the Engine effect already became Unknown. Each execution enqueues its chosen id once on the Brain and polls for an authoritative terminal outcome. It never retries. Inline `Completed` content becomes one `ContentBlock::Text` containing the exact bounded JSON text, with metadata in `details`. For a verified `Artifact`, the default `WorkerArtifactDelivery::MetadataOnly` returns a `Success` text summary and `details.artifact` metadata (id/size/hash/content_type/original upload provenance) with `content_delivered=false` and `artifact_delivery="metadata_only"`; bytes stay out of model content and details and remain retrievable through the Brain job id. `WorkerTool::with_utf8_text_artifacts(max_bytes)` is an explicit per-tool opt-in (it never disables approval): the verified bytes become exactly one `ContentBlock::Text` with `content_delivered=true`, `artifact_delivery="utf8_text"`, and unchanged provenance in `details` when the declared media type is a recognized textual type (`text/*`, `application/json`, `application/*+json`, `application/xml`, `application/*+xml`, or `image/svg+xml`), the bytes are strict UTF-8, and `len <= max_bytes <= MAX_WORKER_TEXT_ARTIFACT_BYTES`. This is an explicit bounded delivery decision, not an assertion that the UTF-8 payload is semantically safe or well-formed JSON/XML. Oversize, non-textual, or invalid UTF-8 artifacts are never truncated or lossily decoded: they return `Success` metadata with `content_delivered=false`, `artifact_delivery="metadata_only_fallback"`, `artifact_delivery_reason` (`exceeds_configured_limit`, `content_type_not_textual`, or `invalid_utf8`), and a summary naming the reason. Binary bytes are never guessed into text. Completed-but-unverifiable results and local timeout expiry become `Unknown`. A running job is asked to cancel cooperatively; `Cancelled` is returned only for a confirmed terminal cancellation. Local malformed/undeclared calls fail and pre-cancelled calls cancel without enqueue. A queued offline job that cannot be cancelled stays nonterminal and reaches conservative `Unknown`, never fabricated cancellation. Backend timeouts call `cancel_job` best-effort but do not wait for confirmation or alter the Brain's terminal state.
+**Opt-in operator inspection over HTTP.** `V2Service::with_worker_tools(engine, model, prompt, Arc<WorkerToolBackend>)` is the explicit library builder that installs those tools on the driver *and* registers `GET /v2/worker-tool-effects?effect_key=...` inside the existing authenticated `/v2` router. `new`, `open`, `from_config`, `from_config_with_env`, `run_from_env` and generic `with_tools` never register it (404). The handler accepts exactly one nonblank `effect_key`; missing, blank/whitespace-only or unknown/malformed query parameters return `400 invalid_query`, and missing/invalid credentials return the normal auth error before probing. A nonblank key is passed byte-for-byte to `probe_effect` (surrounding whitespace is significant for id derivation).
+
+The `200` JSON object is `{"effect_key": ..., "status": "not_enqueued" | "non_terminal" | "settled", "job_id": ...}` plus `"state"` (`queued|dispatched|accepted|start_committed|running`) for `non_terminal`, or `"outcome"` for `settled`. `outcome` is `{"status":"success", "content":[ContentBlock...], "details":...}` or `{"status":"failed"|"unknown"|"cancelled", "message":..., "details":...}`. These are point-in-time observations only: no enqueue, retry, cancel, Engine write, terminal overwrite or background reconciliation. `not_enqueued` describes only this backend's current Brain state and may reflect a different/reopened Brain; it is not proof that no effect was ever dispatched. `settled` reuses the backend's verified-artifact policy and exposes operator-visible inline text/details; it is diagnostic evidence, not authority to replay the tool call.
+
 
 ## Routes (JSON + SSE: committed state and ephemeral deltas)
 
@@ -81,6 +86,7 @@ A direct call to `execute` allocates a fresh random `engine-worker-<uuid>` job i
 | GET | `/v2/runs/{id}/approvals?limit=&cursor=` | optional `limit`, opaque `cursor` | `200 {run_id, approvals, has_more, next_cursor}` ordered by `(requested_at, id)`; see Pagination |
 | GET | `/v2/approvals/{id}` | — | `200 ApprovalDto` |
 | POST | `/v2/approvals/{id}/decide` | `{approve, decided_by}` | `200 ApprovalDto`; the owning actor auto-resumes the waiting run |
+| GET | `/v2/worker-tool-effects?effect_key=...` | only registered by `V2Service::with_worker_tools`; authenticated read-only `probe_effect` result | `200 {effect_key, status, job_id, state?\|outcome?}`; see Opt-in inspection above |
 
 `RunDto.status` is one of `pending|running|waiting|cancelling|completed|failed|cancelled|unknown`;
 `ApprovalDto.status` is `pending|approved|denied|expired|cancelled`.
@@ -538,13 +544,13 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **71 tests** in the current
-package run: 14 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
+`cargo test --offline -p personal-agent-v2-api` — **75 tests** in the current
+package run: 15 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
 allowlist/approval/error/timeout/extreme-boundary/artifact-delivery/
-deterministic-effect-id pure-mapping tests), 27 real-HTTP/SSE tests in
-`tests/api.rs`, 18 real-HTTP session-auth tests in `tests/auth.rs`, 7 pagination
-tests in `tests/pagination.rs`, and 5 real Brain gRPC integration tests in
-`tests/worker_tools.rs`. The direct-process test uses the actual Worker runner
+deterministic-effect-id pure-mapping tests + 1 DTO serialization contract), 27
+real-HTTP/SSE tests in `tests/api.rs`, 18 real-HTTP session-auth tests in
+`tests/auth.rs`, 7 pagination tests in `tests/pagination.rs`, and 8 real Brain
+gRPC / router integration tests in `tests/worker_tools.rs`. The direct-process test uses the actual Worker runner
 and OS processes for inline success (zero exit), definitive failure (nonzero
 exit), and cancellation only after confirmed process exit; it also checks the
 `Arc<dyn ToolBackend>` injection type. Three tests drive a real Engine
@@ -588,7 +594,7 @@ additionally cover every textual media-type accepted, malformed types, invalid
 UTF-8, and ordinary non-text binary types.
 
 These are injected-backend tests, not a claim that the HTTP binary configures
-Worker tools by default or that an HTTP submission exercises model->approval->Worker. Only the opted-in strict UTF-8 textual subset is delivered; binary/image artifact bytes are not model-delivered. The pagination tests cover bounded
+Worker tools by default or that an HTTP submission exercises model->approval->Worker. The three new router tests use real in-process `oneshot` requests, real Brain state and (for settlement) a real Worker OS process, but execute the backend directly rather than submitting an HTTP model-driven run: they check missing/wrong-token 401, missing/blank/unknown query 400 `invalid_query`, `not_enqueued` plus absent Brain attempt, no route on generic `with_tools` (404), queued before and after the backend times out to Unknown, and exact verified inline settlement/details unchanged across repeated reads of attempt, job result and Worker queue. Only the opted-in strict UTF-8 textual subset is delivered; binary/image artifact bytes are not model-delivered. The pagination tests cover bounded
 `after_seq`/`limit` message pages (multi-page walk, non-contiguous and exact
 boundary cursors, empty/terminal pages, mid-walk append, trailing partial line,
 malformed middle line -> `500 integrity_error`, strict 400 validation), default

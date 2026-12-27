@@ -1,8 +1,13 @@
 //! JSON request/response DTOs. Engine domain types are mapped into stable,
 //! explicit wire shapes so internal schema changes do not silently leak.
 
-use personal_agent_engine::{Agent, Approval, MessageEntry, Run, ThreadInfo};
+use personal_agent_engine::{Agent, Approval, MessageEntry, Run, ThreadInfo, ToolExecutionResult};
+use personal_agent_pi_ai::ContentBlock;
+use personal_agent_worker_v2::routing::AttemptState;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::worker_tools::WorkerToolEffectProbe;
 
 // ---------------------------------------------------------------------------
 // Requests
@@ -269,4 +274,181 @@ pub struct ApprovalListDto {
     pub has_more: bool,
     /// Opaque cursor for the next page; `null` when `has_more` is false.
     pub next_cursor: Option<String>,
+}
+/// Query for `GET /v2/worker-tool-effects`. The key is passed through exactly
+/// as received; only an absent or whitespace-only value is rejected.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerToolEffectQuery {
+    #[serde(default)]
+    pub effect_key: Option<String>,
+}
+
+/// Read-only operator view of the explicitly attached Worker tool backend.
+/// `effect_key` is echoed, while the probe fields are flattened at top level:
+/// `{effect_key, status: not_enqueued|non_terminal|settled, job_id, ...}`.
+#[derive(Debug, Serialize)]
+pub struct WorkerToolEffectResponse {
+    pub effect_key: String,
+    #[serde(flatten)]
+    pub effect: WorkerToolEffectDto,
+}
+
+/// Stable wire classification of a Worker effect probe. This is an observation
+/// only: it creates no job, changes no Engine state and authorizes no replay.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WorkerToolEffectDto {
+    NotEnqueued {
+        job_id: String,
+    },
+    NonTerminal {
+        job_id: String,
+        state: String,
+    },
+    Settled {
+        job_id: String,
+        outcome: WorkerToolOutcomeDto,
+    },
+}
+
+/// Operator view of a settled tool outcome. `content` uses the Engine content
+/// block JSON shape; `details` is optional diagnostic data and never a secret
+/// store. No value is truncated or normalized by this view.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WorkerToolOutcomeDto {
+    Success {
+        content: Vec<ContentBlock>,
+        details: Option<Value>,
+    },
+    Failed {
+        message: String,
+        details: Option<Value>,
+    },
+    Unknown {
+        message: String,
+        details: Option<Value>,
+    },
+    Cancelled {
+        message: String,
+        details: Option<Value>,
+    },
+}
+
+impl From<ToolExecutionResult> for WorkerToolOutcomeDto {
+    fn from(result: ToolExecutionResult) -> Self {
+        match result {
+            ToolExecutionResult::Success { content, details } => Self::Success { content, details },
+            ToolExecutionResult::Failed { message, details } => Self::Failed { message, details },
+            ToolExecutionResult::Unknown { message, details } => Self::Unknown { message, details },
+            ToolExecutionResult::Cancelled { message, details } => {
+                Self::Cancelled { message, details }
+            }
+        }
+    }
+}
+
+fn worker_attempt_state_name(state: AttemptState) -> &'static str {
+    match state {
+        AttemptState::Queued => "queued",
+        AttemptState::Dispatched => "dispatched",
+        AttemptState::Accepted => "accepted",
+        AttemptState::StartCommitted => "start_committed",
+        AttemptState::Running => "running",
+        AttemptState::Terminal => "terminal",
+    }
+}
+
+impl From<WorkerToolEffectProbe> for WorkerToolEffectDto {
+    fn from(probe: WorkerToolEffectProbe) -> Self {
+        match probe {
+            WorkerToolEffectProbe::NotEnqueued { job_id } => Self::NotEnqueued { job_id },
+            WorkerToolEffectProbe::NonTerminal { job_id, state } => Self::NonTerminal {
+                job_id,
+                state: worker_attempt_state_name(state).to_owned(),
+            },
+            WorkerToolEffectProbe::Settled { job_id, outcome } => Self::Settled {
+                job_id,
+                outcome: outcome.into(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_effect_dto_keeps_all_probe_states_and_outcomes_explicit() {
+        let not_enqueued = WorkerToolEffectDto::from(WorkerToolEffectProbe::NotEnqueued {
+            job_id: "engine-worker-a".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(not_enqueued).unwrap(),
+            serde_json::json!({"status": "not_enqueued", "job_id": "engine-worker-a"})
+        );
+
+        for (state, expected) in [
+            (AttemptState::Queued, "queued"),
+            (AttemptState::Dispatched, "dispatched"),
+            (AttemptState::Accepted, "accepted"),
+            (AttemptState::StartCommitted, "start_committed"),
+            (AttemptState::Running, "running"),
+        ] {
+            let view = WorkerToolEffectDto::from(WorkerToolEffectProbe::NonTerminal {
+                job_id: "engine-worker-b".into(),
+                state,
+            });
+            assert_eq!(
+                serde_json::to_value(view).unwrap(),
+                serde_json::json!({"status": "non_terminal", "job_id": "engine-worker-b", "state": expected})
+            );
+        }
+
+        let text = vec![ContentBlock::Text {
+            text: "exact inline result".into(),
+        }];
+        let cases = [
+            (
+                ToolExecutionResult::Success {
+                    content: text.clone(),
+                    details: Some(serde_json::json!({"job_id": "real-job"})),
+                },
+                serde_json::json!({"status": "success", "content": [{"type": "text", "text": "exact inline result"}], "details": {"job_id": "real-job"}}),
+            ),
+            (
+                ToolExecutionResult::Failed {
+                    message: "failed".into(),
+                    details: None,
+                },
+                serde_json::json!({"status": "failed", "message": "failed", "details": null}),
+            ),
+            (
+                ToolExecutionResult::Unknown {
+                    message: "outcome unknown".into(),
+                    details: Some(serde_json::json!({"retried": false})),
+                },
+                serde_json::json!({"status": "unknown", "message": "outcome unknown", "details": {"retried": false}}),
+            ),
+            (
+                ToolExecutionResult::Cancelled {
+                    message: "cancelled".into(),
+                    details: None,
+                },
+                serde_json::json!({"status": "cancelled", "message": "cancelled", "details": null}),
+            ),
+        ];
+        for (outcome, expected) in cases {
+            let view = WorkerToolEffectDto::from(WorkerToolEffectProbe::Settled {
+                job_id: "engine-worker-c".into(),
+                outcome,
+            });
+            assert_eq!(
+                serde_json::to_value(view).unwrap(),
+                serde_json::json!({"status": "settled", "job_id": "engine-worker-c", "outcome": expected})
+            );
+        }
+    }
 }

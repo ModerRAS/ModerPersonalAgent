@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
 use futures::StreamExt;
 use personal_agent_agent_loop::{
     CancelToken, ModelClient, ModelError, ModelIdentity, ModelRequest, ToolInvocation,
@@ -20,7 +23,9 @@ use personal_agent_pi_ai::{
     now_millis, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ContentBlock,
     DoneReason, StopReason, ToolDefinition, Usage,
 };
-use personal_agent_v2_api::{WorkerTool, WorkerToolBackend, WorkerToolEffectProbe};
+use personal_agent_v2_api::{
+    router, V2Service, WorkerTool, WorkerToolBackend, WorkerToolEffectProbe,
+};
 use personal_agent_worker_v2::grpc::{
     BrainGrpcConfig, BrainGrpcServer, ExitStatusHandler, WorkerGrpcError, WorkerGrpcRunner,
     WorkerGrpcRunnerConfig, WorkerRunExit, WorkerRunReport,
@@ -38,6 +43,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
+use tower::ServiceExt;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -1609,4 +1615,301 @@ async fn durable_engine_effect_alone_identifies_the_real_brain_job_before_timeou
     drop(backend);
     drop(reopened);
     brain.stop().await;
+}
+
+const HTTP_PROBE_TOKEN: &str = "http-worker-effect-probe-token";
+
+fn worker_effect_uri(effect_key: &str) -> String {
+    format!("/v2/worker-tool-effects?effect_key={effect_key}")
+}
+
+async fn get_worker_effect(app: &Router, uri: &str, token: Option<&str>) -> (StatusCode, Value) {
+    let mut request = Request::builder().method("GET").uri(uri);
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).expect("HTTP request"))
+        .await
+        .expect("in-process router");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .expect("bounded response body");
+    let body = serde_json::from_slice(&bytes).expect("JSON response body");
+    (status, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_worker_effect_probe_is_opt_in_authenticated_and_read_only_for_missing_keys() {
+    let brain = Brain::start("pair-http-probe-opt-in", "worker-http-opt-in").await;
+    let backend = Arc::new(
+        WorkerToolBackend::new(
+            brain.handle.clone(),
+            [WorkerTool::requiring_approval(
+                definition("echo"),
+                "worker-http-opt-in",
+                5_000,
+                "policy-worker-http-v1",
+            )],
+        )
+        .expect("valid WorkerToolBackend"),
+    );
+    let dir = tempfile::tempdir().expect("temporary Engine directory");
+    let engine = Engine::open(EngineOptions::new(dir.path()))
+        .await
+        .expect("open V2 Engine");
+    let model = Arc::new(FakeModel::new(Vec::<Script>::new()));
+    let configured = V2Service::with_worker_tools(
+        engine.clone(),
+        model.clone(),
+        "Worker effect HTTP probe test",
+        backend.clone(),
+    )
+    .with_api_token(HTTP_PROBE_TOKEN);
+    let app = router(configured);
+
+    let missing_key = "tool:run-http-missing:1:call-1";
+    let missing_uri = worker_effect_uri(missing_key);
+    let derived = WorkerToolBackend::job_id_for_effect(missing_key).expect("nonblank effect key");
+
+    for credentials in [None, Some("wrong-probe-token")] {
+        let (status, body) = get_worker_effect(&app, &missing_uri, credentials).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "unauthorized");
+    }
+    for uri in [
+        "/v2/worker-tool-effects".to_owned(),
+        "/v2/worker-tool-effects?effect_key=".to_owned(),
+        "/v2/worker-tool-effects?effect_key=%20%20".to_owned(),
+        format!("{missing_uri}&unexpected=1"),
+    ] {
+        let (status, body) = get_worker_effect(&app, &uri, Some(HTTP_PROBE_TOKEN)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(body["error"]["code"], "invalid_query", "{uri}");
+    }
+    assert_eq!(brain.handle.attempt(&derived).await, None);
+
+    let (status, body) = get_worker_effect(&app, &missing_uri, Some(HTTP_PROBE_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({
+            "effect_key": missing_key,
+            "status": "not_enqueued",
+            "job_id": derived,
+        })
+    );
+    assert_eq!(
+        backend.probe_effect(missing_key).await,
+        Some(WorkerToolEffectProbe::NotEnqueued {
+            job_id: derived.clone(),
+        })
+    );
+    assert_eq!(brain.handle.attempt(&derived).await, None);
+    assert!(brain.handle.job_result(&derived).await.is_none());
+
+    // Generic ToolBackend injection still drives tools, but does not expose
+    // the concrete observation route. Only the explicit Worker builder does.
+    let type_erased: Arc<dyn ToolBackend> = backend.clone();
+    let generic = V2Service::with_tools(
+        engine,
+        model,
+        "generic ToolBackend without observer",
+        type_erased,
+    )
+    .with_api_token(HTTP_PROBE_TOKEN);
+    let generic_app = router(generic);
+    let (status, body) =
+        get_worker_effect(&generic_app, &missing_uri, Some(HTTP_PROBE_TOKEN)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(brain.handle.attempt(&derived).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_worker_effect_probe_reports_real_queued_job_without_mutation() {
+    let brain = Brain::start("pair-http-probe-queued", "worker-http-queued").await;
+    let backend = Arc::new(
+        WorkerToolBackend::new(
+            brain.handle.clone(),
+            [WorkerTool::requiring_approval(
+                definition("echo"),
+                "worker-http-queued",
+                2_500,
+                "policy-worker-http-v1",
+            )],
+        )
+        .expect("valid WorkerToolBackend"),
+    );
+    let dir = tempfile::tempdir().expect("temporary Engine directory");
+    let engine = Engine::open(EngineOptions::new(dir.path()))
+        .await
+        .expect("open V2 Engine");
+    let service = V2Service::with_worker_tools(
+        engine,
+        Arc::new(FakeModel::new(Vec::<Script>::new())),
+        "queued Worker effect HTTP probe test",
+        backend.clone(),
+    )
+    .with_api_token(HTTP_PROBE_TOKEN);
+    let app = router(service);
+
+    let effect_key = "tool:run-http-queued:1:call-queued";
+    let job_id = WorkerToolBackend::job_id_for_effect(effect_key).expect("nonblank effect key");
+    let invocation = call("echo", exit_args(0));
+    let cancelling = backend.clone();
+    let pending = tokio::spawn(async move {
+        cancelling
+            .execute_for_effect(
+                &ToolExecutionContext {
+                    run_id: "run-http-queued",
+                    turn: 1,
+                    tool_call_id: "call-queued",
+                    effect_key,
+                },
+                &invocation,
+                &CancelToken::new(),
+            )
+            .await
+    });
+    let deadline = Instant::now() + WAIT;
+    while brain.handle.attempt(&job_id).await.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "direct execute_for_effect never enqueued the derived Brain job"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let expected = json!({
+        "effect_key": effect_key,
+        "status": "non_terminal",
+        "job_id": job_id,
+        "state": "queued",
+    });
+    let (status, body) =
+        get_worker_effect(&app, &worker_effect_uri(effect_key), Some(HTTP_PROBE_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, expected);
+    let queued = brain.handle.attempt(&job_id).await.expect("queued attempt");
+    assert_eq!(queued.state, AttemptState::Queued);
+    assert!(queued.terminal.is_none());
+
+    let outcome = timeout(WAIT, pending)
+        .await
+        .expect("bounded Worker tool wait")
+        .expect("join spawned execute_for_effect");
+    assert!(
+        matches!(outcome, ToolExecutionResult::Unknown { .. }),
+        "offline Worker timeout is conservative Unknown, got {outcome:?}"
+    );
+    let (status, body) =
+        get_worker_effect(&app, &worker_effect_uri(effect_key), Some(HTTP_PROBE_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, expected);
+    let after = brain
+        .handle
+        .attempt(&job_id)
+        .await
+        .expect("timed-out attempt still exists");
+    assert_eq!(after.state, AttemptState::Queued);
+    assert!(after.terminal.is_none());
+    assert!(brain.handle.job_result(&job_id).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_worker_effect_probe_returns_verified_real_worker_settlement_without_mutation() {
+    let pairing = "pair-http-probe-settled";
+    let worker_id = "worker-http-settled";
+    let brain = Brain::start(pairing, worker_id).await;
+    let _worker = Worker::start(&brain.url, pairing, worker_id).await;
+    assert!(brain.handle.wait_until_online(worker_id, WAIT).await);
+
+    let backend = Arc::new(
+        WorkerToolBackend::new(
+            brain.handle.clone(),
+            [WorkerTool::requiring_approval(
+                definition("echo"),
+                worker_id,
+                5_000,
+                "policy-worker-http-v1",
+            )],
+        )
+        .expect("valid WorkerToolBackend"),
+    );
+    let dir = tempfile::tempdir().expect("temporary Engine directory");
+    let engine = Engine::open(EngineOptions::new(dir.path()))
+        .await
+        .expect("open V2 Engine");
+    let app = router(
+        V2Service::with_worker_tools(
+            engine,
+            Arc::new(FakeModel::new(Vec::<Script>::new())),
+            "real Worker effect HTTP probe test",
+            backend.clone(),
+        )
+        .with_api_token(HTTP_PROBE_TOKEN),
+    );
+
+    let effect_key = "tool:run-http-settled:1:call-settled";
+    let job_id = WorkerToolBackend::job_id_for_effect(effect_key).expect("nonblank effect key");
+    let invocation = call("echo", exit_args(0));
+    let executed = backend
+        .execute_for_effect(
+            &ToolExecutionContext {
+                run_id: "run-http-settled",
+                turn: 1,
+                tool_call_id: "call-settled",
+                effect_key,
+            },
+            &invocation,
+            &CancelToken::new(),
+        )
+        .await;
+    let (content, details) = match &executed {
+        ToolExecutionResult::Success { content, details } => (content, details),
+        other => panic!("real Worker completion mapped to {other:?}"),
+    };
+    let expected = json!({
+        "effect_key": effect_key,
+        "status": "settled",
+        "job_id": job_id,
+        "outcome": {
+            "status": "success",
+            "content": content,
+            "details": details,
+        },
+    });
+    let before_attempt = brain
+        .handle
+        .attempt(&job_id)
+        .await
+        .expect("completed attempt");
+    assert_eq!(before_attempt.state, AttemptState::Terminal);
+    let before_result = brain
+        .handle
+        .job_result(&job_id)
+        .await
+        .expect("durable completed result");
+    let before_queue = brain.handle.worker_snapshot(worker_id).await;
+    assert_eq!(before_queue.queued_jobs, Vec::<String>::new());
+    assert!(before_queue.in_flight_job.is_none());
+
+    let uri = worker_effect_uri(effect_key);
+    for _ in 0..2 {
+        let (status, body) = get_worker_effect(&app, &uri, Some(HTTP_PROBE_TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected);
+    }
+    assert_eq!(brain.handle.attempt(&job_id).await, Some(before_attempt));
+    assert_eq!(brain.handle.job_result(&job_id).await, Some(before_result));
+    assert_eq!(brain.handle.worker_snapshot(worker_id).await, before_queue);
+    assert_eq!(
+        backend.probe_effect(effect_key).await,
+        Some(WorkerToolEffectProbe::Settled {
+            job_id,
+            outcome: executed,
+        })
+    );
 }

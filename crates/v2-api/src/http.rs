@@ -32,7 +32,8 @@ use crate::dto::{
     AgentDto, ApprovalDto, ApprovalListDto, CreateAgentRequest, CreateThreadRequest,
     DecideApprovalRequest, HealthDto, ListApprovalsQuery, ListMessagesQuery, ListRunsQuery,
     ListThreadsQuery, MessageListDto, RunDto, RunListDto, SubmitMessageRequest,
-    SubmitMessageResponse, ThreadDto, ThreadListDto,
+    SubmitMessageResponse, ThreadDto, ThreadListDto, WorkerToolEffectDto, WorkerToolEffectQuery,
+    WorkerToolEffectResponse,
 };
 use crate::error::ApiError;
 use crate::events::{stream_thread_events, SseConfig};
@@ -243,7 +244,7 @@ pub fn router(service: V2Service) -> Router {
 /// Build the V2 HTTP router with a custom [`SseConfig`] for event streams.
 pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
     let auth_state = service.clone();
-    let v2 = Router::new()
+    let mut v2 = Router::new()
         .route(
             "/session",
             get(auth::get_session)
@@ -263,7 +264,11 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         .route("/runs/:id/cancel", post(cancel_run))
         .route("/runs/:id/approvals", get(list_run_approvals))
         .route("/approvals/:id", get(get_approval))
-        .route("/approvals/:id/decide", post(decide_approval))
+        .route("/approvals/:id/decide", post(decide_approval));
+    if service.has_worker_effect_probe() {
+        v2 = v2.route("/worker-tool-effects", get(probe_worker_tool_effect));
+    }
+    let v2 = v2
         .route_layer(middleware::from_fn_with_state(
             auth_state,
             auth::require_auth,
@@ -513,6 +518,35 @@ async fn cancel_run(
     let actor = service.manager().actor(&run.thread_id).await?;
     let cancelled = actor.request_cancel(&run.id).await?;
     Ok(Json(RunDto::from(cancelled)))
+}
+
+/// `GET /v2/worker-tool-effects?effect_key=...` -> a point-in-time, read-only
+/// observation of the explicitly attached Worker backend. No enqueue, retry,
+/// cancel or Engine write is performed; a settled observation is diagnostic
+/// evidence, not permission for the caller to replay a tool call.
+async fn probe_worker_tool_effect(
+    State(service): State<V2Service>,
+    ApiQuery(query): ApiQuery<WorkerToolEffectQuery>,
+) -> Result<Json<WorkerToolEffectResponse>, ApiError> {
+    let effect_key = query.effect_key.ok_or_else(|| {
+        ApiError::bad_request("invalid_query", "effect_key query parameter is required")
+    })?;
+    if effect_key.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_query",
+            "effect_key must contain a non-whitespace character",
+        ));
+    }
+    // Keep the original key byte-for-byte: job id derivation hashes it and
+    // whitespace around a non-empty key is significant.
+    let probe = service
+        .probe_worker_effect(&effect_key)
+        .await
+        .ok_or_else(|| ApiError::not_found("worker tool effect probing is not configured"))?;
+    Ok(Json(WorkerToolEffectResponse {
+        effect_key: effect_key.clone(),
+        effect: WorkerToolEffectDto::from(probe),
+    }))
 }
 
 /// `GET /v2/runs/{id}/approvals?limit=...&cursor=...` -> `ApprovalListDto`.
