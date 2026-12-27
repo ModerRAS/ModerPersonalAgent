@@ -11,6 +11,7 @@ anyhow.workspace = true
 axum.workspace = true
 futures.workspace = true
 personal-agent-api.workspace = true
+personal-agent-v2-api = { path = "../v2-api" }
 personal-agent-common.workspace = true
 personal-agent-config.workspace = true
 personal-agent-database.workspace = true

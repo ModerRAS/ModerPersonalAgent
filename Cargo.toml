@@ -13,6 +13,7 @@ members = [
     "crates/pi-ai",
     "crates/agent-loop",
     "crates/engine",
+    "crates/v2-api",
 ]
 
 [workspace.package]

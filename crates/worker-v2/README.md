@@ -3,20 +3,25 @@
 First independently testable slice of the **V2 Worker protocol** (ADR-042/043/044/054, design §3).
 This is a **new crate**; it does not modify or reuse the legacy V1 worker implementation.
 
- > **Status: protocol core + real OS process supervision (still not a usable Worker or Brain).**
- > Routing, worker session, heartbeat and artifact-upload state machines remain pure, deterministic,
- > in-memory and clock-injected; generated protobuf/gRPC stubs are still only a contract (no transport).
- > `process_supervisor` now spawns and supervises **real** OS processes behind the same
- > `ProcessSupervisor` trait: one Windows Job Object per attempt, or a Unix process-group fallback
- > (not cgroup v2). No network transport, database, cgroup v2 isolation, restricted job account,
- > orphan recovery after a supervisor crash, or runnable worker binary yet.
+ > **Status: protocol core + real OS process supervision + loopback-tested gRPC runtime**
+ > (still not a production Worker or Brain). Routing, worker session, heartbeat and artifact-upload
+ > state machines remain pure, deterministic, in-memory and clock-injected. `process_supervisor`
+ > spawns and supervises **real** OS processes behind the `ProcessSupervisor` trait (one Windows Job
+ > Object per attempt, or a Unix process-group fallback, not cgroup v2). `grpc` now implements the
+ > generated `WorkerV2` service (bidi `Attach` + three unary RPCs) and a real Worker runner using
+ > the generated client stub: pairing/credential Hello, heartbeat/config ACK, two-phase job
+ > handshake, real command execution, result/failure, confirmed cancellation and in-memory artifact
+ > frames. The gRPC slice is **plaintext loopback only** and keeps all state in memory; no TLS,
+ > database, durable queue, CSPRNG credentials, automatic reconnect, job timeout enforcement,
+ > worker-side artifact upload, cgroup v2 isolation, restricted job account, orphan recovery after
+ > a supervisor crash, runnable binaries or production Brain yet. See "gRPC runtime" below.
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
 | `proto/worker_v2.proto` | Complete V2 wire schema (package `personal_agent.worker.v2`): registration, heartbeat/config ACK, two-phase job handshake, result/failure, cancel, chunked artifacts, error, stream envelopes and the `WorkerV2` service contract. Contains no legacy browser-tool fields. |
-| `build.rs` | `tonic_build` 0.12 generation of Rust messages and **both** client and server stubs into `pb` (`tonic::include_proto!("personal_agent.worker.v2")`). The stubs are a contract for the next round; nothing connects with them yet. |
+| `build.rs` | `tonic_build` 0.12 generation of Rust messages and **both** client and server stubs into `pb` (`tonic::include_proto!("personal_agent.worker.v2")`). Both stubs are used by `grpc`. |
 | `src/routing.rs` | Brain-side, database-free routing and two-phase start state machine (`BrainState`). |
 | `src/worker_session.rs` | Worker-side session state machine (`WorkerSession`), `ProcessSupervisor` trait and `InMemorySupervisor` fake. |
 | `src/process_supervisor/mod.rs` | Real `OsProcessSupervisor` (implements `ProcessSupervisor`), `ProcessCommand` + `arguments_json` command decoding, natural-exit observation (`try_wait` / `wait_for_exit`), job accounting (`scope_process_count`), release/drop cleanup policy. |
@@ -24,16 +29,22 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 | `src/process_supervisor/unix.rs` | Unix backend (**process-group fallback, not cgroup v2**): `process_group(0)`, `kill(-pgid, SIGKILL)`, `kill(-pgid, 0) == ESRCH` confirmation and root reaping. |
 | `src/heartbeat.rs` | Heartbeat configuration negotiation (`HeartbeatMonitor` on the Brain, `HeartbeatAgent` on the Worker) and ACK-gated offline thresholds. |
 | `src/artifact_upload.rs` | In-memory ordered, bounded, SHA-256-verified chunked artifact upload receiver (`ArtifactUploadStore`). |
+| `src/grpc.rs` | Shared gRPC runtime module (`pub mod grpc`): error type, protocol constants, re-exports of the Brain service and Worker runner. |
+| `src/grpc_brain.rs` | `BrainGrpcServer` / `BrainGrpcHandle` / `BrainGrpcConfig`: real tonic `WorkerV2` service backed by shared `BrainState` + `ArtifactUploadStore` (in-memory session/registration/heartbeat state). |
+| `src/grpc_worker.rs` | `WorkerGrpcRunner` / `WorkerGrpcRunnerConfig` / `JobResultHandler`: generated tonic client + existing `WorkerSession` + real `OsProcessSupervisor`. |
 | `tests/handshake_flow.rs` | Brain routing ↔ Worker session flow with the in-memory fake supervisor. |
+| `tests/grpc_e2e.rs` | 9 real TCP-loopback gRPC end-to-end tests (register, dispatch + real process result, cancel a real process, heartbeat config ACK, artifact frames, malformed/unauthenticated frames, unary RPCs). |
 | `tests/os_process_supervisor.rs` | Windows real-process integration tests (natural exit, terminate + confirm, job tree kill, env/cwd forwarding, invalid spawn, drop cleanup, session cancel confirmed by a real Job Object). |
 | `tests/os_process_supervisor_linux.rs` | Linux-gated real-process tests for the process-group fallback. Authored but **not executed** on the Windows-only development host. |
 
 `#![deny(unsafe_op_in_unsafe_fn)]`; edition 2021, workspace `rust-version = "1.85"`. `unsafe` is confined
 to the OS FFI in `src/process_supervisor/{mod,windows,unix}.rs` (every `unsafe` block carries a `SAFETY:`
-comment); the protocol state machines remain safe code. Dependencies reuse workspace crates (`prost`,
-`tonic`, `tokio-stream`, `sha2`, `hex`, `thiserror`, `serde_json`) plus build-dependency
+comment) plus one `unsafe impl Send` for the private `SendSupervisor` newtype in `src/grpc_worker.rs`
+(see the gRPC section); the protocol state machines remain safe code. Dependencies reuse workspace crates (`prost`,
+`tonic`, `tokio` (direct, for the async runtime/net/sync/time), `tokio-stream` (with `sync` + `net` features enabled in this crate), `sha2`, `hex`, `thiserror`, `serde_json`) plus build-dependency
 `tonic-build = 0.12`; target-specific `windows-sys 0.61.2` (Win32 Foundation/Security/FileSystem/JobObjects/Threading
 features, already present in `Cargo.lock`) and `libc 0.2` (already present in `Cargo.lock`).
+No root `Cargo.toml` or `Cargo.lock` change was needed for the gRPC runtime.
 
 ## Public API at a glance
 
@@ -247,6 +258,158 @@ exact published bytes and job/attempt/worker binding), `active_upload_count()`,
   only that in-flight upload's temporary bytes; already-published artifacts stay.
 * Memory only: no network I/O, no disk, no persistence, no expiry beyond explicit abort/failure.
 
++## gRPC runtime (`grpc`, plaintext loopback slice)
+
+`pub mod grpc` (re-exporting `src/grpc_brain.rs` + `src/grpc_worker.rs`) is real tonic 0.12 over TCP
+HTTP/2. It is a loopback-tested vertical slice, plaintext `http://` only, with all state in memory.
+
+### Brain
+
+```rust
+let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+let server = BrainGrpcServer::new(
+    BrainState::new(fence_epoch),
+    BrainGrpcConfig::new()
+        .with_heartbeat_config(HeartbeatConfig::new(1, 100, 500)?)
+        .with_pairing_code("pair-code", "worker-1")   // single-use; "" assigns worker-<n>
+        .with_worker_credential("worker-2", "long-lived-credential"),
+)?;
+let brain: BrainGrpcHandle = server.handle();          // cloneable
+let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+tokio::spawn(server.serve_listener(listener, async move { let _ = shutdown_rx.await; })); // or server.serve(addr, fut)
+
+brain.enqueue_job(JobSpec::new("job-1", "worker-1", "echo", args_json, 10_000)).await?;
+let terminal = brain.wait_for_terminal("job-1", Duration::from_secs(20)).await?;
+```
+
+* `BrainGrpcServer::new(BrainState, BrainGrpcConfig) -> Result<Self, WorkerGrpcError>` validates the
+  config (protocol version 2; heartbeat v0 = legacy defaults; artifact limits) and creates the in-memory
+  `ArtifactUploadStore`. `serve_listener(listener, shutdown)` / `serve(addr, shutdown)` drain on
+  shutdown: connected workers receive `Error { code: "SERVER_SHUTTING_DOWN", retryable: true }` and
+  their streams end. `handle()`, `state()`, `artifacts()` expose the shared state.
+* `BrainGrpcHandle`: `enqueue_job(JobSpec)` (enqueue; dispatch immediately if the target is live and
+  idle, otherwise on its next registration), `cancel_job(job_id, reason) -> Result<bool, _>`
+  (`request_cancel` + `JobCancel`; only `Running`; stays non-terminal until `JobCancelled` with
+  `exit_confirmed: true`), `attempt(job_id)`, `worker_snapshot(worker_id)`, `stored_artifact(id)`,
+  `online_workers()`, `worker_presence(worker_id)` (instance, connection generation, confirmed/pending
+  heartbeat config, last_seen, heartbeat/config-ACK counters), `wait_until_online(worker, timeout)`,
+  `wait_for_state(job, AttemptState, timeout)`, `wait_for_terminal(job, timeout)`, `fence_epoch()`.
+* The generated `WorkerV2` trait is fully implemented: bidi `Attach` plus unary `Register`,
+  `SendHeartbeat`, `ReportHeartbeatConfigAck` (the unary RPCs share Hello/auth/config validation and
+  return tonic `Status` errors: `UNAUTHENTICATED`, `INVALID_ARGUMENT`, `FAILED_PRECONDITION`, ...).
+* `Attach` accepts only `Hello` first (protocol version 2, non-empty `instance_id`, exactly one of
+  pairing code / credential) -> `RegisterAck` (worker id, credential only when pairing consumed the
+  code, heartbeat config, fence epoch). Pairing codes are single-use and replace any older credential
+  of that worker; credentials are matched credential -> worker and must name the same `worker_id`.
+  Then: `Heartbeat` -> `HeartbeatAck`; `HeartbeatConfigAck` -> `HeartbeatConfigAckResponse`;
+  `JobAccepted` -> `accept_dispatch` + `commit_start` + `take_job_start` -> `JobStart`;
+  `JobStarted`/`JobResult`/`JobFailed`/`JobCancelled` -> the matching `BrainState` handler, after which
+  the next queued job of that worker is dispatched. A `JobResult` carrying an `ArtifactRef` is accepted
+  only if the store holds that artifact for the same worker with identical size and SHA-256.
+* Artifact frames: `Begin` -> `ArtifactUploadAck(0)`; `Chunk` -> ACK; `End` ->
+  `ArtifactUploadComplete`; `Abort` -> `ArtifactUploadAborted`; errors -> `ArtifactUploadError` with
+  codes (`CHUNK_GAP`, `INCOMPLETE`, `DIGEST_MISMATCH`, ...). Chunk errors leave the upload active
+  (retryable); finish errors/abort discard it. `Begin` must name an existing attempt of that worker with
+  matching attempt id/no/fence epoch; upload ids are owned by the worker that began them.
+* Rejections are deterministic `Error` frames, never panics: `INCOMPATIBLE_PROTOCOL`, `UNAUTHENTICATED`,
+  `INVALID_HELLO`, `ALREADY_CONNECTED`, `NOT_REGISTERED`, `EMPTY_FRAME`, `ALREADY_REGISTERED`,
+  `WORKER_MISMATCH`, `ROUTING_REJECTED`, `HEARTBEAT_CONFIG_REJECTED`, `ARTIFACT_REF_REJECTED`,
+  `ARTIFACT_ERROR`-family codes. Registration failures close the stream after the Error; routing and
+  artifact rejections leave it open. Stream end/error calls `BrainState::on_worker_disconnect`
+  (pre-start attempt requeued as a new attempt; after `JobStart` handed out -> terminal `Unknown`).
+* Heartbeat: `HeartbeatMonitor` starts from legacy, announces the configured positive version as
+  pending and confirms it only on the Worker's ACK; a re-emitted ACK for the already-confirmed version
+  is accepted idempotently (legacy v0 is re-ACKed on every registration). No offline timer is driven.
+
+### Worker
+
+```rust
+let runner = WorkerGrpcRunner::connect(
+    WorkerGrpcRunnerConfig::new(brain_url, instance_id)
+        .with_pairing_code(code)   // or .with_worker_id(id).with_credential(credential)
+        // .with_identity(name, platform, version), .with_capabilities([...]),
+        // .with_max_inline_result_bytes(n), .with_cancel_confirm_timeout_ms(ms), ...
+).await?;
+let assigned_id = runner.worker_id().to_owned();
+let issued = runner.credential_was_issued().then(|| runner.credential().unwrap().to_owned());
+let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+let task = tokio::spawn(runner.run(ExitStatusHandler, async move { let _ = shutdown_rx.await; }));
+```
+
+* `connect` opens `Attach` with the generated `WorkerV2Client`, sends `Hello` and waits (bounded) for
+  `RegisterAck`; validates it; creates `HeartbeatAgent` from legacy, applies the RegisterAck config via
+  `on_register_ack` and sends the resulting `HeartbeatConfigAck`; creates `WorkerSession` and calls
+  `begin_connection`. Getters: `worker_id()`, `instance_id()`, `credential()`, `credential_was_issued()`,
+  `heartbeat_config()`.
+* `run(handler, shutdown) -> Result<WorkerRunReport, WorkerGrpcError>`, `handler: JobResultHandler`
+  (default `ExitStatusHandler`): sends periodic `Heartbeat`s on a 10 ms ticker; `HeartbeatAck` ->
+  `HeartbeatAgent::on_heartbeat_ack` -> applies a newer config and emits `HeartbeatConfigAck`;
+  `JobDispatch` -> `accept_dispatch` -> `JobAccepted`; `JobStart` -> `handle_job_start` -> **real**
+  `OsProcessSupervisor` spawn of `arguments_json` (argv / program+args / cwd / env / clear_env) ->
+  `JobStarted` or `JobFailed { code: "SPAWN_FAILED" }`. Rejections send a Worker `Error` frame
+  (`DISPATCH_REJECTED`, `START_REJECTED`, `CANCEL_REJECTED`) and continue.
+* Natural exit is observed with `OsProcessSupervisor::try_wait` (non-blocking, whole scope gone);
+  `ExitEvidence` -> `ProcessExitInfo` -> `handler.on_process_exit` -> `JobOutcome::Completed { inline_json }`
+  or `Failed { code, message, retryable }` -> `WorkerSession::complete_job` + `JobResult`, or `fail_job` +
+  `JobFailed`. Default handler: exit code 0 -> inline JSON `{"exit_code":0,"success":true}`; other ->
+  `PROCESS_EXIT_NONZERO`; no code -> `PROCESS_TERMINATED`. Results carry terminal id
+  `<job_id>-t<attempt_no>`; stdout/stderr are not captured.
+* `JobCancel` -> `WorkerSession::handle_cancel` -> real `terminate_and_confirm`. Only a confirmed exit
+  produces `JobCancelled { exit_confirmed: true }`; `Unconfirmed` emits nothing and the ticker retries
+  `retry_cleanup`; `AlreadyTerminal` is ignored (a late cancel never overwrites a natural result); a
+  cancel before `JobStart` is archived without a frame.
+* `Error` frames from the Brain are remembered; if the stream then closes `run` returns
+  `Err(BrainRejected { code, message })` (else `Err(StreamClosed)` / `Err(Status)`). Only caller shutdown
+  returns `Ok(WorkerRunReport)` after `handle_disconnect` terminates and confirms any real process tree
+  (archives `Unknown`, never `Cancelled`), drops the outbound sender (half-close) and waits up to
+  `WORKER_GRPC_SHUTDOWN_DRAIN_TIMEOUT_MS` for the Brain to end its half. Report fields: `worker_id`,
+  `credential`, `credential_issued`, `exit`, `jobs_started`, `jobs_completed`, `jobs_failed`,
+  `cancellations_confirmed`, `heartbeats_sent`, `config_acks_sent`, `cleanup_unconfirmed`,
+  `drained_cleanly`.
+* `WorkerGrpcRunner` is `Send + 'static` (not `Sync`), so the returned future can be `tokio::spawn`ed.
+  `OsProcessSupervisor` owns Win32 `HANDLE`s and is not auto-`Send`; `grpc_worker.rs` wraps it in a
+  private `SendSupervisor` newtype with one documented `unsafe impl Send` and a delegating
+  `ProcessSupervisor` impl. All runner async helpers take `&mut self`; no supervisor reference is shared
+  across threads. `run` blocks its own task inside the supervisor's bounded `terminate_and_confirm`
+  during cancel/shutdown confirmation; natural-exit polling is non-blocking.
+
+### Explicitly omitted / not production-ready
+
+* Plaintext `http://` only; no TLS/CA/`https://`. No runnable Worker/Brain binary in this crate.
+* In-memory only: no SQLite, durable queue/attempt log/terminal results, persisted credentials/artifacts
+  or restart recovery. No pairing-code expiry, revocation API, rate limiting, admin API or liveness
+  offline marking. Heartbeat deadlines are tracked but not enforced.
+* Pairing mints a deterministic domain-separated SHA-256 credential from pairing code, worker id, fence
+  epoch and nonce: **not a CSPRNG**. Production needs OS randomness and hashed-at-rest credentials.
+* No job timeout/deadline enforcement (`timeout_ms`/`deadline_unix_ms` are carried but unused), no
+  automatic reconnect/backoff, no worker takeover (second live stream rejected), no worker pool or
+  auto-routing, no tool allow-list (`arguments_json` is executed as given by the supervisor).
+* Worker-side artifact upload is not implemented; artifact frames are Brain-side only (tested with a
+  raw generated client). No stdout/stderr capture or artifact-backed results from the default handler.
+* Linux was not executed here (Windows-only host): Unix code paths compile-gated only; cgroup v2 is not
+  implemented (Unix remains a process-group fallback).
+
+### Loopback test evidence (`tests/grpc_e2e.rs`, 9 tests, Windows)
+
+Every test binds `127.0.0.1:0`, serves the real tonic `WorkerV2` service and uses bounded timeouts;
+worker tests spawn real harmless processes. (1) Pairing -> real `cmd.exe /D /C echo` -> `Completed`,
+report shows 1 started/completed, config ACK, clean drain. (2) Credential reconnect -> real exit code 3
+-> `Failed { code: "PROCESS_EXIT_NONZERO", message contains 3 }` -> follow-up job completes. (3) 60 s
+real process cancelled while `Running`; `Cancelled` only after confirmed exit, the marker the command
+writes after 60 s never appears, second cancel rejected by routing, report has 1 confirmed cancellation.
+(4) Auto-generated worker id, first heartbeat, clean shutdown/drain, reused pairing code ->
+`UNAUTHENTICATED`, issued credential reconnect, two queued jobs drain to an empty queue. (5) Bad
+credential, heartbeat before Hello, empty envelope, incompatible protocol, unknown-worker and
+unknown-job `JobAccepted` all yield deterministic Error codes and the server still completes a real job.
+(6) Advertised v5 heartbeat config applied by `HeartbeatAgent`, ACKed (pending -> None), periodic
+heartbeats keep arriving. (7) Raw job flow + artifact Begin/gap rejected and retried/chunks/End ->
+`Complete`; stored bytes verified; `JobResult` with that `ArtifactRef` -> Completed; unknown artifact ref
+-> `ARTIFACT_REF_REJECTED` and a later inline result still completes. (8) Missing program ->
+`Failed { code: "SPAWN_FAILED" }`, next job completes. (9) Unary Register/SendHeartbeat/ConfigAck
+(single-use code, bad credential, wrong instance, stale ACK), then Attach with the issued credential;
+a concurrent duplicate Attach -> `ALREADY_CONNECTED`.
+
+
 ## Tests and verification
 
 ```powershell
@@ -256,7 +419,15 @@ cargo test --offline -p personal-agent-worker-v2
 cargo clippy --offline -p personal-agent-worker-v2 --all-targets -- -D warnings
 ```
 
-After adding real process supervision: **89 tests passed on Windows** — 77 unit tests (the original 67
+After adding the gRPC runtime: **98 tests passed on Windows** — 77 unit tests + 9 real TCP-loopback
+gRPC tests in `tests/grpc_e2e.rs` + 2 `tests/handshake_flow.rs` cross-module flow tests + 10 real-process
+tests in `tests/os_process_supervisor.rs` (0 Linux-gated tests on this host). Run offline with
+`CARGO_TARGET_DIR=C:\Users\ModerRAS\AppData\Local\Temp\pa-worker-grpc-target` and
+`TEMP/TMP=C:\Users\ModerRAS\AppData\Local\Temp\pa-worker-grpc-temp`; `cargo fmt -p
+personal-agent-worker-v2 -- --check` and `cargo clippy --offline -p personal-agent-worker-v2
+--all-targets -- -D warnings` are clean. The gRPC E2E binary alone finished in ~1 s (serial) on this host.
+
+Before the gRPC runtime, after adding real process supervision: **89 tests passed on Windows** — 77 unit tests (the original 67
 including the 2 protobuf round-trip tests, plus 7 `process_supervisor` command-decoding/validation
 tests and 3 Windows command-line quoting / environment-block helper tests) + 2 cross-module flow
 tests in `tests/handshake_flow.rs` + 10 real-process Windows tests in

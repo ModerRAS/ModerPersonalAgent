@@ -9,6 +9,30 @@ async fn main() -> anyhow::Result<()> {
         println!("personal-agent {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // Opt-in V2 runtime entry. The default remains the frozen, runnable V1
+    // process until the V2 HTTP surface reaches parity with V1 auth/Web/SSE.
+    let runtime = std::env::var("PA_RUNTIME");
+    match runtime {
+        Ok(ref value) if value.is_empty() || value == "v1" => {}
+        Err(std::env::VarError::NotPresent) => {}
+        Ok(ref value) if value == "v2" => {
+            if args.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--check-config" | "backup" | "restore" | "rotate-master-key"
+                )
+            }) {
+                anyhow::bail!(
+                    "PA_RUNTIME=v2 暂不支持 V1 的 --check-config/backup/restore/rotate-master-key 子命令；请使用 V2 HTTP 服务或运维 API"
+                );
+            }
+            return personal_agent_v2_api::run_from_env().await;
+        }
+        Ok(other) => {
+            anyhow::bail!("不支持的 PA_RUNTIME={other:?}；可选值为 v1 或 v2");
+        }
+        Err(error) => return Err(error.into()),
+    }
     if args.iter().any(|arg| arg == "--check-config") {
         let config = Config::load()?;
         config.validate()?;

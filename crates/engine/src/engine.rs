@@ -725,6 +725,37 @@ impl Engine {
         self.get_run(run_id).await
     }
 
+    /// Re-enter `Waiting(Approval)` after a crash claimed a previously waiting
+    /// Run but died before completing tool dispatch/re-resolution. Recovery only
+    /// calls this when no pending call has a `Dispatched`/`Unknown` effect and the
+    /// Run is not cancelled. Incrementing the wait generation invalidates the
+    /// abandoned claimant; clearing the lease makes the wait claimable again.
+    pub async fn restore_approval_wait(
+        &self,
+        run_id: &str,
+        expected_generation: i64,
+        wait_ref: Option<&str>,
+        wait_deadline_at: Option<i64>,
+    ) -> Result<Run, EngineError> {
+        let now = now_ms();
+        let changed = sqlx::query(
+            "UPDATE runs SET status = 'waiting', wait_kind = 'approval', wait_ref = ?, wait_deadline_at = ?, lease_owner = NULL, lease_expires_at = NULL, wait_generation = wait_generation + 1, updated_at = ? WHERE id = ? AND status = 'running' AND wait_generation = ? AND cancel_requested = 0",
+        )
+        .bind(wait_ref)
+        .bind(wait_deadline_at)
+        .bind(now)
+        .bind(run_id)
+        .bind(expected_generation)
+        .execute(&self.inner.db)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(EngineError::Conflict(format!(
+                "run {run_id} is not a running approval claim at generation {expected_generation}"
+            )));
+        }
+        self.get_run(run_id).await
+    }
+
     pub async fn resume_waiting_run(
         &self,
         run_id: &str,

@@ -19,31 +19,39 @@
 //!   one Windows Job Object per job attempt (suspended create → assign → resume,
 //!   `KILL_ON_JOB_CLOSE`, no breakaway) or a Unix process-group fallback
 //!   (`process_group(0)`, `kill(-pgid, SIGKILL)`, `kill(-pgid, 0)` confirmation).
+//! * [`grpc`] — a real tonic gRPC runtime: [`grpc::BrainGrpcServer`] serves the
+//!   `WorkerV2` service (bidi `Attach` stream, plus the three unary RPCs) on top of
+//!   a shared `BrainState` and `ArtifactUploadStore`; [`grpc::WorkerGrpcRunner`]
+//!   connects with the generated client stub and drives a `WorkerSession` plus a
+//!   real `OsProcessSupervisor`. Loopback tests use plaintext TCP.
 //!
 //! ## Explicitly out of scope for this round
 //!
 //! Linux cgroup v2 isolation (the Unix path is only a process-group fallback that
 //! `setsid`/double-fork can escape), restricted job tokens/OS accounts, orphan
-//! recovery after a supervisor crash, real gRPC servers/clients,
-//! authentication/pairing persistence, durable queues/attempt logs, retry timers
-//! and network artifact transport are **not implemented**. The protocol state
-//! machines remain deterministic, in-memory and clock-injected. Unsafe code is
-//! forbidden everywhere except the tightly confined OS FFI in
-//! [`process_supervisor`] (every `unsafe` block there carries a `SAFETY:`
-//! comment).
+//! recovery after a supervisor crash, TLS, authentication/pairing persistence,
+//! durable queues/attempt logs, retry timers, worker-side artifact upload and
+//! automatic reconnects are **not implemented**. The gRPC runtime keeps its
+//! routing/registration/artifact state in memory only (lost on restart), accepts
+//! plaintext `http://` endpoints only and does not enforce liveness deadlines or
+//! job timeouts. The protocol state machines themselves remain deterministic,
+//! in-memory and clock-injected. Unsafe code is confined to the tightly scoped
+//! OS FFI in [`process_supervisor`] and one `Send` marker in [`grpc`] for the
+//! Win32 handle owner (each carries a `SAFETY:` comment).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 /// Generated protobuf / tonic types for `personal_agent.worker.v2`.
 ///
-/// The stubs are a contract for the next round; this crate starts no gRPC
-/// server or client.
+/// The [`grpc`] module implements both the server and the client side of this
+/// contract.
 #[allow(clippy::all, clippy::pedantic)]
 pub mod pb {
     tonic::include_proto!("personal_agent.worker.v2");
 }
 
 pub mod artifact_upload;
+pub mod grpc;
 pub mod heartbeat;
 pub mod process_supervisor;
 pub mod routing;

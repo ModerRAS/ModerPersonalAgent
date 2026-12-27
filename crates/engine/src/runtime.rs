@@ -1285,6 +1285,34 @@ impl RunDriver {
         Ok(Some(outcome))
     }
 
+    /// Resume every already-actionable `Waiting(Approval)` Run of `thread_id`.
+    ///
+    /// This is a read-only scan followed by the same generation-CAS path as
+    /// [`Self::resume_waiting`], used at startup/recovery when a decision or a
+    /// recovered approval wait may have no new mailbox event to wake it. Pending
+    /// undecided waits remain untouched (`Ok(None)` from `resume_waiting`).
+    pub async fn resume_ready_approvals(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<DriveOutcome>, EngineError> {
+        let mut outcomes = Vec::new();
+        for run in self.engine.list_runs(thread_id).await? {
+            if run.status != RunStatus::Waiting
+                || run.wait_kind != Some(WaitKind::Approval)
+                || run.cancel_requested
+            {
+                continue;
+            }
+            if let Some(outcome) = self.resume_waiting(&run.id).await? {
+                let terminal = outcome.run.status.is_terminal();
+                outcomes.push(outcome);
+                if !terminal {
+                    break;
+                }
+            }
+        }
+        Ok(outcomes)
+    }
     async fn drive_claimed(&self, run: Run, cancel: CancelToken) -> DriveOutcome {
         let base = DriveOutcome {
             run_id: run.id.clone(),
@@ -2406,8 +2434,116 @@ impl RunDriver {
         }
     }
 
+    /// Detect a Run claimed by `resume_waiting` before the process died and put
+    /// it back into `Waiting(Approval)` without touching any external effect.
+    ///
+    /// This is intentionally conservative: an already `Dispatched` effect (or a
+    /// terminal `Unknown` one) must be settled as Unknown by the caller, never
+    /// replayed. `Prepared` tool effects were never dispatched and are left for
+    /// the next resume to advance through the normal ledger once. All decided or
+    /// expired tool results of the turn were already committed => `pending` is
+    /// empty but the final assistant is not, so the restored wait resumes the
+    /// continuation instead of losing it. The wait generation is bumped by the
+    /// Engine CAS, fencing the dead claimant.
+    async fn restore_interrupted_approval_claim(
+        &self,
+        run: &Run,
+    ) -> Result<Option<Run>, EngineError> {
+        let approvals = self.engine.approvals_for_run(&run.id).await?;
+        if approvals.is_empty() {
+            return Ok(None);
+        }
+        let effects = self.engine.effects_for_run(&run.id).await?;
+        if effects.iter().any(|effect| {
+            matches!(
+                effect.status,
+                EffectStatus::Dispatched | EffectStatus::Unknown
+            )
+        }) {
+            return Ok(None);
+        }
+        if effects.iter().any(|effect| {
+            effect.status == EffectStatus::Prepared
+                && !matches!(effect.kind, EffectKind::Tool | EffectKind::Worker)
+        }) {
+            // A prepared model/other effect means the driver had already passed
+            // tool resolution; only the general abandoned path may settle it.
+            return Ok(None);
+        }
+        let (_, pending) = pending_tool_calls(&self.engine, run).await?;
+        if pending.is_empty() && self.run_has_committed_final_assistant(run).await? {
+            return Ok(None);
+        }
+        // Only effects belonging to still-unresolved calls matter here. A tool
+        // from an earlier turn may legitimately be terminal while a new turn
+        // waits for another approval.
+        for call in &pending {
+            let key = tool_effect_key(&run.id, call.turn, &call.call_id);
+            if let Some(effect) = effects.iter().find(|effect| {
+                effect.idempotency_key == key
+                    && matches!(effect.kind, EffectKind::Tool | EffectKind::Worker)
+            }) {
+                if matches!(
+                    effect.status,
+                    EffectStatus::Dispatched | EffectStatus::Unknown
+                ) {
+                    return Ok(None);
+                }
+            }
+        }
+        let pending_approvals: Vec<&Approval> = pending
+            .iter()
+            .filter_map(|call| {
+                approvals.iter().find(|approval| {
+                    approval.run_id == run.id
+                        && approval.tool_call_id == call.call_id
+                        && approval.status == ApprovalStatus::Pending
+                })
+            })
+            .collect();
+        let wait_ref = pending_approvals
+            .first()
+            .map(|approval| approval.id.clone())
+            .or_else(|| {
+                pending.iter().find_map(|call| {
+                    approvals
+                        .iter()
+                        .find(|approval| {
+                            approval.run_id == run.id && approval.tool_call_id == call.call_id
+                        })
+                        .map(|approval| approval.id.clone())
+                })
+            });
+        let wait_deadline_at = pending_approvals
+            .iter()
+            .filter_map(|approval| approval.expires_at)
+            .min();
+        match self
+            .engine
+            .restore_approval_wait(
+                &run.id,
+                run.wait_generation,
+                wait_ref.as_deref(),
+                wait_deadline_at,
+            )
+            .await
+        {
+            Ok(restored) => Ok(Some(restored)),
+            // Another recovery/driver won the generation race: let the normal
+            // abandoned reconciliation decide from the current durable state.
+            Err(EngineError::Conflict(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     /// Startup-only reconciliation. All `running`/`cancelling` Runs are assumed
-    /// abandoned by a dead driver. Prepared effects are cancelled; dispatched
+    /// abandoned by a dead driver. A Running Run that had entered approval
+    /// waiting is first checked for an interrupted approval-resume claim: when
+    /// no pending tool call has a `Dispatched`/`Unknown` effect, it is restored
+    /// to `Waiting(Approval)` with a fresh generation so `resume_waiting` (or
+    /// `resume_ready_approvals`) can finish it without losing the approval
+    /// decision. A call already dispatched or with an unknown outcome never
+    /// takes that path; it falls through to conservative Unknown settlement.
+    /// For remaining abandoned Runs, Prepared effects are cancelled; dispatched
     /// effects become Unknown. A Run whose final assistant message is already
     /// committed is Completed without another model call. No model is called here.
     pub async fn recover_abandoned_runs(&self, thread_id: &str) -> Result<Vec<Run>, EngineError> {
@@ -2415,6 +2551,12 @@ impl RunDriver {
         for run in self.engine.list_runs(thread_id).await? {
             if !matches!(run.status, RunStatus::Running | RunStatus::Cancelling) {
                 continue;
+            }
+            if run.status == RunStatus::Running && !run.cancel_requested {
+                if let Some(restored) = self.restore_interrupted_approval_claim(&run).await? {
+                    recovered.push(restored);
+                    continue;
+                }
             }
             let effects = self.engine.effects_for_run(&run.id).await?;
             for effect in &effects {

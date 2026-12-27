@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Personal Agent V2 worker protocol core: pure routing, worker session, heartbeat and artifact state machines plus a real OS process supervisor (Windows Job Objects, Unix process-group fallback; no cgroup v2 or gRPC wiring yet)"
+description = "Personal Agent V2 worker runtime core: pure routing, worker session, heartbeat and artifact state machines, a real OS process supervisor (Windows Job Objects, Unix process-group fallback), and a loopback-tested tonic gRPC Brain service + Worker runner (plaintext, in-memory; no TLS, persistence or cgroup v2)"
 
 [dependencies]
 hex.workspace = true
@@ -13,7 +13,8 @@ prost.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio-stream.workspace = true
+tokio.workspace = true
+tokio-stream = { workspace = true, features = ["sync", "net"] }
 tonic.workspace = true
 
 [build-dependencies]

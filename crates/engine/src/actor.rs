@@ -322,13 +322,33 @@ async fn drive_cycle(
     let mut outcomes = Vec::new();
     match request {
         DriveRequest::Next => loop {
-            let Some(outcome) = driver.drive_next(thread_id).await? else {
-                break;
-            };
-            let terminal = outcome.run.status.is_terminal();
-            outcomes.push(outcome);
-            if !terminal {
-                break;
+            match driver.drive_next(thread_id).await? {
+                Some(outcome) => {
+                    let terminal = outcome.run.status.is_terminal();
+                    outcomes.push(outcome);
+                    if !terminal {
+                        break;
+                    }
+                }
+                None => {
+                    // Startup/recovery may have restored a previously claimed
+                    // approval wait whose decision already exists. Drain every
+                    // actionable waiting Run before declaring the actor idle.
+                    let resumed = driver.resume_ready_approvals(thread_id).await?;
+                    if resumed.is_empty() {
+                        break;
+                    }
+                    let mut blocked = false;
+                    for outcome in resumed {
+                        if !outcome.run.status.is_terminal() {
+                            blocked = true;
+                        }
+                        outcomes.push(outcome);
+                    }
+                    if blocked {
+                        break;
+                    }
+                }
             }
         },
         DriveRequest::Resume(run_id) => {

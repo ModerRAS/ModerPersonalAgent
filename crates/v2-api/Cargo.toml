@@ -1,0 +1,37 @@
+[package]
+name = "personal-agent-v2-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "V2 HTTP API service: durable engine control plane with auto-driven runs"
+
+[lib]
+name = "personal_agent_v2_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "personal-agent-v2"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+personal-agent-agent-loop.workspace = true
+personal-agent-engine = { path = "../engine" }
+personal-agent-pi-ai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
+tower.workspace = true

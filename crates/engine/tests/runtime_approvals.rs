@@ -10,8 +10,9 @@ use personal_agent_agent_loop::{
 };
 use personal_agent_engine::tools::{ApprovalRequirement, ToolBackend, ToolExecutionResult};
 use personal_agent_engine::{
-    sha256_json, ApprovalStatus, ContentPart, EffectAttempt, EffectKind, EffectStatus, Engine,
-    EngineError, EngineOptions, EntryStatus, Run, RunDriver, RunStatus, WaitKind,
+    sha256_json, ActorManager, ApprovalStatus, ContentPart, EffectAttempt, EffectKind,
+    EffectStatus, Engine, EngineError, EngineOptions, EntryStatus, Run, RunDriver, RunStatus,
+    WaitKind,
 };
 use personal_agent_pi_ai::{
     now_millis, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ContentBlock,
@@ -1156,4 +1157,262 @@ async fn approved_row_does_not_authorize_a_run_that_is_no_longer_waiting() {
         .iter()
         .all(|e| e.kind != EffectKind::Tool));
     assert!(tool_results(&engine.read_thread_messages(&thread).await.unwrap()).is_empty());
+}
+#[tokio::test]
+async fn claimed_approval_resume_crash_before_dispatch_is_restored_and_auto_finishes_once() {
+    let (dir, engine, thread, run_id) = setup().await;
+    let model = Arc::new(FakeModel::new([
+        Script::Calls(vec![call("call-1", "risky", "danger")]),
+        Script::Text("finished after recovered approval"),
+    ]));
+    let backend = Arc::new(ApprovalBackend::new());
+    backend.require("risky", policy());
+    let d = driver(&engine, model.clone(), backend.clone());
+    let waiting = d.drive_next(&thread).await.unwrap().unwrap();
+    assert_eq!(waiting.run.status, RunStatus::Waiting);
+    let approval = engine.approvals_for_run(&run_id).await.unwrap()[0].clone();
+    engine
+        .decide_approval(&approval.id, true, "operator")
+        .await
+        .unwrap();
+    // Simulate a hard crash after resume_waiting_run's CAS but before any tool
+    // effect was prepared or dispatched. The durable state is Running + approved.
+    let claimed = engine
+        .resume_waiting_run(
+            &run_id,
+            waiting.run.wait_generation,
+            "crashed-resume-driver",
+            30_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.status, RunStatus::Running);
+    assert_eq!(backend.call_count(), 0);
+    assert_eq!(model.call_count(), 1);
+    assert!(engine
+        .effects_for_run(&run_id)
+        .await
+        .unwrap()
+        .iter()
+        .all(|e| e.kind != EffectKind::Tool));
+    assert!(tool_results(&engine.read_thread_messages(&thread).await.unwrap()).is_empty());
+    drop(d);
+    drop(engine);
+
+    let engine = Engine::open(EngineOptions::new(dir.path())).await.unwrap();
+    let restarted = driver(&engine, model.clone(), backend.clone());
+    let recovered = restarted.recover_abandoned_runs(&thread).await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    let restored = &recovered[0];
+    assert_eq!(restored.id, run_id);
+    assert_eq!(restored.status, RunStatus::Waiting);
+    assert_eq!(restored.wait_kind, Some(WaitKind::Approval));
+    assert_eq!(restored.wait_ref.as_deref(), Some(approval.id.as_str()));
+    assert_eq!(restored.wait_generation, claimed.wait_generation + 1);
+    assert_eq!(restored.lease_owner, None);
+    // The abandoned claimant's generation is fenced out.
+    assert!(matches!(
+        engine
+            .resume_waiting_run(&run_id, claimed.wait_generation, "stale-driver", 30_000)
+            .await,
+        Err(EngineError::Conflict(_))
+    ));
+    // Recovery itself never dispatches or calls the model.
+    assert_eq!(backend.call_count(), 0);
+    assert_eq!(model.call_count(), 1);
+    assert!(engine
+        .effects_for_run(&run_id)
+        .await
+        .unwrap()
+        .iter()
+        .all(|e| e.kind != EffectKind::Tool));
+    assert!(tool_results(&engine.read_thread_messages(&thread).await.unwrap()).is_empty());
+
+    // A fresh ActorManager's startup wake sees the restored actionable wait and
+    // resumes it automatically without a new operator decision.
+    let manager = ActorManager::with_driver(engine.clone(), restarted);
+    tokio::time::timeout(Duration::from_secs(5), manager.wait_for_idle(&thread))
+        .await
+        .expect("startup auto-resume timed out")
+        .unwrap();
+    let done = engine.get_run(&run_id).await.unwrap();
+    assert_eq!(done.status, RunStatus::Completed);
+    assert_eq!(backend.call_count(), 1);
+    assert_eq!(model.call_count(), 2);
+    let effects = engine.effects_for_run(&run_id).await.unwrap();
+    assert_eq!(
+        count_effects(&effects, EffectKind::Tool, EffectStatus::Succeeded),
+        1
+    );
+    let tool_effects: Vec<_> = effects
+        .iter()
+        .filter(|e| e.kind == EffectKind::Tool)
+        .collect();
+    assert_eq!(tool_effects[0].attempt_no, 1);
+    let messages = engine.read_thread_messages(&thread).await.unwrap();
+    assert_eq!(
+        messages.last().unwrap().plain_text(),
+        "finished after recovered approval"
+    );
+    assert!(manager.wait_for_idle(&thread).await.is_ok());
+}
+
+#[tokio::test]
+async fn claimed_approval_resume_crash_with_prepared_effect_keeps_it_for_single_dispatch() {
+    let (dir, engine, thread, run_id) = setup().await;
+    let model = Arc::new(FakeModel::new([
+        Script::Calls(vec![call("call-1", "risky", "danger")]),
+        Script::Text("finished prepared"),
+    ]));
+    let backend = Arc::new(ApprovalBackend::new());
+    backend.require("risky", policy());
+    let d = driver(&engine, model.clone(), backend.clone());
+    let waiting = d.drive_next(&thread).await.unwrap().unwrap();
+    let approval = engine.approvals_for_run(&run_id).await.unwrap()[0].clone();
+    engine
+        .decide_approval(&approval.id, true, "operator")
+        .await
+        .unwrap();
+    let claimed = engine
+        .resume_waiting_run(
+            &run_id,
+            waiting.run.wait_generation,
+            "crashed-after-prepare",
+            30_000,
+        )
+        .await
+        .unwrap();
+    // Crash after the driver durably prepared the tool effect but before the
+    // dispatch linearization. This effect was never dispatched.
+    let key = format!("tool:{run_id}:1:call-1");
+    let prepared = engine
+        .prepare_effect(
+            &run_id,
+            EffectKind::Tool,
+            &key,
+            Some("risky"),
+            &approval.payload_hash,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.status, EffectStatus::Prepared);
+    assert_eq!(backend.call_count(), 0);
+    drop(d);
+    drop(engine);
+
+    let engine = Engine::open(EngineOptions::new(dir.path())).await.unwrap();
+    let restarted = driver(&engine, model.clone(), backend.clone());
+    let recovered = restarted.recover_abandoned_runs(&thread).await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].status, RunStatus::Waiting);
+    assert_eq!(recovered[0].wait_generation, claimed.wait_generation + 1);
+    let effects = engine.effects_for_run(&run_id).await.unwrap();
+    let still_prepared: Vec<_> = effects
+        .iter()
+        .filter(|e| e.kind == EffectKind::Tool)
+        .collect();
+    assert_eq!(still_prepared.len(), 1);
+    assert_eq!(still_prepared[0].id, prepared.id);
+    assert_eq!(still_prepared[0].status, EffectStatus::Prepared);
+    assert_eq!(still_prepared[0].attempt_no, 1);
+    assert_eq!(backend.call_count(), 0);
+
+    let manager = ActorManager::with_driver(engine.clone(), restarted);
+    tokio::time::timeout(Duration::from_secs(5), manager.wait_for_idle(&thread))
+        .await
+        .expect("prepared-effect resume timed out")
+        .unwrap();
+    assert_eq!(
+        engine.get_run(&run_id).await.unwrap().status,
+        RunStatus::Completed
+    );
+    assert_eq!(backend.call_count(), 1);
+    assert_eq!(model.call_count(), 2);
+    let effects = engine.effects_for_run(&run_id).await.unwrap();
+    let tools: Vec<_> = effects
+        .iter()
+        .filter(|e| e.kind == EffectKind::Tool)
+        .collect();
+    assert_eq!(
+        tools.len(),
+        1,
+        "the prepared effect id must be reused, not duplicated"
+    );
+    assert_eq!(tools[0].id, prepared.id);
+    assert_eq!(tools[0].status, EffectStatus::Succeeded);
+    assert_eq!(tools[0].attempt_no, 1);
+}
+
+#[tokio::test]
+async fn claimed_approval_resume_crash_with_dispatched_effect_becomes_unknown_without_redispatch() {
+    let (dir, engine, thread, run_id) = setup().await;
+    let model = Arc::new(FakeModel::new([
+        Script::Calls(vec![call("call-1", "risky", "danger")]),
+        Script::Text("must never be requested after unknown tool"),
+    ]));
+    let backend = Arc::new(ApprovalBackend::new());
+    backend.require("risky", policy());
+    let d = driver(&engine, model.clone(), backend.clone());
+    let waiting = d.drive_next(&thread).await.unwrap().unwrap();
+    let approval = engine.approvals_for_run(&run_id).await.unwrap()[0].clone();
+    engine
+        .decide_approval(&approval.id, true, "operator")
+        .await
+        .unwrap();
+    engine
+        .resume_waiting_run(
+            &run_id,
+            waiting.run.wait_generation,
+            "crashed-after-dispatch",
+            30_000,
+        )
+        .await
+        .unwrap();
+    let key = format!("tool:{run_id}:1:call-1");
+    let prepared = engine
+        .prepare_effect(
+            &run_id,
+            EffectKind::Tool,
+            &key,
+            Some("risky"),
+            &approval.payload_hash,
+        )
+        .await
+        .unwrap();
+    let dispatched = engine
+        .mark_effect_dispatched(&prepared.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(dispatched.status, EffectStatus::Dispatched);
+    // No real backend invocation: the crash happened at the dispatch boundary,
+    // so its outcome is unknowable and must never be replayed.
+    assert_eq!(backend.call_count(), 0);
+    drop(d);
+    drop(engine);
+
+    let engine = Engine::open(EngineOptions::new(dir.path())).await.unwrap();
+    let restarted = driver(&engine, model.clone(), backend.clone());
+    let recovered = restarted.recover_abandoned_runs(&thread).await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].status, RunStatus::Unknown);
+    assert_eq!(recovered[0].wait_kind, None);
+    assert_ne!(recovered[0].status, RunStatus::Waiting);
+    let effects = engine.effects_for_run(&run_id).await.unwrap();
+    let tools: Vec<_> = effects
+        .iter()
+        .filter(|e| e.kind == EffectKind::Tool)
+        .collect();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].id, prepared.id);
+    assert_eq!(tools[0].status, EffectStatus::Unknown);
+    assert_eq!(tools[0].attempt_no, 1);
+    assert_eq!(tools[0].error_code.as_deref(), Some("recovered_in_flight"));
+    assert!(restarted.resume_waiting(&run_id).await.unwrap().is_none());
+    assert!(restarted
+        .resume_ready_approvals(&thread)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(backend.call_count(), 0);
+    assert_eq!(model.call_count(), 1);
 }
