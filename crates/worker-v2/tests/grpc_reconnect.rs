@@ -8,6 +8,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -130,14 +131,24 @@ async fn bind_loopback(addr: SocketAddr) -> std::io::Result<TcpListener> {
 }
 
 async fn reserve_loopback_addr() -> SocketAddr {
-    let socket = tokio::net::TcpSocket::new_v4().expect("create loopback socket");
-    socket.set_reuseaddr(true).expect("set reuseaddr");
-    socket
-        .bind("127.0.0.1:0".parse().expect("loopback bind address"))
-        .expect("bind ephemeral loopback port");
-    let addr = socket.local_addr().expect("ephemeral local_addr");
-    drop(socket);
-    addr
+    // These tests need a fixed address that can be re-bound after a Brain
+    // restart. Asking the OS for an ephemeral port and immediately dropping
+    // the socket is racy when tests run in parallel on Linux: the kernel can
+    // hand the just-released port to another test's `bind(":0")` before the
+    // intended test re-binds it (observed as EADDRINUSE on Ubuntu CI). Pick
+    // from a private sequential range below common ephemeral ranges instead;
+    // every call gets a distinct port and the probe checks it is bindable.
+    static NEXT_PORT: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..12_000 {
+        let slot = NEXT_PORT.fetch_add(1, Ordering::Relaxed) % 12_000;
+        let addr = SocketAddr::from(([127, 0, 0, 1], 20_000 + slot as u16));
+        let socket = tokio::net::TcpSocket::new_v4().expect("create loopback socket");
+        if socket.set_reuseaddr(true).is_ok() && socket.bind(addr).is_ok() {
+            drop(socket);
+            return addr;
+        }
+    }
+    panic!("no free loopback port in the private 20000..32000 test range");
 }
 
 /// A tiny non-Brain loopback endpoint that accepts every TCP dial, records
