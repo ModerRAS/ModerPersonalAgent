@@ -538,17 +538,31 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **63 tests** in the current
+`cargo test --offline -p personal-agent-v2-api` — **65 tests** in the current
 package run: 10 lib unit tests (2 `events` cursor/config + 8 `worker_tools`
 allowlist/approval/error/timeout/pure-mapping tests), 27 real-HTTP/SSE tests in
 `tests/api.rs`, 18 real-HTTP session-auth tests in `tests/auth.rs`, 7
-pagination tests in `tests/pagination.rs`, and 1 real Brain gRPC + real Worker
-process test in `tests/worker_tools.rs`. The worker-tools integration test uses
-the actual Worker runner and OS processes for inline success (zero exit),
-definitive failure (nonzero exit), and cancellation only after confirmed process
-exit; it also checks the `Arc<dyn ToolBackend>` injection type. It does not claim
-the HTTP binary configures Worker tools by default or exercises a full
-model->approval->Worker HTTP run. The pagination tests cover bounded
+pagination tests in `tests/pagination.rs`, and 3 real Brain gRPC + real Worker
+process tests in `tests/worker_tools.rs`. The first uses the actual Worker runner
+and OS processes for inline success (zero exit), definitive failure (nonzero
+exit), and cancellation only after confirmed process exit; it also checks the
+`Arc<dyn ToolBackend>` injection type. The other two drive a real Engine
+`RunDriver` with a scripted `ModelClient` and the injected `WorkerToolBackend`:
+- `real_worker_tool_approval_survives_full_restart_and_executes_once` parks the
+  tool at `WaitKind::Approval`, checks the durable policy/Worker/payload binding,
+  and proves zero tool effects and zero Worker jobs before approval. After
+  approval it drops the Engine/driver/backend, stops the real Worker, shuts down
+  Brain, reopens both SQLite stores, reconnects the Worker with its persisted
+  issued credential, and resumes the wait. The model receives the real inline
+  Completed JSON as text, while the Engine has exactly one tool effect and the
+  Worker report records exactly one started/completed OS job. Repeated resume or
+  drive of the Completed Run dispatches nothing.
+- `denied_real_worker_tool_never_starts_a_job_or_process` denies the durable
+  approval, lets the model finish after the error tool result, and checks no
+  tool effect and a real Worker report with zero started jobs.
+
+These are direct RunDriver tests, not a claim that the HTTP binary configures
+Worker tools by default or that an HTTP submission exercises model->approval->Worker. The pagination tests cover bounded
 `after_seq`/`limit` message pages (multi-page walk, non-contiguous and exact
 boundary cursors, empty/terminal pages, mid-walk append, trailing partial line,
 malformed middle line -> `500 integrity_error`, strict 400 validation), default
