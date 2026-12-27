@@ -1465,6 +1465,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tonic-build",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

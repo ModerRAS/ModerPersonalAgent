@@ -1636,19 +1636,43 @@ mod transport_policy_tests {
 mod windows_process_tests {
     use super::*;
 
+    /// 只读查询显式给定的 PID 是否仍存活；不再为每次轮询启动一个 PowerShell。
     fn process_alive(pid: u32) -> bool {
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(true)
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        };
+
+        assert_ne!(pid, 0, "pid 0 不是测试启动的进程");
+        // SAFETY: OpenProcess 仅打开给定 PID 的同步/受限查询句柄，不改变目标状态；
+        // 返回的句柄下面检查空值并在查询后关闭。
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            // ERROR_INVALID_PARAMETER == 87：进程已经不存在。
+            if error.raw_os_error() == Some(87) {
+                return false;
+            }
+            panic!("OpenProcess(pid {pid}) 失败：{error}");
+        }
+        // SAFETY: handle 是此函数持有且仍有效的进程句柄；超时 0 仅查询是否已发信号。
+        let waited = unsafe { WaitForSingleObject(handle, 0) };
+        // SAFETY: handle 只由本函数持有，查询完成后恰好关闭一次。
+        unsafe {
+            CloseHandle(handle);
+        }
+        match waited {
+            WAIT_OBJECT_0 => false,
+            WAIT_TIMEOUT => true,
+            other => panic!("WaitForSingleObject(pid {pid}) 返回意外值 {other}"),
+        }
     }
 
     #[tokio::test]
@@ -1669,14 +1693,22 @@ mod windows_process_tests {
             .spawn()
             .unwrap();
         let root_pid = child.id().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // PowerShell/Start-Process 的冷启动不是本测试要测量的延迟；繁忙的 Windows runner 上
+        // 10 秒可能尚未执行到写 PID。PID 文件仍是真实就绪信号，45 秒只是有界失败期限。
+        let startup_deadline = std::time::Instant::now() + Duration::from_secs(45);
         let descendant = loop {
             if let Ok(text) = std::fs::read_to_string(&pid_file) {
                 if let Ok(pid) = text.trim().parse::<u32>() {
                     break pid;
                 }
             }
-            assert!(std::time::Instant::now() < deadline, "子进程没有登记 PID");
+            if std::time::Instant::now() >= startup_deadline {
+                let root = child.try_wait();
+                let recorded = std::fs::read_to_string(&pid_file).ok();
+                panic!(
+                    "45 秒内后代没有登记 PID（root_pid={root_pid}, root try_wait={root:?}, pid_file={recorded:?}）"
+                );
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         assert!(process_alive(root_pid), "根进程应仍在运行");
@@ -1688,7 +1720,8 @@ mod windows_process_tests {
             child.try_wait().unwrap().is_some(),
             "根进程必须已退出并被 wait 回收"
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // 终止确认使用原生句柄查询，给 taskkill 在有界期限内收完整棵树的时间。
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while process_alive(descendant) {
             assert!(
                 std::time::Instant::now() < deadline,
