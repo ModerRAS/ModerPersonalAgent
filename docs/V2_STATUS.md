@@ -1,16 +1,15 @@
 # V2 当前状态（权威状态页）
 
 > **更新时间：** 2026-12-27（Asia/Shanghai）  
-> **核对基线：** 2026-12-26 全量一致性审计所用的 `HEAD 0846cfb`（“收敛 V2 持久恢复边界与 Worker 显式选机语义”）。其后并行落地的 `crates/engine` 初始实现尚未接入主程序、未计入验收，见下文“进行中未验收”；没有测试/验收证据的代码不计入“已落地”。
-
-> **进行中、未验收（不计完成）：** `crates/engine` 的初始 schema / Thread JSONL / objects / effect 尝试正在并行落地，尚未接入主程序（`personal-agent`），也没有 V2 验收结果；本页仍按未完成计。
+> **本轮实测：** workspace `cargo test --offline --workspace --no-fail-fast` **279 passed / 0 failed / 2 ignored**；`cargo fmt --all -- --check` 与 `cargo clippy --offline --workspace --all-targets -- -D warnings` 通过。V1 热修与新的 `personal-agent-engine` 库已在本轮工作树/提交中落地并测试；但 **V2 尚未接入现有 `personal-agent` 主程序、旧 API 或 Web**，不能当作 V2 主链路完成。
+> **并行进度说明：** 文档统一口径见提交 `af25d66`；V1 热修与 V2 engine 在同轮随后提交。下文的 V1 审计限制记录的是 `HEAD 0846cfb` 基线；已在 V1 热修中解决的项目见“本轮进展”。
 
 本页是“**现在仓库里实际有什么、没有什么**”的权威入口。目标口径只来自 [design.md 的 V2 目标设计章节](../specs/personal-agent/design.md)（`# V2 目标设计` 起）、[DECISIONS.md](DECISIONS.md) 的 ADR-038～054 与 [rust-port-contract.md](../specs/personal-agent/rust-port-contract.md)。若其他文档仍以现行口吻描述 V1（共享网络单 Compose、systemd 仅作备用、内置浏览器工具、SQLite 内联消息与 FTS、已完整实现等），以本页判断现状，以 design §V2 与 ADR 判断目标；那些文字只作 V1 参考。
 
 ## 一句话结论
 
-- **V2 目标尚未实现：主链路没有接入。** 仓库里能运行的完整程序仍是 **V1**；V1 仍可运行，但**已冻结**，不再作为 V2 的目标、部署方案或验收口径。
-- **已落地但未接线：** 两个独立库 crate `personal-agent-pi-ai`（52 个测试）与 `personal-agent-agent-loop`（45 个测试）已通过离线验收，但尚未被 `personal-agent`、`model-gateway`、`agent-runtime`、API 或 Worker 使用。
+- **V2 尚未完成主链路替换：** 现有能运行的完整程序仍是 **V1**；V1 热修后更安全可靠，但仍已冻结，不继承为 V2 架构。
+- **已落地但未接入主程序：** `personal-agent-pi-ai`（52 tests）、`personal-agent-agent-loop`（45 tests）以及新的 `personal-agent-engine` 库（24 tests，含 V2 干净 schema/JSONL/objects/effect 账本与 RunDriver 对 PI 内核的接线）。`personal-agent`、旧 API、Web 和 Worker 仍未依赖 `engine`；这条接线是下一阶段的主任务。
 - **V1 当前不是 V2：** V1 使用 SQLite 内联消息 + FTS5、同步 runtime、池化 Worker、内置 `local_browser`、共享网络的单 Docker Compose（systemd 为可选备用）。这些不能宣传为 V2 能力或部署目标。
 
 ## V1 现状（可运行，已冻结）
@@ -46,9 +45,17 @@ V1 是当前可运行的实现：单进程模块化单体 Cloud Brain（`persona
 
 两条验收的完整说明见 [rust-port-contract.md](../specs/personal-agent/rust-port-contract.md)。它们的存在只说明“内核库先行落地”，**不说明 V2 的调度、持久化、Provider 接入或 Worker 已实现**。
 
+## 2026-12-27 本轮已落地（不等于 V2 主链路完成）
+
+- **文档止血：** 统一 README/状态/部署/协议等文档口径，修正旧 ADR 取代标记、需求总则与需求 14 显式选机；详见提交 `af25d66`。
+- **V1 热修：** `worker_jobs_limit` 默认 1 且数据库领取按 `worker_id` 硬限制同时一个 in-flight；Worker TLS 由 `--brain` 实际主机名校验、非环回强制 https、可走系统信任库；JobCancel 先登记再等待 Worker 停止进程组/根进程并确认后才置 cancelled（新增迁移 0012），离线/取消清理失败收口 unknown；移除无效心跳配置。Windows 真进程树单测、Worker/runtime/e2e 针对性测试通过；Unix 进程组路径需 Linux CI 实跑（本机未验证）。该机制仍使用进程组/taskkill，不是 V2 每 Job cgroup v2/Job Object 隔离。
+- **V2 engine 库（`crates/engine`）：** 新建干净 `0001_v2` schema（agents/threads/runs/log_intents/effect_attempts/agent_deliveries/budget_reservations）；Thread JSONL 追加/fsync、半行与最后坏行修复、中间损坏报错；SHA-256 对象存储；用户消息与 pending Run 的单意图提交及恢复滚动/回滚；每 Thread 锁与单 SQLite 连接；pending FIFO 与启动水位/prompt 身份；effect 幂等准备→派发→唯一终态、Run 终态受未解 effect 约束；等待代次/截止时间；预算预留/结算/未结敞口。
+- **PI RunDriver：** 新增 `ProviderModelClient`（包 pi-ai Provider）与 `RunDriver`（租约领取、固定输入水位、历史到规范消息映射、`MessageEnd` 落 JSONL、模型 effect 先记后发、流缺失终态/协议损坏/已派发无结果 => unknown 不重发、可恢复已提交终态或标记 unknown、取消入口）。当前工具端口为 `NoTools`（文本-only），审批/Worker/委派/工具回环、ActorManager/Mailbox、GC/备份恢复、主程序接线均未实现。
+
 ## V2 未开始 / 未完成的模块
 
-以下按 design §6 与 ADR-038～054 归纳。截至核对基线 `HEAD 0846cfb`，**除上面两个独立库外，V2 没有任何一项主链路模块完成或接入**：
+以下按 design §6 与 ADR-038～054 归纳。截至本轮，**除两个 PI 内核库与独立 `engine` 库外，V2 没有任何一项主链路模块接入现有程序**：
+
 
 | 模块 | 目标（摘要） | 依据 |
 | --- | --- | --- |

@@ -513,13 +513,14 @@ pub async fn claim_worker_job(
     .map_err(AppError::from)
 }
 
-/// 在同一个写入事务里领取任务。已经处于 dispatched、acknowledged 或 running 的任务占用名额，
-/// 超出 `limit` 的任务保持 queued。
+/// 在同一个写入事务里领取任务。V1 每个 Worker 同时只允许一个未完成任务：
+/// dispatched、acknowledged 或 running（包括等待取消回执的任务）都占用名额，
+/// 即使配置传入更大的 `limit` 也不会向同一个 Worker 多发。其余任务保持 queued。
 pub async fn claim_worker_jobs_limited(
     db: &Database,
     worker_id: Uuid,
     capabilities: Vec<String>,
-    limit: usize,
+    _limit: usize,
     now_ms: i64,
     lease_until: i64,
 ) -> Result<Vec<WorkerJobRecord>, AppError> {
@@ -528,11 +529,13 @@ pub async fn claim_worker_jobs_limited(
             let mut tx = conn.begin().await?;
             let inflight: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM worker_jobs
-                 WHERE status IN ('dispatched', 'acknowledged', 'running')",
+                 WHERE worker_id = ?1 AND status IN ('dispatched', 'acknowledged', 'running')",
             )
+            .bind(worker_id.to_string())
             .fetch_one(tx.as_mut())
             .await?;
-            let slots = (limit as i64).saturating_sub(inflight).max(0) as usize;
+            // V1 硬上限：无论配置多大，每个 worker_id 同时最多一个未完成任务。
+            let slots = 1_i64.saturating_sub(inflight).max(0) as usize;
             if slots == 0 {
                 tx.commit().await?;
                 return Ok(Vec::new());
@@ -722,6 +725,11 @@ pub async fn finish_worker_job(
             if changed.rows_affected() != 1 {
                 return Err(DbError::Conflict("Worker 任务已经结束，或不属于这个连接".into()));
             }
+            // 终态回执（成功/失败/取消确认/unknown）都消费掉取消请求，避免之后重发 JobCancel。
+            sqlx::query("DELETE FROM worker_job_cancels WHERE worker_job_id = ?1")
+                .bind(job_id.to_string())
+                .execute(&mut conn)
+                .await?;
             sqlx::query(
                 "UPDATE tool_calls
                  SET status = ?1, result_json = COALESCE(?2, result_json),
@@ -780,10 +788,12 @@ pub async fn requeue_unstarted_jobs(
 ) -> Result<Vec<Uuid>, AppError> {
     db.write(move |mut conn| async move {
         let result = async {
+            // 已经登记取消请求的任务不能退回队列重派；它们由断线收口逻辑结束。
             let rows = sqlx::query(
                 "SELECT id FROM worker_jobs
                  WHERE worker_id = ?1 AND started_at IS NULL
-                   AND status IN ('dispatched', 'acknowledged')",
+                   AND status IN ('dispatched', 'acknowledged')
+                   AND id NOT IN (SELECT worker_job_id FROM worker_job_cancels)",
             )
             .bind(worker_id.to_string())
             .fetch_all(&mut conn)
@@ -797,7 +807,8 @@ pub async fn requeue_unstarted_jobs(
                  SET status = 'queued', worker_id = NULL, lease_until = NULL, dispatched_at = NULL,
                      updated_at = ?1
                  WHERE worker_id = ?2 AND started_at IS NULL
-                   AND status IN ('dispatched', 'acknowledged')",
+                   AND status IN ('dispatched', 'acknowledged')
+                   AND id NOT IN (SELECT worker_job_id FROM worker_job_cancels)",
             )
             .bind(now_ms)
             .bind(worker_id.to_string())
@@ -817,14 +828,14 @@ pub async fn unknown_started_jobs(
     worker_id: Uuid,
     now_ms: i64,
 ) -> Result<Vec<WorkerJobRecord>, AppError> {
-    let error_json =
-        r#"{"code":"UNKNOWN_SIDE_EFFECT","message":"Worker 在任务开始后断开，不能确认结果"}"#
-            .to_string();
+    let error_json = r#"{"code":"UNKNOWN_SIDE_EFFECT","message":"Worker 在任务开始或取消确认前断开，不能确认进程已退出"}"#.to_string();
     db.write(move |mut conn| async move {
         let result = async {
+            // 已开始的任务，以及已登记取消请求但尚未收到 JobStarted 的任务，都可能已经启动过进程。
+            // 连接断开后无法确认进程树是否退出，只能按 unknown 收口，绝不伪报 cancelled 或自动重派。
             let rows = sqlx::query(&format!(
-                "{JOB_SELECT} WHERE worker_id = ?1 AND started_at IS NOT NULL
-                 AND status IN ('dispatched', 'acknowledged', 'running')"
+                "{JOB_SELECT} WHERE worker_id = ?1 AND status IN ('dispatched', 'acknowledged', 'running')
+                   AND (started_at IS NOT NULL OR id IN (SELECT worker_job_id FROM worker_job_cancels))"
             ))
             .bind(worker_id.to_string())
             .fetch_all(&mut conn)
@@ -833,11 +844,21 @@ pub async fn unknown_started_jobs(
             sqlx::query(
                 "UPDATE worker_jobs
                  SET status = 'unknown', finished_at = ?1, updated_at = ?1, error_json = ?2
-                 WHERE worker_id = ?3 AND started_at IS NOT NULL
-                   AND status IN ('dispatched', 'acknowledged', 'running')",
+                 WHERE worker_id = ?3 AND status IN ('dispatched', 'acknowledged', 'running')
+                   AND (started_at IS NOT NULL OR id IN (SELECT worker_job_id FROM worker_job_cancels))",
             )
             .bind(now_ms)
             .bind(&error_json)
+            .bind(worker_id.to_string())
+            .execute(&mut conn)
+            .await?;
+            // 已开始的取消任务无法确认进程树退出时收口为 unknown（不能伪报 cancelled），
+            // 并清除其取消请求，之后不再重发 JobCancel 或自动重派。
+            sqlx::query(
+                "DELETE FROM worker_job_cancels
+                 WHERE worker_job_id IN (SELECT id FROM worker_jobs
+                                         WHERE worker_id = ?1 AND status = 'unknown')",
+            )
             .bind(worker_id.to_string())
             .execute(&mut conn)
             .await?;
@@ -869,8 +890,16 @@ SELECT id, worker_id, tool_call_id, status, request_json, result_json, idempoten
 FROM worker_jobs
 ";
 
-/// 取消一个 Run 关联的全部未完成 Worker 任务，并同步取消对应的工具调用。
-/// 返回本次查到的 cancelled 任务，调用方据此通知仍连接着的 Worker 发送 JobCancel。
+/// 取消一个 Run 关联的 Worker 任务。
+///
+/// - 尚未派发的 queued 任务直接进入 cancelled；
+/// - 已经派发/运行的任务只登记取消请求（worker_job_cancels），状态保持不变，
+///   直到 Worker 确认进程树已退出并回传 JobCancelled 才由
+///   `confirm_worker_job_cancel` 置为 cancelled；
+/// - 返回仍处于在途且已请求取消的任务，调用方据此向 Worker 发送 JobCancel。
+///
+/// 只有确认取消的 queued 任务同步把 tool_call 置为 cancelled；在途任务的
+/// tool_call 保持 pending/running，不提前伪报已停止。
 pub async fn cancel_worker_jobs_for_run(
     db: &Database,
     run_id: Uuid,
@@ -884,10 +913,22 @@ pub async fn cancel_worker_jobs_for_run(
                 "message": "任务已取消"
             })
             .to_string();
+            // 先记录在途任务的取消请求；状态在回执前保持不变。
+            sqlx::query(
+                "INSERT OR IGNORE INTO worker_job_cancels (worker_job_id, requested_at)
+                 SELECT id, ?1 FROM worker_jobs
+                 WHERE status IN ('dispatched', 'acknowledged', 'running')
+                   AND tool_call_id IN (SELECT id FROM tool_calls WHERE agent_run_id = ?2)",
+            )
+            .bind(now_ms)
+            .bind(&run_id)
+            .execute(&mut conn)
+            .await?;
+            // 尚未派发的任务没有副作用，可以直接收口为 cancelled。
             sqlx::query(
                 "UPDATE worker_jobs
                  SET status = 'cancelled', error_json = ?1, finished_at = ?2, updated_at = ?2
-                 WHERE status IN ('queued', 'dispatched', 'acknowledged', 'running')
+                 WHERE status = 'queued'
                    AND tool_call_id IN (SELECT id FROM tool_calls WHERE agent_run_id = ?3)",
             )
             .bind(&error)
@@ -900,7 +941,8 @@ pub async fn cancel_worker_jobs_for_run(
                  SET status = 'cancelled', error_json = ?1, finished_at = ?2
                  WHERE agent_run_id = ?3 AND execution_location = 'worker'
                    AND status IN ('pending', 'running')
-                   AND id IN (SELECT tool_call_id FROM worker_jobs WHERE tool_call_id IS NOT NULL)",
+                   AND id IN (SELECT tool_call_id FROM worker_jobs
+                              WHERE tool_call_id IS NOT NULL AND status = 'cancelled')",
             )
             .bind(&error)
             .bind(now_ms)
@@ -908,7 +950,8 @@ pub async fn cancel_worker_jobs_for_run(
             .execute(&mut conn)
             .await?;
             let rows = sqlx::query(&format!(
-                "{JOB_SELECT} WHERE status = 'cancelled'
+                "{JOB_SELECT} WHERE status IN ('dispatched', 'acknowledged', 'running')
+                 AND id IN (SELECT worker_job_id FROM worker_job_cancels)
                  AND tool_call_id IN (SELECT id FROM tool_calls WHERE agent_run_id = ?1)
                  ORDER BY created_at ASC"
             ))
@@ -924,14 +967,18 @@ pub async fn cancel_worker_jobs_for_run(
     .map_err(AppError::from)
 }
 
-/// Worker 连接循环用来把服务端已取消的任务以 JobCancel 帧发给指定 Worker。
+/// Worker 连接循环用来把已登记、仍待确认的取消请求以 JobCancel 帧发给指定 Worker。
+/// 任务终态仍由 Worker 的 JobCancelled 回执推进，查询本身不改变状态。
 pub async fn list_cancelled_worker_jobs(
     db: &Database,
     worker_id: Uuid,
 ) -> Result<Vec<WorkerJobRecord>, AppError> {
     let worker_id = worker_id.to_string();
     let rows = sqlx::query(&format!(
-        "{JOB_SELECT} WHERE worker_id = ?1 AND status = 'cancelled' ORDER BY updated_at ASC"
+        "{JOB_SELECT} WHERE worker_id = ?1
+           AND status IN ('dispatched', 'acknowledged', 'running')
+           AND id IN (SELECT worker_job_id FROM worker_job_cancels)
+           ORDER BY updated_at ASC"
     ))
     .bind(&worker_id)
     .fetch_all(db.read_pool())
@@ -941,6 +988,123 @@ pub async fn list_cancelled_worker_jobs(
         .map(map_job)
         .collect::<Result<Vec<_>, _>>()
         .map_err(AppError::from)
+}
+
+/// 该任务是否已登记取消请求且尚未收口。
+pub async fn worker_job_cancel_requested(db: &Database, job_id: Uuid) -> Result<bool, AppError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM worker_job_cancels c JOIN worker_jobs j ON j.id = c.worker_job_id
+         WHERE c.worker_job_id = ?1 AND j.status IN ('dispatched', 'acknowledged', 'running')",
+    )
+    .bind(job_id.to_string())
+    .fetch_one(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    Ok(count > 0)
+}
+
+/// 一个 Run 关联的全部 Worker 任务（按创建时间）。
+pub async fn worker_jobs_for_run(
+    db: &Database,
+    run_id: Uuid,
+) -> Result<Vec<WorkerJobRecord>, AppError> {
+    let rows = sqlx::query(&format!(
+        "{JOB_SELECT} WHERE tool_call_id IN (SELECT id FROM tool_calls WHERE agent_run_id = ?1)
+         ORDER BY created_at ASC"
+    ))
+    .bind(run_id.to_string())
+    .fetch_all(db.read_pool())
+    .await
+    .map_err(DbError::from)?;
+    rows.iter()
+        .map(map_job)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(AppError::from)
+}
+
+/// 收到 Worker 对某个已登记取消请求的 JobCancelled 回执后才把任务置为 cancelled。
+/// 返回 (更新后的任务, 是否本次完成终态转换)。没有取消请求时返回 Conflict，不伪报成功。
+pub async fn confirm_worker_job_cancel(
+    db: &Database,
+    job_id: Uuid,
+    worker_id: Uuid,
+    now_ms: i64,
+) -> Result<WorkerJobRecord, AppError> {
+    db.write(move |mut conn| async move {
+        let result: Result<WorkerJobRecord, DbError> = async {
+            let row = sqlx::query(&format!("{JOB_SELECT} WHERE id = ?1"))
+                .bind(job_id.to_string())
+                .fetch_optional(&mut conn)
+                .await?
+                .ok_or(DbError::NotFound)?;
+            let job = map_job(&row)?;
+            if job.worker_id != Some(worker_id) {
+                return Err(DbError::Conflict("任务不属于这个 Worker".into()));
+            }
+            if job.status == "cancelled" {
+                return Ok(job);
+            }
+            if !matches!(
+                job.status.as_str(),
+                "dispatched" | "acknowledged" | "running"
+            ) {
+                return Err(DbError::Conflict("任务已经结束，不能确认取消".into()));
+            }
+            let requested: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM worker_job_cancels WHERE worker_job_id = ?1",
+            )
+            .bind(job_id.to_string())
+            .fetch_one(&mut conn)
+            .await?;
+            if requested == 0 {
+                return Err(DbError::Conflict("任务没有待确认的取消请求".into()));
+            }
+            let error = json!({
+                "code": "CANCELLED",
+                "message": "任务已取消"
+            })
+            .to_string();
+            let changed = sqlx::query(
+                "UPDATE worker_jobs
+                 SET status = 'cancelled', error_json = ?1, finished_at = ?2, updated_at = ?2
+                 WHERE id = ?3 AND worker_id = ?4
+                   AND status IN ('dispatched', 'acknowledged', 'running')",
+            )
+            .bind(&error)
+            .bind(now_ms)
+            .bind(job_id.to_string())
+            .bind(worker_id.to_string())
+            .execute(&mut conn)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(DbError::Conflict("任务状态已变化，不能确认取消".into()));
+            }
+            sqlx::query(
+                "UPDATE tool_calls
+                 SET status = 'cancelled', error_json = ?1, finished_at = ?2
+                 WHERE id = (SELECT tool_call_id FROM worker_jobs WHERE id = ?3)
+                   AND status IN ('pending', 'running')",
+            )
+            .bind(&error)
+            .bind(now_ms)
+            .bind(job_id.to_string())
+            .execute(&mut conn)
+            .await?;
+            sqlx::query("DELETE FROM worker_job_cancels WHERE worker_job_id = ?1")
+                .bind(job_id.to_string())
+                .execute(&mut conn)
+                .await?;
+            let row = sqlx::query(&format!("{JOB_SELECT} WHERE id = ?1"))
+                .bind(job_id.to_string())
+                .fetch_one(&mut conn)
+                .await?;
+            map_job(&row)
+        }
+        .await;
+        (conn, result)
+    })
+    .await
+    .map_err(AppError::from)
 }
 
 async fn load_pairing(

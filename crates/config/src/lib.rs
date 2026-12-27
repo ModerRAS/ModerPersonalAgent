@@ -107,7 +107,6 @@ pub struct RunBudgetConfig {
 #[serde(default)]
 pub struct WorkerConfig {
     pub grpc_bind: String,
-    pub heartbeat_interval_seconds: u64,
     pub offline_timeout_seconds: u64,
     pub job_lease_seconds: u64,
     pub tls_cert: String,
@@ -219,7 +218,7 @@ impl Default for ConcurrencyConfig {
             agent_runs_hard_limit: 32,
             per_agent_soft_limit: 4,
             model_requests_limit: 8,
-            worker_jobs_limit: 16,
+            worker_jobs_limit: 1,
         }
     }
 }
@@ -251,7 +250,6 @@ impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             grpc_bind: "127.0.0.1:0".into(),
-            heartbeat_interval_seconds: 15,
             offline_timeout_seconds: 45,
             job_lease_seconds: 60,
             tls_cert: String::new(),
@@ -556,7 +554,7 @@ mod tests {
         assert_eq!(config.concurrency.agent_runs_hard_limit, 32);
         assert_eq!(config.database.writer.batch_size, 64);
         assert_eq!(config.database.writer.batch_interval_ms, 10);
-        assert_eq!(config.concurrency.worker_jobs_limit, 16);
+        assert_eq!(config.concurrency.worker_jobs_limit, 1);
         assert_eq!(config.budgets.default_agent.max_run_tokens, 100_000);
         assert_eq!(config.budgets.global_daily_cost_limit, 0);
         assert_eq!(config.model.provider, "mock");

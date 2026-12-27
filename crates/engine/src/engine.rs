@@ -427,12 +427,12 @@ impl Engine {
                 .as_deref()
                 .ok_or_else(|| EngineError::Integrity("user_message_run missing run id".into()))?;
             let existing: Option<String> =
-                sqlx::query_scalar("SELECT base_entry_id FROM runs WHERE id = ?")
+                sqlx::query_scalar("SELECT prompt_entry_id FROM runs WHERE id = ?")
                     .bind(run_id)
                     .fetch_optional(&mut **tx)
                     .await?;
             match existing {
-                Some(base) if base == prepared.entry.id => {}
+                Some(prompt) if prompt == prepared.entry.id => {}
                 Some(_) => {
                     return Err(EngineError::Conflict(
                         "run id already bound to a different message".into(),
@@ -440,10 +440,11 @@ impl Engine {
                 }
                 None => {
                     sqlx::query(
-                        "INSERT INTO runs(id, thread_id, status, trigger_type, base_entry_id, base_seq, created_at, updated_at) VALUES (?, ?, 'pending', 'user', ?, ?, ?, ?)"
+                        "INSERT INTO runs(id, thread_id, status, trigger_type, prompt_entry_id, base_entry_id, base_seq, created_at, updated_at) VALUES (?, ?, 'pending', 'user', ?, ?, ?, ?, ?)"
                     )
                     .bind(run_id)
                     .bind(&prepared.thread_id)
+                    .bind(&prepared.entry.id)
                     .bind(&prepared.entry.id)
                     .bind(next_seq)
                     .bind(now)
@@ -630,8 +631,12 @@ impl Engine {
         let Some(run_id) = candidate else {
             return Ok(None);
         };
+        // Pin the input watermark when the Run actually starts. A queued Run may
+        // have been created before the previous Run committed its final messages;
+        // those committed entries are part of its history. Messages committed
+        // after this claim remain for later Runs and never leak into this one.
         let changed = sqlx::query(
-            "UPDATE runs SET status = 'running', lease_owner = ?, lease_expires_at = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND status = 'pending'"
+            "UPDATE runs SET status = 'running', base_seq = (SELECT head_seq FROM threads WHERE id = runs.thread_id), base_entry_id = (SELECT head_entry_id FROM threads WHERE id = runs.thread_id), lease_owner = ?, lease_expires_at = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND status = 'pending'"
         )
         .bind(lease_owner)
         .bind(now + lease_ms)

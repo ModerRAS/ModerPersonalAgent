@@ -2982,7 +2982,7 @@ async fn local_worker_runs_a_tool_then_replays_and_marks_a_started_job_unknown()
 }
 
 #[tokio::test]
-async fn cancel_run_cancels_worker_jobs_and_exposes_them_for_job_cancel() {
+async fn cancel_run_waits_for_worker_exit_ack_before_marking_cancelled() {
     let (db, path) = setup().await;
     ensure_builtin_tools(&db, now_ms(), "auto").await.unwrap();
     let agent_id = seed(&db, 32_000).await;
@@ -3011,15 +3011,17 @@ async fn cancel_run_cancels_worker_jobs_and_exposes_them_for_job_cancel() {
         .unwrap();
 
     let cancelled = engine.cancel_run(waiting.run.id).await.unwrap();
-    assert_eq!(cancelled.status, RunStatus::Cancelled);
+    // 取消请求不是停止回执：Run、Job 与 tool_call 在 Worker 确认进程树退出前保持未终态。
+    assert_eq!(cancelled.status, RunStatus::Waiting);
+    assert_eq!(cancelled.wait_reason, Some(WaitReason::Worker));
     assert_eq!(
         get_worker_job(&db, claimed[0].id).await.unwrap().status,
-        "cancelled"
+        "running"
     );
     let calls = list_tool_calls(&db, waiting.run.id).await.unwrap();
     assert!(
-        calls.iter().all(|call| call.status == "cancelled"),
-        "{calls:?}"
+        calls.iter().all(|call| call.status != "cancelled"),
+        "取消请求不能提前伪报工具已停止: {calls:?}"
     );
     let cancellations = engine
         .cancelled_worker_jobs(session.worker_id)
@@ -3027,6 +3029,7 @@ async fn cancel_run_cancels_worker_jobs_and_exposes_them_for_job_cancel() {
         .unwrap();
     assert_eq!(cancellations.len(), 1);
     assert_eq!(cancellations[0].id, claimed[0].id);
+    // 只有登记过取消请求后，Worker 的 JobCancelled 回执才能推进终态。
     engine
         .acknowledge_worker_cancel(session.worker_id, claimed[0].id)
         .await
@@ -3034,6 +3037,15 @@ async fn cancel_run_cancels_worker_jobs_and_exposes_them_for_job_cancel() {
     assert_eq!(
         get_worker_job(&db, claimed[0].id).await.unwrap().status,
         "cancelled"
+    );
+    assert_eq!(
+        get_run(&db, waiting.run.id).await.unwrap().status,
+        RunStatus::Cancelled
+    );
+    let calls = list_tool_calls(&db, waiting.run.id).await.unwrap();
+    assert!(
+        calls.iter().all(|call| call.status == "cancelled"),
+        "{calls:?}"
     );
     engine
         .note_worker_job(session.worker_id, claimed[0].id, false)
@@ -3078,7 +3090,7 @@ async fn stale_worker_heartbeat_marks_the_worker_offline() {
 }
 
 #[tokio::test]
-async fn worker_jobs_limit_keeps_extra_jobs_queued_until_a_slot_frees() {
+async fn worker_claims_at_most_one_inflight_even_with_higher_configured_limit() {
     let (db, path) = setup().await;
     ensure_builtin_tools(&db, now_ms(), "auto").await.unwrap();
     let agent_id = seed(&db, 32_000).await;
@@ -3089,7 +3101,7 @@ async fn worker_jobs_limit_keeps_extra_jobs_queued_until_a_slot_frees() {
         Arc::new(MockProvider::echo()),
         Arc::new(personal_agent_common::SystemClock),
         RuntimeConfig {
-            worker_jobs_limit: 1,
+            worker_jobs_limit: 16,
             ..config()
         },
     );
@@ -3140,6 +3152,181 @@ async fn worker_jobs_limit_keeps_extra_jobs_queued_until_a_slot_frees() {
         .complete_worker_job(session.worker_id, next[0].id, r#"{"text":"two"}"#)
         .await
         .unwrap();
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn worker_cancel_ack_without_request_is_rejected() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, now_ms(), "auto").await.unwrap();
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let pairing = engine.create_worker_pairing("desk").await.unwrap();
+    let session = engine
+        .accept_worker_hello(worker_hello(&pairing.code, "", ""))
+        .await
+        .unwrap();
+    let waiting = engine
+        .handle_user_message(worker_message(thread_id, "/tool local_echo hi"))
+        .await
+        .unwrap();
+    let claimed = engine.claim_worker_jobs(session.worker_id).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    engine
+        .note_worker_job(session.worker_id, claimed[0].id, true)
+        .await
+        .unwrap();
+    // 没有登记取消请求的 JobCancelled 只能是错误回执，不能把任务伪报成 cancelled。
+    assert!(engine
+        .acknowledge_worker_cancel(session.worker_id, claimed[0].id)
+        .await
+        .is_err());
+    assert_eq!(
+        get_worker_job(&db, claimed[0].id).await.unwrap().status,
+        "running"
+    );
+    assert_eq!(
+        get_run(&db, waiting.run.id).await.unwrap().status,
+        RunStatus::Waiting
+    );
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn disconnect_with_pending_worker_cancel_settles_unknown_and_never_requeues() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, now_ms(), "auto").await.unwrap();
+    let agent_id = seed(&db, 32_000).await;
+    let thread_id = thread(&db, agent_id).await;
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let pairing = engine.create_worker_pairing("desk").await.unwrap();
+    let session = engine
+        .accept_worker_hello(worker_hello(&pairing.code, "", ""))
+        .await
+        .unwrap();
+    let waiting = engine
+        .handle_user_message(worker_message(thread_id, "/tool local_echo hi"))
+        .await
+        .unwrap();
+    let claimed = engine.claim_worker_jobs(session.worker_id).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    engine
+        .note_worker_job(session.worker_id, claimed[0].id, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.cancel_run(waiting.run.id).await.unwrap().status,
+        RunStatus::Waiting
+    );
+    engine.worker_disconnected(session.worker_id).await.unwrap();
+    // 无法确认 Worker 已杀树时按 unknown 收口，不自动重派，也不接受迟到的取消确认。
+    assert_eq!(
+        get_worker_job(&db, claimed[0].id).await.unwrap().status,
+        "unknown"
+    );
+    assert_eq!(
+        get_run(&db, waiting.run.id).await.unwrap().status,
+        RunStatus::Unknown
+    );
+    assert!(engine
+        .acknowledge_worker_cancel(session.worker_id, claimed[0].id)
+        .await
+        .is_err());
+    assert_eq!(
+        get_worker_job(&db, claimed[0].id).await.unwrap().status,
+        "unknown"
+    );
+    let queued: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM worker_jobs WHERE status = 'queued'")
+            .fetch_one(db.read_pool())
+            .await
+            .unwrap();
+    assert_eq!(queued, 0);
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn each_worker_gets_its_own_single_inflight_slot() {
+    let (db, path) = setup().await;
+    ensure_builtin_tools(&db, now_ms(), "auto").await.unwrap();
+    let agent_id = seed(&db, 32_000).await;
+    let first = thread(&db, agent_id).await;
+    let second = thread(&db, agent_id).await;
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        RuntimeConfig {
+            worker_jobs_limit: 1,
+            ..config()
+        },
+    );
+    let pairing_a = engine.create_worker_pairing("desk-a").await.unwrap();
+    let worker_a = engine
+        .accept_worker_hello(worker_hello(&pairing_a.code, "", ""))
+        .await
+        .unwrap();
+    let pairing_b = engine.create_worker_pairing("desk-b").await.unwrap();
+    let worker_b = engine
+        .accept_worker_hello(worker_hello(&pairing_b.code, "", ""))
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .handle_user_message(worker_message(first, "/tool local_echo one"))
+            .await
+            .unwrap()
+            .run
+            .status,
+        RunStatus::Waiting
+    );
+    assert_eq!(
+        engine
+            .handle_user_message(worker_message(second, "/tool local_echo two"))
+            .await
+            .unwrap()
+            .run
+            .status,
+        RunStatus::Waiting
+    );
+    // A 的 in-flight 不能占掉 B 的名额；每个 Worker 各自最多一个。
+    assert_eq!(
+        engine
+            .claim_worker_jobs(worker_a.worker_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        engine
+            .claim_worker_jobs(worker_b.worker_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(engine
+        .claim_worker_jobs(worker_a.worker_id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(engine
+        .claim_worker_jobs(worker_b.worker_id)
+        .await
+        .unwrap()
+        .is_empty());
     shutdown(db, path).await;
 }
 

@@ -94,7 +94,7 @@ impl Default for RuntimeConfig {
             hard_limit: 32,
             per_agent_limit: 4,
             model_requests_limit: 8,
-            worker_jobs_limit: 16,
+            worker_jobs_limit: 1,
             max_run_tokens: 100_000,
             max_run_cost_microunits: 0,
             max_run_duration_ms: 1_800_000,

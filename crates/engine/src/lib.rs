@@ -9,12 +9,14 @@ pub mod engine;
 pub mod error;
 pub mod model;
 pub mod objects;
+pub mod runtime;
 pub mod thread;
 
 pub use engine::{payload_hash, sha256_json, Engine, EngineOptions};
 pub use error::EngineError;
 pub use model::*;
 pub use objects::{ObjectRef, ObjectStore};
+pub use runtime::{DriveOutcome, NoTools, ProviderModelClient, RunDriver};
 pub use thread::{
     AssistantMetadata, ContentPart, EntryStatus, MessageEntry, MessageRole, RecoveryReport,
     ThreadHeader, ThreadLog, ThreadRecord, THREAD_FORMAT_VERSION,

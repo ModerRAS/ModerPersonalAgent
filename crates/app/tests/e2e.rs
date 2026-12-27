@@ -2151,7 +2151,8 @@ async fn cancelling_a_waiting_run_sends_job_cancel_to_the_worker() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{cancelled}\n{}", server.logs());
-    assert_eq!(cancelled["status"], "cancelled");
+    // 取消请求先被接受；Worker 还在运行时 Run 不能伪报 cancelled。
+    assert_eq!(cancelled["status"], "waiting");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2172,10 +2173,19 @@ async fn cancelling_a_waiting_run_sends_job_cancel_to_the_worker() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let (status, run, _) = send(&client, "GET", &format!("{base}/runs/{run_id}"), None).await;
-    assert_eq!(status, StatusCode::OK, "{run}");
-    assert_eq!(run["status"], "cancelled");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, run, _) = send(&client, "GET", &format!("{base}/runs/{run_id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        if run["status"] == "cancelled" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Worker 已确认退出但 Run 未 cancelled: {run}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     drop(tx);
     drop(inbound);
     let _ = fs::remove_file(&addr_path);
@@ -2567,7 +2577,10 @@ fn browser_bin() -> &'static str {
 
 fn test_cert(dir: &Path) -> (PathBuf, PathBuf) {
     let key = rcgen::KeyPair::generate().unwrap();
-    let params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    // Worker 客户端现在按 --brain 的实际主机名校验 SAN；e2e 的地址文件写的是 127.0.0.1:port，
+    // 因此测试证书必须同时覆盖 DNS localhost 与 IP 127.0.0.1，不能只签 localhost。
+    let params =
+        rcgen::CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
     let cert = params.self_signed(&key).unwrap();
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");

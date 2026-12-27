@@ -6,13 +6,14 @@ use personal_agent_common::{sha256_hex, AppError, RunStatus, Uuid, WaitReason};
 use personal_agent_database::repo::{
     append_audit, attach_pairing_worker,
     cancel_worker_jobs_for_run as db_cancel_worker_jobs_for_run, claim_worker_jobs_limited,
-    consume_pairing_code, credential_matches, finish_worker_job, get_agent, get_run, get_tool_call,
-    get_worker, get_worker_job, insert_pairing_code, insert_worker, insert_worker_credential,
-    link_artifact, list_cancelled_worker_jobs as db_list_cancelled_worker_jobs,
-    list_stale_online_workers, list_tool_calls, mark_job_progress, mark_worker_offline,
-    mark_worker_online, replace_worker_credential, requeue_unstarted_jobs, store_artifact,
-    touch_worker, transition_run, unknown_started_jobs, validate_json_schema, ArtifactRecord,
-    NewAudit, PairingRecord, RunRecord, Transition, WorkerJobRecord, WorkerRecord,
+    confirm_worker_job_cancel, consume_pairing_code, credential_matches, finish_worker_job,
+    get_agent, get_run, get_tool_call, get_worker, get_worker_job, insert_pairing_code,
+    insert_worker, insert_worker_credential, link_artifact,
+    list_cancelled_worker_jobs as db_list_cancelled_worker_jobs, list_stale_online_workers,
+    list_tool_calls, mark_job_progress, mark_worker_offline, mark_worker_online,
+    replace_worker_credential, requeue_unstarted_jobs, store_artifact, touch_worker,
+    transition_run, unknown_started_jobs, validate_json_schema, worker_jobs_for_run,
+    ArtifactRecord, NewAudit, PairingRecord, RunRecord, Transition, WorkerJobRecord, WorkerRecord,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -65,8 +66,16 @@ impl AgentRuntime {
 
     /// API 取消 Run 的统一入口。除了标记 Run，还要取消尚未结束的 Worker 任务，
     /// 让连接循环尽快向 Worker 下发 JobCancel。
+    /// 用户取消 Run。若仍有在途 Worker 任务，Run 保持 waiting，
+    /// 直到 Worker 回传“进程树已退出”的 JobCancelled（或断线收口为 unknown / 失败）；
+    /// 尚未派发或没有 Worker 任务的 Run 立即进入 cancelled。
     pub async fn cancel_run(&self, run_id: Uuid) -> Result<RunRecord, AppError> {
-        let run = transition_run(
+        let pending = self.cancel_worker_jobs_for_run(run_id).await?;
+        if !pending.is_empty() {
+            // 取消请求已持久化并会通过 job_notify 下发；此处只汇报当前（尚未终态）的 Run。
+            return get_run(&self.db, run_id).await;
+        }
+        transition_run(
             &self.db,
             run_id,
             Transition {
@@ -78,9 +87,7 @@ impl AgentRuntime {
                 result_json: None,
             },
         )
-        .await?;
-        self.cancel_worker_jobs_for_run(run_id).await?;
-        Ok(run)
+        .await
     }
 
     pub async fn cancel_worker_jobs_for_run(
@@ -115,11 +122,54 @@ impl AgentRuntime {
                 message: "任务不属于这个 Worker".into(),
             });
         }
-        if job.status == "cancelled" {
+        // 只有已登记取消请求且在途的任务才能被 JobCancelled 回执置为 cancelled。
+        let updated = confirm_worker_job_cancel(&self.db, job_id, worker_id, self.now_ms()).await?;
+        self.finalize_cancelled_worker_run(&updated, self.now_ms())
+            .await?;
+        Ok(())
+    }
+
+    /// 在途任务的取消被确认（或断线时确认从未开始）后，若同一 Run 的 Worker 任务都已收口，
+    /// 才把仍等待 Worker 的 Run 推进到 cancelled。出现 unknown 时保持 unknown 语义。
+    async fn finalize_cancelled_worker_run(
+        &self,
+        job: &WorkerJobRecord,
+        now_ms: i64,
+    ) -> Result<(), AppError> {
+        let Some(call_id) = job.tool_call_id else {
+            return Ok(());
+        };
+        let call = get_tool_call(&self.db, call_id).await?;
+        let run = get_run(&self.db, call.agent_run_id).await?;
+        if run.status != RunStatus::Waiting || run.wait_reason != Some(WaitReason::Worker) {
             return Ok(());
         }
-        self.fail_worker_job(worker_id, job_id, "Worker 取消了任务")
-            .await?;
+        let jobs = worker_jobs_for_run(&self.db, run.id).await?;
+        if jobs.iter().any(|item| {
+            matches!(
+                item.status.as_str(),
+                "dispatched" | "acknowledged" | "running"
+            )
+        }) {
+            return Ok(());
+        }
+        if let Some(unknown) = jobs.iter().find(|item| item.status == "unknown") {
+            self.mark_run_unknown_after_worker(unknown, now_ms).await?;
+            return Ok(());
+        }
+        transition_run(
+            &self.db,
+            run.id,
+            Transition {
+                to: RunStatus::Cancelled,
+                reason: "用户取消，Worker 已确认任务退出".into(),
+                now_ms,
+                wait_reason: None,
+                error_json: None,
+                result_json: None,
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -465,10 +515,12 @@ impl AgentRuntime {
     pub async fn worker_disconnected(&self, worker_id: Uuid) -> Result<(), AppError> {
         let now = self.now_ms();
         let unknown = unknown_started_jobs(&self.db, worker_id, now).await?;
+        // 已登记取消但断线前尚未收到 JobStarted 的任务同样无法确认进程是否已启动；
+        // unknown_started_jobs 会将其收口为 unknown 并清除取消请求，不会退回队列重派。
         requeue_unstarted_jobs(&self.db, worker_id, now).await?;
         mark_worker_offline(&self.db, worker_id, now).await?;
-        for job in unknown {
-            self.mark_run_unknown_after_worker(&job, now).await?;
+        for job in &unknown {
+            self.mark_run_unknown_after_worker(job, now).await?;
         }
         self.job_notify.notify_one();
         Ok(())

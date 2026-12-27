@@ -5,7 +5,7 @@ use sqlx::FromRow;
 use crate::error::EngineError;
 use crate::thread::{AssistantMetadata, ContentPart, EntryStatus, MessageRole};
 
-pub const RUN_COLUMNS: &str = "id, thread_id, status, trigger_type, base_entry_id, base_seq, lease_owner, lease_expires_at, wait_kind, wait_ref, wait_generation, wait_deadline_at, cancel_requested, terminal_reason, terminal_entry_id, created_at, updated_at, started_at, finished_at";
+pub const RUN_COLUMNS: &str = "id, thread_id, status, trigger_type, prompt_entry_id, base_entry_id, base_seq, lease_owner, lease_expires_at, wait_kind, wait_ref, wait_generation, wait_deadline_at, cancel_requested, terminal_reason, terminal_entry_id, created_at, updated_at, started_at, finished_at";
 pub const EFFECT_COLUMNS: &str = "id, run_id, thread_id, kind, idempotency_key, target_key, payload_hash, status, attempt_no, fence_epoch, result_hash, error_code, created_at, updated_at, dispatched_at, finished_at";
 pub const BUDGET_COLUMNS: &str = "id, run_id, attempt_id, category, pricing_version, reserved_micros, settled_micros, state, created_at, updated_at";
 
@@ -203,6 +203,9 @@ pub struct Run {
     pub thread_id: String,
     pub status: RunStatus,
     pub trigger_type: String,
+    /// The user message that shall be answered by this Run, even when the input
+    /// watermark is pinned later at claim time.
+    pub prompt_entry_id: Option<String>,
     pub base_entry_id: Option<String>,
     pub base_seq: u64,
     pub lease_owner: Option<String>,
@@ -226,6 +229,7 @@ pub struct RunRow {
     thread_id: String,
     status: String,
     trigger_type: String,
+    prompt_entry_id: Option<String>,
     base_entry_id: Option<String>,
     base_seq: i64,
     lease_owner: Option<String>,
@@ -250,6 +254,7 @@ impl RunRow {
             thread_id: self.thread_id,
             status: RunStatus::parse(&self.status)?,
             trigger_type: self.trigger_type,
+            prompt_entry_id: self.prompt_entry_id,
             base_entry_id: self.base_entry_id,
             base_seq: self.base_seq as u64,
             lease_owner: self.lease_owner,

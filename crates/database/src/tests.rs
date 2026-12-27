@@ -90,7 +90,7 @@ async fn migrations_enable_wal_foreign_keys_and_the_current_versions() {
         .unwrap();
     assert_eq!(journal.to_ascii_lowercase(), "wal");
     assert_eq!(foreign_keys, 1);
-    assert_eq!(versions, 11);
+    assert_eq!(versions, 12);
     shutdown(db, path).await;
 }
 

@@ -40,6 +40,53 @@ impl Limits {
     }
 }
 
+/// 任务级停止信号。取消、超时或外层 future 被 drop 时置位，工具实现必须在确认
+/// 自己启动的整个进程树退出后才返回 [`ExecuteError::Cancelled`]。
+#[derive(Clone)]
+struct JobControl {
+    stopped: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Default for JobControl {
+    fn default() -> Self {
+        let (sender, _receiver) = tokio::sync::watch::channel(false);
+        Self {
+            stopped: std::sync::Arc::new(sender),
+        }
+    }
+}
+
+impl JobControl {
+    fn stop(&self) {
+        self.stopped.send_replace(true);
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stopped.borrow()
+    }
+
+    async fn stopped(&self) {
+        let mut receiver = self.stopped.subscribe();
+        loop {
+            if *receiver.borrow_and_update() {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// 任务 future 被丢弃（连接断开、外层取消）时也发出停止信号，交给工具任务自行杀树并等待。
+struct StopOnDrop(JobControl);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 fn epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -121,7 +168,46 @@ async fn heartbeat_loop(tx: tokio::sync::mpsc::Sender<pb::WorkerFrame>, interval
     }
 }
 
+#[derive(Debug)]
+enum ExecuteError {
+    Failed(String),
+    /// 只有确认进程树已经退出（或根本没有启动进程）后才会返回。
+    Cancelled,
+}
+
+impl std::fmt::Display for ExecuteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(message) => f.write_str(message),
+            Self::Cancelled => f.write_str("任务已取消"),
+        }
+    }
+}
+
+impl From<String> for ExecuteError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for ExecuteError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_string())
+    }
+}
+
 pub async fn execute(tool: &str, arguments_json: &str, limits: &Limits) -> Result<Value, String> {
+    execute_controlled(tool, arguments_json, limits, &JobControl::default())
+        .await
+        .map_err(|err| err.to_string())
+}
+
+async fn execute_controlled(
+    tool: &str,
+    arguments_json: &str,
+    limits: &Limits,
+    control: &JobControl,
+) -> Result<Value, ExecuteError> {
     let arguments: Value =
         serde_json::from_str(arguments_json).map_err(|_| "参数必须是 JSON".to_string())?;
     match tool {
@@ -133,11 +219,13 @@ pub async fn execute(tool: &str, arguments_json: &str, limits: &Limits) -> Resul
                 .ok_or_else(|| "缺少 text".to_string())?;
             Ok(json!({ "text": text }))
         }
-        "local_fs" => filesystem(arguments, limits).await,
-        "local_fs_write" => filesystem_write(arguments, limits).await,
-        "local_shell" => shell(arguments, limits).await,
-        "local_browser" => browser(arguments, limits).await,
-        other => Err(format!("Worker 不能执行 {other}")),
+        "local_fs" => filesystem(arguments, limits).await.map_err(Into::into),
+        "local_fs_write" => filesystem_write(arguments, limits)
+            .await
+            .map_err(Into::into),
+        "local_shell" => shell(arguments, limits, control).await,
+        "local_browser" => browser(arguments, limits, control).await,
+        other => Err(ExecuteError::Failed(format!("Worker 不能执行 {other}"))),
     }
 }
 
@@ -202,7 +290,99 @@ async fn filesystem_write(arguments: Value, limits: &Limits) -> Result<Value, St
     Ok(json!({ "path": path, "bytes": content.len() }))
 }
 
-async fn shell(arguments: Value, limits: &Limits) -> Result<Value, String> {
+#[cfg(unix)]
+fn configure_shell_process(command: &mut tokio::process::Command) {
+    // SAFETY: pre_exec 闭包只调用 async-signal-safe 的 setsid，不分配内存、不持有锁。
+    // 新会话同时意味着新进程组（pgid == pid），取消/超时时可以整组 SIGKILL。
+    unsafe {
+        command.pre_exec(|| {
+            if raw_unix::setsid() == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn configure_shell_process(_command: &mut tokio::process::Command) {}
+
+/// 杀掉工具拥有的整棵进程树并等待根进程退出；Unix 还必须确认进程组已无成员。
+/// 返回 Ok(()) 才允许上报 JobCancelled。
+async fn terminate_process_tree(child: &mut tokio::process::Child, pid: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let pgid = pid as i32;
+        // SAFETY: pgid 是本进程刚 spawn、以 setsid 建立独立进程组的 leader。
+        let killed = unsafe { raw_unix::kill(-pgid, raw_unix::SIGKILL) };
+        if killed != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(raw_unix::ESRCH) {
+                return Err(format!("无法向进程组发送 SIGKILL：{err}"));
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .map_err(|_| "等待根进程退出超时".to_string())?
+            .map_err(|err| format!("等待根进程失败：{err}"))?;
+        for _ in 0..100 {
+            // SAFETY: 信号 0 只查询进程组是否存在，不发送信号。
+            let probe = unsafe { raw_unix::kill(-pgid, 0) };
+            if probe != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(raw_unix::ESRCH) {
+                    return Ok(());
+                }
+                return Err(format!("无法确认进程组已退出：{err}"));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Err("进程组中仍有进程未退出".to_string())
+    }
+    #[cfg(windows)]
+    {
+        let pid_text = pid.to_string();
+        let taskkill = std::process::Command::new("taskkill")
+            .args(["/PID", &pid_text, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        // taskkill 不可用或被拒时至少用 TerminateProcess 结束根进程，避免 wait 一直阻塞。
+        if !matches!(&taskkill, Ok(status) if status.success()) {
+            let _ = child.kill().await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .map_err(|_| "等待根进程退出超时".to_string())?
+            .map_err(|err| format!("等待根进程失败：{err}"))?;
+        match taskkill {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("taskkill /T /F 失败：{status}")),
+            Err(err) => Err(format!("无法运行 taskkill：{err}")),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        child
+            .kill()
+            .await
+            .map_err(|err| format!("无法结束子进程：{err}"))?;
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .map_err(|_| "等待根进程退出超时".to_string())?
+            .map_err(|err| format!("等待根进程失败：{err}"))?;
+        Ok(())
+    }
+}
+
+async fn shell(
+    arguments: Value,
+    limits: &Limits,
+    control: &JobControl,
+) -> Result<Value, ExecuteError> {
     allow_op(limits, "shell")?;
     let argv = arguments
         .get("argv")
@@ -223,27 +403,93 @@ async fn shell(arguments: Value, limits: &Limits) -> Result<Value, String> {
     if !limits.shell_allow.iter().any(|item| item == program) {
         return Err("命令不在允许列表里".into());
     }
-    let child = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    command
         .args(&argv[1..])
         .current_dir(&limits.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "无法启动命令".to_string())?;
-    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
-        .await
-        .map_err(|_| "命令超时".to_string())?
-        .map_err(|_| "无法读取命令输出".to_string())?;
-    Ok(json!({
-        "exit_code": output.status.code().unwrap_or(-1),
-        "stdout": clip(&String::from_utf8_lossy(&output.stdout)),
-        "stderr": clip(&String::from_utf8_lossy(&output.stderr)),
-    }))
+        .kill_on_drop(false);
+    configure_shell_process(&mut command);
+    let mut child = command.spawn().map_err(|_| "无法启动命令".to_string())?;
+    let pid = child.id().ok_or_else(|| "无法取得子进程 PID".to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取命令输出".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法读取命令错误输出".to_string())?;
+    enum ShellOutcome {
+        Done(
+            std::io::Result<usize>,
+            std::io::Result<usize>,
+            std::io::Result<std::process::ExitStatus>,
+            Vec<u8>,
+            Vec<u8>,
+        ),
+        Stopped,
+        TimedOut,
+    }
+    let outcome = {
+        let run = async {
+            use tokio::io::AsyncReadExt;
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let (out_read, err_read, waited) = tokio::join!(
+                stdout.read_to_end(&mut out),
+                stderr.read_to_end(&mut err),
+                child.wait()
+            );
+            (out_read, err_read, waited, out, err)
+        };
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = control.stopped() => ShellOutcome::Stopped,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => ShellOutcome::TimedOut,
+            value = &mut run => {
+                let (out_read, err_read, waited, out, err) = value;
+                ShellOutcome::Done(out_read, err_read, waited, out, err)
+            }
+        }
+    };
+    match outcome {
+        ShellOutcome::Stopped => match terminate_process_tree(&mut child, pid).await {
+            Ok(()) => Err(ExecuteError::Cancelled),
+            Err(message) => Err(ExecuteError::Failed(format!(
+                "取消时无法确认子进程树已退出：{message}"
+            ))),
+        },
+        ShellOutcome::TimedOut => {
+            let cleanup = terminate_process_tree(&mut child, pid).await;
+            match cleanup {
+                Ok(()) => Err(ExecuteError::Failed("命令超时".into())),
+                Err(message) => Err(ExecuteError::Failed(format!(
+                    "命令超时且无法确认子进程树已退出：{message}"
+                ))),
+            }
+        }
+        ShellOutcome::Done(out_read, err_read, waited, out, err) => {
+            out_read.map_err(|_| "无法读取命令输出".to_string())?;
+            err_read.map_err(|_| "无法读取命令错误输出".to_string())?;
+            let status = waited.map_err(|_| "无法读取命令退出状态".to_string())?;
+            Ok(json!({
+                "exit_code": status.code().unwrap_or(-1),
+                "stdout": clip(&String::from_utf8_lossy(&out)),
+                "stderr": clip(&String::from_utf8_lossy(&err)),
+            }))
+        }
+    }
 }
 
-async fn browser(arguments: Value, limits: &Limits) -> Result<Value, String> {
+async fn browser(
+    arguments: Value,
+    limits: &Limits,
+    control: &JobControl,
+) -> Result<Value, ExecuteError> {
     allow_op(limits, "browser")?;
     let url = required_str(&arguments, "url")?.to_string();
     check_browser_url(&url, limits).await?;
@@ -257,12 +503,13 @@ async fn browser(arguments: Value, limits: &Limits) -> Result<Value, String> {
     ));
     std::fs::create_dir_all(&profile).map_err(|_| "无法创建浏览器目录".to_string())?;
     let browser_bin = limits.browser_bin.clone();
-    // 读页面和杀掉进程都在普通线程里计时。不能用 `Child::wait`：
-    // Chrome 打完 DOM 后经常不退出，而 `kill().await` 会一直等到它退出。
-    let bytes = tokio::task::spawn_blocking(move || launch_browser(&browser_bin, &url, &profile))
-        .await
-        .map_err(|_| "浏览器任务中断".to_string())?;
-    let bytes = bytes?;
+    let browser_control = control.clone();
+    // 浏览器启动、读 DOM、杀树并等待都放在阻塞线程；停止信号可唤醒等待并同步清理真正的子进程树。
+    let bytes = tokio::task::spawn_blocking(move || {
+        launch_browser_controlled(&browser_bin, &url, &profile, &browser_control)
+    })
+    .await
+    .map_err(|_| "浏览器任务中断".to_string())??;
     let html = String::from_utf8_lossy(&bytes);
     let title = html
         .split_once("<title>")
@@ -309,7 +556,12 @@ fn configure_browser_process(_command: &mut std::process::Command) {
     // Windows 没有 setsid/pre_exec；只终止直接子进程，不建立进程组。
 }
 
-fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, String> {
+fn launch_browser_controlled(
+    bin: &str,
+    url: &str,
+    profile: &Path,
+    control: &JobControl,
+) -> Result<Vec<u8>, ExecuteError> {
     let program = browser_executable(bin);
     let user_data = format!("--user-data-dir={}", profile.display());
     let mut command = std::process::Command::new(&program);
@@ -332,6 +584,7 @@ fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, Strin
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
     configure_browser_process(&mut command);
     let mut child = command.spawn().map_err(|_| "无法启动浏览器".to_string())?;
+    let pid = child.id();
     let mut stdout = child
         .stdout
         .take()
@@ -375,10 +628,44 @@ fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, Strin
             }
         });
     }
-    let bytes = rx.recv_timeout(BROWSER_DEADLINE).unwrap_or_default();
-    release_child(child, profile.to_path_buf());
-    if !bytes.windows(7).any(|window| window == b"</html>") {
-        std::thread::sleep(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    let mut bytes = Vec::new();
+    let mut expired = false;
+    loop {
+        if control.is_stopped() {
+            break;
+        }
+        let Some(remaining) = BROWSER_DEADLINE.checked_sub(started.elapsed()) else {
+            expired = true;
+            break;
+        };
+        match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(chunk) => {
+                bytes = chunk;
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                expired = started.elapsed() >= BROWSER_DEADLINE;
+                break;
+            }
+        }
+    }
+    // 无论成功、超时、取消还是外层 future 被 drop，都杀死浏览器所在的整个进程组并等待根进程退出。
+    let cleanup = terminate_std_process_tree(&mut child, pid);
+    let _ = std::fs::remove_dir_all(profile);
+    if control.is_stopped() {
+        return match cleanup {
+            Ok(()) => Err(ExecuteError::Cancelled),
+            Err(message) => Err(ExecuteError::Failed(format!(
+                "取消时无法确认浏览器的子进程树已退出：{message}"
+            ))),
+        };
+    }
+    cleanup.map_err(|message| {
+        ExecuteError::Failed(format!("无法确认浏览器的子进程树已退出：{message}"))
+    })?;
+    if expired || !bytes.windows(7).any(|window| window == b"</html>") {
         let detail = stderr_text
             .lock()
             .map(|text| text.trim().to_string())
@@ -388,33 +675,73 @@ fn launch_browser(bin: &str, url: &str, profile: &Path) -> Result<Vec<u8>, Strin
         } else {
             eprintln!("浏览器没有输出页面，已读 {} 字节", bytes.len());
         }
-        return Err("浏览器没有打开页面".into());
+        return Err(ExecuteError::Failed("浏览器没有打开页面".into()));
     }
     Ok(bytes)
 }
 
-/// 结束浏览器进程组，但调用方不用等它退出。临时目录在后台删。
-fn release_child(mut child: std::process::Child, profile: PathBuf) {
+/// 同步版本的杀树+等待，供旧 local_browser 在阻塞线程内使用。
+fn terminate_std_process_tree(child: &mut std::process::Child, pid: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
-        let pid = child.id() as i32;
-        // SAFETY: pid 是本进程刚 spawn 的浏览器进程组 leader；kill 不持有任何 Rust 引用。
-        unsafe {
-            let _ = raw_unix::kill(-pid, raw_unix::SIGKILL);
-            let _ = raw_unix::kill(pid, raw_unix::SIGKILL);
-        }
-    }
-    let _ = child.kill();
-    std::thread::spawn(move || {
-        let started = std::time::Instant::now();
-        while started.elapsed() < Duration::from_secs(2) {
-            match child.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+        let pgid = pid as i32;
+        // SAFETY: pid 是本进程刚 spawn 的浏览器进程组 leader（setsid）。
+        let killed = unsafe { raw_unix::kill(-pgid, raw_unix::SIGKILL) };
+        if killed != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(raw_unix::ESRCH) {
+                return Err(format!("无法向浏览器进程组发送 SIGKILL：{err}"));
             }
         }
-        let _ = std::fs::remove_dir_all(profile);
-    });
+        child
+            .wait()
+            .map_err(|err| format!("等待浏览器根进程退出失败：{err}"))?;
+        for _ in 0..100 {
+            // SAFETY: 信号 0 只查询进程组是否存在。
+            let probe = unsafe { raw_unix::kill(-pgid, 0) };
+            if probe != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(raw_unix::ESRCH) {
+                    return Ok(());
+                }
+                return Err(format!("无法确认浏览器进程组已退出：{err}"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("浏览器进程组中仍有进程未退出".to_string())
+    }
+    #[cfg(windows)]
+    {
+        let pid_text = pid.to_string();
+        let taskkill = std::process::Command::new("taskkill")
+            .args(["/PID", &pid_text, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !matches!(&taskkill, Ok(status) if status.success()) {
+            let _ = child.kill();
+        }
+        child
+            .wait()
+            .map_err(|err| format!("等待浏览器根进程退出失败：{err}"))?;
+        match taskkill {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("taskkill /T /F 失败：{status}")),
+            Err(err) => Err(format!("无法运行 taskkill：{err}")),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        child
+            .kill()
+            .map_err(|err| format!("无法结束浏览器根进程：{err}"))?;
+        child
+            .wait()
+            .map_err(|err| format!("等待浏览器根进程退出失败：{err}"))?;
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -424,6 +751,8 @@ mod raw_unix {
         pub fn kill(pid: i32, sig: i32) -> i32;
     }
     pub const SIGKILL: i32 = 9;
+    /// Linux/macOS/BSD 的 ESRCH 都是 3。
+    pub const ESRCH: i32 = 3;
 }
 
 pub fn resolve_inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -631,6 +960,79 @@ fn strip_tags(html: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct BrainTransportPlan {
+    endpoint: String,
+    tls_domain: Option<String>,
+}
+
+/// 根据 --brain 的实际主机决定传输方式。
+/// 明文 http 只允许环回地址且不能同时提供 --tls-ca；非环回默认/显式 https 都必须 TLS。
+/// https 无 --tls-ca 时使用系统信任库，有 --tls-ca 时叠加自定义 CA，证书链、有效期与主机名始终校验。
+fn brain_transport_plan(brain: &str, custom_ca: bool) -> anyhow::Result<BrainTransportPlan> {
+    let trimmed = brain.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--brain 不能为空");
+    }
+    let (explicit_scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+        None => (None, trimmed),
+    };
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.chars().any(char::is_whitespace)
+    {
+        anyhow::bail!("--brain 必须是 host:port 或 http(s)://host:port");
+    }
+    let host = if let Some(after) = rest.strip_prefix('[') {
+        match after.split_once(']') {
+            Some((host, tail))
+                if !host.is_empty() && (tail.is_empty() || tail.starts_with(':')) =>
+            {
+                host
+            }
+            _ => anyhow::bail!("--brain 的 IPv6 地址格式无效"),
+        }
+    } else if rest.parse::<IpAddr>().is_ok() {
+        rest
+    } else {
+        match rest.rsplit_once(':') {
+            Some((host, port)) if !host.is_empty() && !host.contains(':') && !port.is_empty() => {
+                host
+            }
+            Some((host, _)) if !host.is_empty() && !host.contains(':') => host,
+            _ if !rest.contains(':') => rest,
+            _ => anyhow::bail!("--brain 的主机名格式无效"),
+        }
+    };
+    let ip = host.parse::<IpAddr>().ok();
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    let loopback = normalized == "localhost" || ip.map(|ip| ip.is_loopback()).unwrap_or(false);
+    let scheme = match explicit_scheme.as_deref() {
+        Some("http") => "http",
+        Some("https") => "https",
+        Some(other) => anyhow::bail!("--brain 不支持协议 {other}，只支持 http/https"),
+        None if custom_ca || !loopback => "https",
+        None => "http",
+    };
+    if scheme == "http" && (!loopback || custom_ca) {
+        anyhow::bail!(
+            "非环回 --brain 必须使用 https/TLS；明文 http 只允许环回开发地址且不能与 --tls-ca 同用"
+        );
+    }
+    Ok(BrainTransportPlan {
+        endpoint: format!("{scheme}://{rest}"),
+        tls_domain: if scheme == "https" {
+            Some(host.to_string())
+        } else {
+            None
+        },
+    })
+}
+
 pub async fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut brain = String::new();
@@ -721,13 +1123,21 @@ pub async fn run() -> anyhow::Result<()> {
         host_allow,
         op_allow,
     };
-    let scheme = if tls_ca.is_some() { "https" } else { "http" };
-    let mut endpoint = tonic::transport::Endpoint::from_shared(format!("{scheme}://{brain}"))?;
-    if let Some(path) = tls_ca {
-        let ca = tokio::fs::read(path).await?;
-        let tls = tonic::transport::ClientTlsConfig::new()
-            .ca_certificate(tonic::transport::Certificate::from_pem(ca))
-            .domain_name("localhost");
+    let plan = brain_transport_plan(&brain, tls_ca.is_some())?;
+    let mut endpoint = tonic::transport::Endpoint::from_shared(plan.endpoint)?;
+    if let Some(domain) = plan.tls_domain {
+        // 显式设置 TLS 域名：证书 SAN 必须匹配 --brain 的实际主机名；这里没有跳过校验的开关。
+        let tls = match tls_ca {
+            Some(path) => {
+                let ca = tokio::fs::read(path).await?;
+                tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(ca))
+                    .domain_name(domain)
+            }
+            None => tonic::transport::ClientTlsConfig::new()
+                .with_native_roots()
+                .domain_name(domain),
+        };
         endpoint = endpoint.tls_config(tls)?;
     }
     let channel = endpoint.connect().await?;
@@ -820,37 +1230,98 @@ async fn run_dispatched_job(
     })
     .await?;
     let limit = Duration::from_millis(u64::try_from(job.timeout_ms).unwrap_or(20_000).max(1));
-    let execution = execute(&job.tool_name, &job.arguments_json, limits);
-    tokio::pin!(execution);
+    // 工具在独立 task 中执行；外层 future 被 drop（断线）时 guard 发停止信号，
+    // 工具 task 自己杀整棵进程树并等待。只有它确认清理完成后才回执。
+    let control = JobControl::default();
+    let _stop_guard = StopOnDrop(control.clone());
+    let task_control = control.clone();
+    let task_tool = job.tool_name.clone();
+    let task_arguments = job.arguments_json.clone();
+    let task_limits = limits.clone();
+    let mut execution = tokio::spawn(async move {
+        execute_controlled(&task_tool, &task_arguments, &task_limits, &task_control).await
+    });
+    enum StopOutcome {
+        Finished(Result<Result<Value, ExecuteError>, tokio::task::JoinError>),
+        Cancelled,
+        TimedOut,
+    }
     let deadline = tokio::time::sleep(limit);
     tokio::pin!(deadline);
-    let executed: Result<Value, String> = loop {
+    let outcome = loop {
         tokio::select! {
             biased;
             incoming = inbound.message() => {
                 match incoming {
                     Ok(Some(frame)) => match frame.body {
                         Some(server_frame::Body::JobCancel(cancel)) if cancel.job_id == job.job_id => {
-                            tx.send(WorkerFrame {
-                                body: Some(Body::JobCancelled(pb::JobCancelled {
-                                    job_id: job.job_id.clone(),
-                                })),
-                            })
-                            .await?;
-                            return Ok(());
+                            control.stop();
+                            break StopOutcome::Cancelled;
                         }
                         Some(server_frame::Body::Error(error)) => {
+                            control.stop();
+                            let _ = tokio::time::timeout(Duration::from_secs(10), &mut execution).await;
                             anyhow::bail!("云端错误：{}", error.message);
                         }
                         // HeartbeatAck 等帧在任务执行期间也要持续读取，不能堵住通道。
                         _ => {}
                     },
-                    Ok(None) => anyhow::bail!("连接已关闭"),
-                    Err(status) => anyhow::bail!("读取云端消息失败：{status}"),
+                    Ok(None) => {
+                        control.stop();
+                        let _ = tokio::time::timeout(Duration::from_secs(10), &mut execution).await;
+                        anyhow::bail!("连接已关闭");
+                    }
+                    Err(status) => {
+                        control.stop();
+                        let _ = tokio::time::timeout(Duration::from_secs(10), &mut execution).await;
+                        anyhow::bail!("读取云端消息失败：{status}");
+                    }
                 }
             }
-            _ = &mut deadline => break Err("工具超时".to_string()),
-            outcome = &mut execution => break outcome,
+            _ = &mut deadline => {
+                control.stop();
+                break StopOutcome::TimedOut;
+            }
+            joined = &mut execution => break StopOutcome::Finished(joined),
+        }
+    };
+    let stopped_by_cancel = matches!(&outcome, StopOutcome::Cancelled);
+    let executed = match outcome {
+        StopOutcome::Finished(joined) => match joined {
+            Ok(result) => result,
+            Err(error) => Err(ExecuteError::Failed(format!(
+                "工具执行任务异常结束：{error}"
+            ))),
+        },
+        StopOutcome::Cancelled | StopOutcome::TimedOut => {
+            // 请求停止不等于已经停止：必须等工具 task 返回确认。
+            let waited = tokio::time::timeout(Duration::from_secs(10), &mut execution).await;
+            let result = match waited {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => Err(ExecuteError::Failed(format!(
+                    "工具执行任务异常结束：{error}"
+                ))),
+                Err(_) => {
+                    // 不 abort：让工具 task 继续完成杀树与等待，只向 Brain 如实报告“尚无法确认”。
+                    // abort 会丢弃持有子进程的 future，在 kill_on_drop(false) 下反而泄漏进程。
+                    Err(ExecuteError::Failed(
+                        "等待工具终止超时，无法确认进程树已退出".into(),
+                    ))
+                }
+            };
+            if stopped_by_cancel {
+                result
+            } else {
+                match result {
+                    Ok(_) => Err(ExecuteError::Failed("工具超时".into())),
+                    Err(ExecuteError::Cancelled) => {
+                        Err(ExecuteError::Failed("工具超时，已终止子进程树".into()))
+                    }
+                    Err(ExecuteError::Failed(message)) => {
+                        Err(ExecuteError::Failed(format!("工具超时：{message}")))
+                    }
+                }
+            }
         }
     };
     match executed {
@@ -876,7 +1347,23 @@ async fn run_dispatched_job(
             })
             .await?;
         }
-        Err(message) => {
+        Err(ExecuteError::Cancelled) if stopped_by_cancel => {
+            // 到这里 root 与后代均已退出（Unix 还确认进程组为空）。
+            tx.send(WorkerFrame {
+                body: Some(Body::JobCancelled(pb::JobCancelled {
+                    job_id: job.job_id.clone(),
+                })),
+            })
+            .await?;
+        }
+        Err(error) => {
+            let message = match error {
+                ExecuteError::Cancelled => "任务已停止，但并非本次取消请求触发".to_string(),
+                ExecuteError::Failed(message) if stopped_by_cancel => {
+                    format!("取消未确认：{message}")
+                }
+                ExecuteError::Failed(message) => message,
+            };
             tx.send(WorkerFrame {
                 body: Some(Body::JobFailed(pb::JobFailed {
                     job_id: job.job_id.clone(),
@@ -1085,5 +1572,130 @@ mod client_tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod transport_policy_tests {
+    use super::*;
+
+    #[test]
+    fn tls_domain_comes_from_the_brain_url_host_not_localhost() {
+        let remote = brain_transport_plan("https://brain.example.com:50051", false).unwrap();
+        assert_eq!(remote.endpoint, "https://brain.example.com:50051");
+        assert_eq!(remote.tls_domain.as_deref(), Some("brain.example.com"));
+        assert_ne!(remote.tls_domain.as_deref(), Some("localhost"));
+
+        // 没有显式协议时，非环回主机默认并且只能走 TLS。
+        let implicit = brain_transport_plan("brain.example.com:50051", false).unwrap();
+        assert_eq!(implicit.endpoint, "https://brain.example.com:50051");
+        assert_eq!(implicit.tls_domain.as_deref(), Some("brain.example.com"));
+
+        // 自定义 CA 只替换信任根，不改变校验的主机名。
+        let custom_ca = brain_transport_plan("https://brain.example.com:50051", true).unwrap();
+        assert_eq!(custom_ca.tls_domain.as_deref(), Some("brain.example.com"));
+        let ip = brain_transport_plan("127.0.0.1:50051", true).unwrap();
+        assert_eq!(ip.endpoint, "https://127.0.0.1:50051");
+        assert_eq!(ip.tls_domain.as_deref(), Some("127.0.0.1"));
+    }
+
+    #[test]
+    fn plaintext_http_is_only_allowed_for_loopback_without_custom_ca() {
+        for url in [
+            "http://127.0.0.1:50051",
+            "http://localhost:50051",
+            "http://[::1]:50051",
+            "127.0.0.1:50051",
+        ] {
+            let plan = brain_transport_plan(url, false).unwrap();
+            assert!(plan.endpoint.starts_with("http://"), "{plan:?}");
+            assert_eq!(plan.tls_domain, None, "{plan:?}");
+        }
+        for url in [
+            "http://brain.example.com:50051",
+            "http://10.0.0.5:50051",
+            "http://127.0.0.1:50051",
+            "http://localhost:50051",
+        ] {
+            assert!(
+                brain_transport_plan(url, true).is_err(),
+                "custom CA must force TLS: {url}"
+            );
+        }
+        for url in [
+            "ws://127.0.0.1:50051",
+            "http://user@127.0.0.1:50051",
+            "http://brain.example.com:50051/path",
+        ] {
+            assert!(brain_transport_plan(url, false).is_err(), "{url}");
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_process_tests {
+    use super::*;
+
+    fn process_alive(pid: u32) -> bool {
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(true)
+    }
+
+    #[tokio::test]
+    async fn cancel_kills_windows_process_tree_and_waits_for_root() {
+        let dir = std::env::temp_dir().join(format!("pa-worker-tree-{}", epoch_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("descendant.pid");
+        let script = format!(
+            "$p = Start-Process -FilePath cmd.exe -ArgumentList '/C','ping -n 30 127.0.0.1 > NUL' -PassThru -WindowStyle Hidden; Set-Content -LiteralPath '{}' -Value $p.Id; Start-Sleep -Seconds 30",
+            pid_file.display()
+        );
+        let mut child = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false)
+            .spawn()
+            .unwrap();
+        let root_pid = child.id().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let descendant = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "子进程没有登记 PID");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(process_alive(root_pid), "根进程应仍在运行");
+        assert!(process_alive(descendant), "后代进程应仍在运行");
+
+        terminate_process_tree(&mut child, root_pid).await.unwrap();
+
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "根进程必须已退出并被 wait 回收"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while process_alive(descendant) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "后代进程 {descendant} 未被 taskkill /T /F 结束"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

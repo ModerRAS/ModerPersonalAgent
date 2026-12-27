@@ -34,6 +34,7 @@ CREATE TABLE runs (
     thread_id TEXT NOT NULL REFERENCES threads(id),
     status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'cancelling', 'completed', 'failed', 'cancelled', 'unknown')),
     trigger_type TEXT NOT NULL DEFAULT 'user',
+    prompt_entry_id TEXT,
     base_entry_id TEXT,
     base_seq INTEGER NOT NULL DEFAULT 0 CHECK (base_seq >= 0),
     lease_owner TEXT,

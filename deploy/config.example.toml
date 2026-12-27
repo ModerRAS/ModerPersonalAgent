@@ -24,7 +24,7 @@ agent_runs_soft_limit = 16
 agent_runs_hard_limit = 32
 per_agent_soft_limit = 4
 model_requests_limit = 8
-worker_jobs_limit = 16
+worker_jobs_limit = 1
 
 [agent]
 default_max_iterations = 32
@@ -47,7 +47,6 @@ max_run_duration_seconds = 1800
 grpc_bind = "127.0.0.1:50051"
 tls_cert = ""
 tls_key = ""
-heartbeat_interval_seconds = 15
 offline_timeout_seconds = 45
 job_lease_seconds = 60
 
