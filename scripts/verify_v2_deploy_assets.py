@@ -605,7 +605,7 @@ README_REQUIRED = [
     "PA_WORKER_CGROUP_ROOT", "clear_env", "/proc/", "没有 admin API", "不能从外部", "不存在隐式空闲调度",
     "cgroup", "process-group", "privileged", "Delegate=yes", "ProtectControlGroups=no",
     "personal-agent-v2-brain-data", "ReadWritePaths", "StateDirectory", "RuntimeDirectory",
-    "systemctl disable --now", "deploy/v2/secrets", "0600", "未在 CI",
+    "systemctl disable --now", "deploy/v2/secrets", "0600", "v2-container-smoke",
 ]
 for needle in README_REQUIRED:
     check(needle in readme, f"README documents {needle!r}");
@@ -620,4 +620,4 @@ if FAILURES:
         print(f"  - {name}" + (f" :: {detail}" if detail else ""))
     sys.exit(1)
 print(f"RESULT: PASS — {PASSED} static checks passed, 0 failed")
-print("NOTE: static checks only. No Docker image was built or run and no systemd unit was started.")
+print("NOTE: static checks only; this script did not build or run Docker images or start systemd units. Real CI results are recorded in deploy/v2/README.md.")

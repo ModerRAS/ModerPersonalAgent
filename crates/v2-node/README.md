@@ -294,11 +294,13 @@ Unit tests in `src/lib.rs` cover parsing/validation, default values, redacted
 
 * **Experimental, not production hardened.** This crate does not ship or
   publish Helm charts, installers, Windows services or release packages. Its
-  test/lab entry points remain plain executables. Experimental, statically
-  checked deployment skeletons live outside the crate in `deploy/v2/` (see
-  [V2 deployment assets](../../deploy/v2/README.md)); their images, Compose
-  projects and systemd units have not been built or run in this environment and
-  do not turn this crate into a supported production deployment.
+  test/lab entry points remain plain executables. Experimental deployment
+  assets live outside the crate in `deploy/v2/` (see
+  [V2 deployment assets](../../deploy/v2/README.md)). GitHub Actions run
+  `52119849673` (2026-12-27) really built both images and passed the metadata,
+  content, `--help` and read-only Brain ready/SIGINT smoke checks on Linux.
+  Compose, systemd, GHCR publishing and production hardening have not been
+  exercised and do not turn this crate into a supported production deployment.
 * **No admin API.** No HTTP endpoint, web UI, job submission API, metrics or
   health endpoint. Brain state is inspectable only through an embedding's
   `BrainGrpcHandle`; stdout events are the only standalone observability.
