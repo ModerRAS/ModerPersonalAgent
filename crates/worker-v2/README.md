@@ -34,6 +34,7 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 | `proto/worker_v2.proto` | Complete V2 wire schema (package `personal_agent.worker.v2`): registration, heartbeat/config ACK, two-phase job handshake, result/failure, cancel, chunked artifacts, error, stream envelopes and the `WorkerV2` service contract. Contains no legacy browser-tool fields. |
 | `build.rs` | `tonic_build` 0.12 generation of Rust messages and **both** client and server stubs into `pb` (`tonic::include_proto!("personal_agent.worker.v2")`). Both stubs are used by `grpc`. |
 | `src/routing.rs` | Brain-side routing and two-phase start state machine (`BrainState`), plus serializable snapshot export/validation and conservative `recover_after_restart` used by the durable runtime. |
+| `src/job_result_resolution.rs` | Read-only consumer resolution of retained results: returns inline provenance unchanged, or verifies the finalized artifact reference, owning Worker, byte length and SHA-256 before exposing bytes. Reports the artifact's original upload provenance separately from the consuming result. |
 | `src/worker_session.rs` | Worker-side session state machine (`WorkerSession`), `ProcessSupervisor` trait and `InMemorySupervisor` fake. |
 | `src/process_supervisor/mod.rs` | Real `OsProcessSupervisor` (implements `ProcessSupervisor`), `ProcessCommand` + `arguments_json` command decoding, natural-exit observation (`try_wait` / `wait_for_exit`), job accounting (`scope_process_count`), release/drop cleanup policy. |
 | `src/process_supervisor/isolation.rs` | Public `IsolationMode` (`windows-job-object` / `linux-cgroup-v2` / `unix-process-group-fallback`) plus pure scope-name sanitization, cgroup parser and mountinfo helpers with 8 cross-platform unit tests. |
@@ -119,7 +120,27 @@ heartbeat interval/offline timeout/config version, `fence_epoch`), `Heartbeat` /
   have no results) and validates every restored result against its owning attempt (`job_id`,
   `attempt_id`, `attempt_no`, `fence_epoch`, `target_worker_id`, `start_token`), the `Completed`
   `terminal_id`, and the same inline-size / artifact-ref bounds as `on_job_result`. A format-1
-  snapshot carrying results, or a result on a non-`Completed` attempt, is rejected.
+
+  `BrainGrpcHandle::resolved_job_result(job_id)` is a separate read-time gate for consumers.
+  `InlineJson` returns the retained record unchanged; its bounded UTF-8 JSON text is not parsed or
+  schema-validated. `Artifact` requires a matching finalized entry in the current live or restored
+  artifact store, exact retained artifact id/size/lower-case SHA-256 against that stored reference,
+  and `stored.worker_id == record.target_worker_id`. The stored bytes' length and SHA-256 are then
+  recomputed before returning `ResolvedJobResult::Artifact { record, content_type, bytes, upload }`.
+  `upload: ArtifactUploadProvenance { upload_id, job_id, attempt_id, attempt_no, fence_epoch }`
+  describes where the object was originally uploaded. It may legitimately differ from the consuming
+  result: for example, a Worker uploads while an old attempt is running, the Brain restarts making
+  that attempt `Unknown`, and the same Worker later reuses the already verified object in a new
+  epoch's result. Such reuse succeeds and preserves both provenances; a storage failure or missing
+  object is never reinterpreted as inline success. Worker-declared `content_type` is returned as
+  advisory metadata, not a content-safety guarantee.
+
+  Resolution errors are `UnknownJob`, `ResultNotRetained` (known attempt with no retained Completed
+  result, including failed/cancelled/unknown/legacy attempts), `ArtifactUnavailable`,
+  `ArtifactBindingMismatch { field }` for Worker/artifact-id/size/digest disagreement, and
+  `ArtifactIntegrity { reason }` for stale/tampered stored bytes. They omit inline text and artifact
+  bytes. Resolution is read-only and logs no payload, but it does not fetch orphaned objects over
+  the network, repair the store, or dispatch tool work.
 
 States: `Queued / Dispatched / Accepted / StartCommitted / Running / Terminal` with
 `TerminalOutcome::{Completed, Failed, Cancelled, Unknown}`. Terminal attempts release the Worker's
@@ -394,7 +415,10 @@ let terminal = brain.wait_for_terminal("job-1", Duration::from_secs(20)).await?;
   (`request_cancel` + `JobCancel`; only `Running`; stays non-terminal until `JobCancelled` with
   `exit_confirmed: true`), `attempt(job_id)`, `job_result(job_id) -> Option<JobResultRecord>`
   (cloned, read-only retained result of an accepted `Completed`; payload is never logged),
-  `worker_snapshot(worker_id)`, `stored_artifact(id)`,
+  `resolved_job_result(job_id) -> Result<ResolvedJobResult, JobResultResolutionError>` (consumer-safe
+  read: inline text unchanged; artifact bytes only after ownership/reference/byte verification, with
+  separate original upload provenance; unknown, no-retained-result, unavailable and mismatched
+  artifacts are distinct errors), `worker_snapshot(worker_id)`, `stored_artifact(id)`,
   `online_workers()`, `worker_presence(worker_id)` (instance, connection generation, confirmed/pending
   heartbeat config, last_seen, heartbeat/config-ACK counters), `wait_until_online(worker, timeout)`,
   `wait_for_state(job, AttemptState, timeout)`, `wait_for_terminal(job, timeout)`, `fence_epoch()`.
@@ -915,15 +939,18 @@ cargo clippy --offline -p personal-agent-worker-v2 --all-targets -- -D warnings
 cargo test --offline -p personal-agent-worker-v2 --no-fail-fast -- --test-threads=1
 ```
 
-Results: `cargo fmt --check` clean; `cargo clippy ... -D warnings` clean; **146 passed, 0 failed,
-1 ignored** = 95 lib unit tests (87 previous + 8 new `process_supervisor::isolation` tests for
-`IsolationMode`, scope-name sanitization/traversal rejection, `cgroup.events`/`cgroup.procs` parsers,
-`mountinfo` unescaping and common-ancestor calculation) + 49 Windows integration tests across
-`grpc_e2e`, `grpc_persistence` (1 ignored child-process crash fixture), `grpc_reconnect`, `grpc_tls`,
-`handshake_flow` and `os_process_supervisor` (including a new test that Windows reports
-`IsolationMode::WindowsJobObject`) + 2 doc-tests. Windows behavior is unchanged and the
-public API changes are additive (`IsolationMode`, `CGROUP_ROOT_ENV_VAR`, `isolation_mode()`,
-`with_cgroup_root`, `with_process_group_fallback`, `cgroup_root`).
+Results: `cargo fmt --check` clean; `cargo clippy ... -D warnings` clean; **156 passed, 0 failed,
+1 ignored** = **105 lib unit tests** (98 retained-result/isolation/state coverage from prior
+rounds + 7 new `job_result_resolution` tests for inline preservation, exact artifact bytes and
+upload provenance, legal reuse across attempts, missing objects, ownership/reference mismatches and
+stored-byte length/digest corruption) + 49 Windows integration tests across `grpc_e2e`,
+`grpc_persistence` (1 ignored child-process crash fixture), `grpc_reconnect`, `grpc_tls`,
+`handshake_flow` and `os_process_supervisor` + 2 doc-tests. The real `grpc_e2e` artifact test now
+also resolves verified bytes and inline text (and distinguishes unknown/running attempts); the
+SQLite persistence tests resolve artifact-backed results both before and after reopen, including a
+legally reused object whose upload provenance belongs to an earlier superseded attempt. The public
+API additions are `ResolvedJobResult`, `ArtifactUploadProvenance`, `JobResultResolutionError` and
+`BrainGrpcHandle::resolved_job_result`; the protocol and write paths are unchanged.
 
 The Linux-gated files (6 fallback tests explicitly using `.with_process_group_fallback()` in
 `tests/os_process_supervisor_linux.rs` + 8 new real cgroup v2 tests in

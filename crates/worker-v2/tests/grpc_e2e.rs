@@ -15,6 +15,9 @@ use personal_agent_worker_v2::grpc::{
     WorkerGrpcError, WorkerGrpcRunner, WorkerGrpcRunnerConfig, WorkerRunExit, WorkerRunReport,
 };
 use personal_agent_worker_v2::heartbeat::HeartbeatConfig;
+use personal_agent_worker_v2::job_result_resolution::{
+    ArtifactUploadProvenance, JobResultResolutionError, ResolvedJobResult,
+};
 use personal_agent_worker_v2::pb;
 use personal_agent_worker_v2::routing::{
     AttemptState, BrainState, JobResultPayload, JobSpec, TerminalOutcome,
@@ -1036,6 +1039,19 @@ async fn artifact_frames_are_acknowledged_verified_and_can_back_a_job_result() {
         .wait_for_state("job-art-1", AttemptState::Running, WAIT)
         .await
         .expect("job-art-1 should be Running");
+    assert_eq!(
+        brain.handle.resolved_job_result("unknown-job").await,
+        Err(JobResultResolutionError::UnknownJob {
+            job_id: "unknown-job".to_owned(),
+        })
+    );
+    assert_eq!(
+        brain.handle.resolved_job_result("job-art-1").await,
+        Err(JobResultResolutionError::ResultNotRetained {
+            job_id: "job-art-1".to_owned(),
+        }),
+        "a still-running attempt has no completed result to resolve"
+    );
     let data: &[u8] = b"0123456789abcdef0123456789abcdef";
     let sha256_hex = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data));
     tx.send(worker_msg(WorkerBody::ArtifactUploadBegin(
@@ -1184,6 +1200,26 @@ async fn artifact_frames_are_acknowledged_verified_and_can_back_a_job_result() {
             sha256_hex: sha256_hex.clone(),
         }
     );
+    assert_eq!(
+        brain.handle.resolved_job_result("job-art-1").await,
+        Ok(ResolvedJobResult::Artifact {
+            record: retained_art.clone(),
+            content_type: "application/octet-stream".to_owned(),
+            bytes: data.to_vec(),
+            upload: ArtifactUploadProvenance {
+                upload_id: "upload-1".to_owned(),
+                job_id: "job-art-1".to_owned(),
+                attempt_id: dispatch.attempt_id.clone(),
+                attempt_no: dispatch.attempt_no,
+                fence_epoch: dispatch.fence_epoch,
+            },
+        }),
+        "the retained artifact must resolve only to the finalized, integrity-checked bytes"
+    );
+    let resolved_art = brain.handle.resolved_job_result("job-art-1").await.unwrap();
+    assert_eq!(resolved_art.record(), &retained_art);
+    assert_eq!(resolved_art.inline_json(), None);
+    assert_eq!(resolved_art.artifact_bytes(), Some(data));
     // ---- second job: an unknown artifact ref is rejected, then inline works --
     brain
         .handle
@@ -1272,6 +1308,16 @@ async fn artifact_frames_are_acknowledged_verified_and_can_back_a_job_result() {
             inline_json: "{\"ok\":true}".to_owned(),
         }
     );
+    assert_eq!(
+        brain.handle.resolved_job_result("job-art-2").await,
+        Ok(ResolvedJobResult::InlineJson {
+            record: retained_inline.clone(),
+        })
+    );
+    let resolved_inline = brain.handle.resolved_job_result("job-art-2").await.unwrap();
+    assert_eq!(resolved_inline.record(), &retained_inline);
+    assert_eq!(resolved_inline.inline_json(), Some("{\"ok\":true}"));
+    assert_eq!(resolved_inline.artifact_bytes(), None);
     drop(tx);
     brain.stop().await;
 }

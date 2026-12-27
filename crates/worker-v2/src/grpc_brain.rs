@@ -28,6 +28,9 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::artifact_upload::{ArtifactLimits, ArtifactUploadStore, StoredArtifact};
 use crate::grpc::{artifact_error_code, unix_ms_now, WorkerGrpcError, WORKER_V2_PROTOCOL_VERSION};
 use crate::heartbeat::{HeartbeatConfig, HeartbeatError, HeartbeatMonitor};
+use crate::job_result_resolution::{
+    resolve_retained_job_result, JobResultResolutionError, ResolvedJobResult,
+};
 use crate::pb;
 use crate::pb::worker_v2_server::{WorkerV2, WorkerV2Server};
 use crate::persistence::{constant_time_eq, credential_digest, pairing_code_digest, DurableStore};
@@ -836,6 +839,49 @@ impl BrainGrpcHandle {
             .await
             .attempt(job_id)
             .and_then(|attempt| attempt.result.clone())
+    }
+
+    /// Resolve a retained result into a value safe for a consumer/tool bridge.
+    ///
+    /// Inline results are returned unchanged with their accepted provenance.
+    /// Artifact results are returned only after the finalized object referenced
+    /// by the retained record is present and agrees on artifact id, declared
+    /// size, lowercase SHA-256 and owning Worker; its actual bytes are then
+    /// re-hashed and compared with the retained digest. The returned `upload`
+    /// provenance names the original upload job/attempt/fence/upload_id, which
+    /// may legitimately differ from the consuming record when the same Worker
+    /// reuses a verified artifact across attempts or Brain epochs.
+    /// Unknown jobs and attempts without a retained completed result are distinct
+    /// errors. No payload bytes or inline text are written to logs, and neither
+    /// state nor the artifact store is modified. A missing/mismatched artifact
+    /// stays a read-time error; this method never silently downgrades it to an
+    /// inline or legacy result.
+    pub async fn resolved_job_result(
+        &self,
+        job_id: &str,
+    ) -> Result<ResolvedJobResult, JobResultResolutionError> {
+        let attempt = self.shared.state.lock().await.attempt(job_id).cloned();
+        let Some(attempt) = attempt else {
+            return Err(JobResultResolutionError::UnknownJob {
+                job_id: job_id.to_owned(),
+            });
+        };
+        let Some(record) = attempt.result else {
+            return Err(JobResultResolutionError::ResultNotRetained {
+                job_id: job_id.to_owned(),
+            });
+        };
+        let artifact = match &record.payload {
+            crate::routing::JobResultPayload::InlineJson { .. } => None,
+            crate::routing::JobResultPayload::Artifact { artifact_id, .. } => self
+                .shared
+                .artifacts
+                .lock()
+                .await
+                .stored_artifact(artifact_id)
+                .cloned(),
+        };
+        resolve_retained_job_result(record, artifact.as_ref())
     }
 
     /// FIFO and in-flight snapshot for one worker.
@@ -1776,7 +1822,8 @@ impl Shared {
                 let artifacts = self.artifacts.lock().await;
                 match artifacts.stored_artifact(&reference.artifact_id) {
                     Some(stored) => {
-                        stored.worker_id == ident.worker_id
+                        stored.reference.artifact_id == reference.artifact_id
+                            && stored.worker_id == ident.worker_id
                             && stored.reference.size_bytes == reference.size_bytes
                             && stored.reference.sha256_hex == reference.sha256_hex
                     }

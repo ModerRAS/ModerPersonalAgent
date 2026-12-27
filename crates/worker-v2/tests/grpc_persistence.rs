@@ -18,6 +18,9 @@ use personal_agent_worker_v2::grpc::{
     WorkerGrpcRunner, WorkerGrpcRunnerConfig, WorkerRunExit,
 };
 use personal_agent_worker_v2::heartbeat::HeartbeatConfig;
+use personal_agent_worker_v2::job_result_resolution::{
+    ArtifactUploadProvenance, ResolvedJobResult,
+};
 use personal_agent_worker_v2::pb;
 use personal_agent_worker_v2::routing::{
     AttemptState, BrainState, JobResultPayload, JobSpec, TerminalOutcome, UnknownReason,
@@ -578,6 +581,23 @@ async fn completed_job_and_artifact_survive_server_drop_and_reopen() {
     assert_eq!(live_result.start_token, start.start_token);
     assert_eq!(live_result.terminal_id, "terminal-a");
     assert_eq!(live_result.payload, expected_payload);
+    let expected_upload = ArtifactUploadProvenance {
+        upload_id: "upload-artifact-a".to_owned(),
+        job_id: "job-complete-a".to_owned(),
+        attempt_id: start.attempt_id.clone(),
+        attempt_no: start.attempt_no,
+        fence_epoch: start.fence_epoch,
+    };
+    assert_eq!(
+        brain.handle().resolved_job_result("job-complete-a").await,
+        Ok(ResolvedJobResult::Artifact {
+            record: live_result.clone(),
+            content_type: "application/octet-stream".to_owned(),
+            bytes: data.clone(),
+            upload: expected_upload.clone(),
+        }),
+        "the live Brain must verify and return artifact-backed result bytes"
+    );
 
     drop(tx);
     drop(stream);
@@ -620,7 +640,25 @@ async fn completed_job_and_artifact_survive_server_drop_and_reopen() {
     assert_eq!(recovered_result, live_result);
     assert_eq!(recovered_result.attempt_id, recovered.attempt_id);
     assert_eq!(Some(recovered_result.start_token), recovered.start_token);
-    assert_eq!(recovered.result, Some(recovered_result));
+    assert_eq!(recovered.result, Some(recovered_result.clone()));
+    assert_eq!(
+        reopened.handle().resolved_job_result("job-complete-a").await,
+        Ok(ResolvedJobResult::Artifact {
+            record: recovered_result.clone(),
+            content_type: "application/octet-stream".to_owned(),
+            bytes: data.clone(),
+            upload: expected_upload.clone(),
+        }),
+        "after SQLite reopen the resolved value must match the accepted bytes, not just the reference shape"
+    );
+    let resolved_reopened = reopened
+        .handle()
+        .resolved_job_result("job-complete-a")
+        .await
+        .expect("resolved artifact result after reopen");
+    assert_eq!(resolved_reopened.record(), &recovered_result);
+    assert_eq!(resolved_reopened.artifact_bytes(), Some(data.as_slice()));
+    assert_eq!(resolved_reopened.inline_json(), None);
     let stored = reopened
         .handle()
         .stored_artifact("artifact-a")
@@ -1668,6 +1706,32 @@ async fn artifact_uploaded_before_restart_backs_job_result_after_restart() {
             .expect("artifact after third open")
             .bytes,
         data
+    );
+    let retained_cross_epoch = final_attempt
+        .result
+        .as_ref()
+        .expect("the consuming new-epoch result was retained");
+    assert_eq!(retained_cross_epoch.job_id, "job-art-after-restart");
+    assert_eq!(retained_cross_epoch.attempt_id, start2.attempt_id);
+    assert_eq!(retained_cross_epoch.fence_epoch, second_epoch);
+    assert_eq!(
+        third
+            .handle()
+            .resolved_job_result("job-art-after-restart")
+            .await,
+        Ok(ResolvedJobResult::Artifact {
+            record: retained_cross_epoch.clone(),
+            content_type: "application/octet-stream".to_owned(),
+            bytes: data.clone(),
+            upload: ArtifactUploadProvenance {
+                upload_id: "upload-artifact-e".to_owned(),
+                job_id: "job-art-upload".to_owned(),
+                attempt_id: start.attempt_id.clone(),
+                attempt_no: start.attempt_no,
+                fence_epoch: start.fence_epoch,
+            },
+        }),
+        "a legally reused persisted artifact resolves after another reopen; its upload provenance stays tied to the original superseded attempt, not the consuming new-epoch job"
     );
     third.stop().await;
 }

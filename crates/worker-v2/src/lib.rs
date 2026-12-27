@@ -102,6 +102,7 @@ pub mod pb {
 pub mod artifact_upload;
 pub mod grpc;
 pub mod heartbeat;
+pub mod job_result_resolution;
 pub(crate) mod persistence;
 pub mod process_supervisor;
 pub mod routing;
