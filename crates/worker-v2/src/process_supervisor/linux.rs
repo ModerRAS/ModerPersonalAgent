@@ -84,28 +84,48 @@ fn resolve_working_dir(dir: Option<&Path>) -> Result<Option<PathBuf>, Supervisor
 /// the caller kills and cleans up the whole scope. A root that already exited
 /// (zombie, absent from `cgroup.procs` by kernel design) is verified as
 /// placed by construction and its reaped status is returned.
+///
+/// During exit the kernel removes a task from `cgroup.procs` before it becomes
+/// a waitable zombie, so a single `contains_pid == false` followed by
+/// `try_wait == None` is not proof that the root escaped. A very short-lived
+/// command can hit that window (observed on Ubuntu CI). Recheck for a short,
+/// bounded grace period: either the root appears in its scope, or `waitpid`
+/// returns its real status. Only a root that stays absent and still
+/// non-waitable for the whole grace period is reported as a containment
+/// failure.
 fn verify_root_placement(
     cgroup: &CgroupScope,
     child: &mut Child,
     pid: u32,
 ) -> Result<Option<ExitStatus>, String> {
-    match cgroup.contains_pid(pid) {
-        Ok(true) => Ok(None),
-        Ok(false) => match child.try_wait() {
-            Ok(Some(status)) => Ok(Some(status)),
-            Ok(None) => Err(format!(
-                "Linux cgroup v2 scope {} does not list running root pid {pid} after spawn",
-                cgroup.dir().display()
-            )),
-            Err(error) => Err(format!(
-                "Linux cgroup v2 scope {} does not list root pid {pid} and waitpid failed: {error}",
-                cgroup.dir().display()
-            )),
-        },
-        Err(error) => Err(format!(
-            "could not verify root pid {pid} in Linux cgroup v2 scope {}: {error}",
-            cgroup.dir().display()
-        )),
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match cgroup.contains_pid(pid) {
+            Ok(true) => return Ok(None),
+            Ok(false) => match child.try_wait() {
+                Ok(Some(status)) => return Ok(Some(status)),
+                Ok(None) if Instant::now() < deadline => {}
+                Ok(None) => {
+                    return Err(format!(
+                        "Linux cgroup v2 scope {} does not list running root pid {pid} after spawn or make it waitable within the exit grace period",
+                        cgroup.dir().display()
+                    ))
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Linux cgroup v2 scope {} does not list root pid {pid} and waitpid failed: {error}",
+                        cgroup.dir().display()
+                    ))
+                }
+            },
+            Err(error) => {
+                return Err(format!(
+                    "could not verify root pid {pid} in Linux cgroup v2 scope {}: {error}",
+                    cgroup.dir().display()
+                ))
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

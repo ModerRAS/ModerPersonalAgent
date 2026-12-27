@@ -569,6 +569,54 @@ fn short_lived_natural_exit_is_confirmed_with_exit_code_and_scope_removed() {
 }
 
 #[test]
+fn rapidly_exiting_roots_do_not_race_placement_verification() {
+    let Some(root) = delegated_subroot("fast-exit-placement") else {
+        return;
+    };
+    let Some(mut supervisor) = cgroup_supervisor(root.path(), "fast-exit-placement") else {
+        return;
+    };
+    // Regression for Ubuntu CI: an exiting root leaves cgroup.procs before it
+    // becomes waitable. Repeated very short commands make that window likely;
+    // none of them may be misreported as an uncontained/failed spawn.
+    for iteration in 0..96u64 {
+        let handle = supervisor
+            .spawn(spec(
+                &format!("cgroup-fast-exit-{iteration}"),
+                1_000 + iteration,
+                sh_script("exit 0"),
+            ))
+            .unwrap_or_else(|error| {
+                panic!("fast-exit root iteration {iteration} failed placement: {error}")
+            });
+        let evidence = supervisor
+            .wait_for_exit(&handle, 10_000)
+            .unwrap_or_else(|error| panic!("iteration {iteration}: {error}"))
+            .expect("short root must finish on its own");
+        assert!(
+            evidence.confirmed,
+            "iteration {iteration}: {}",
+            evidence.detail
+        );
+        assert_eq!(evidence.pid, handle.pid);
+        assert_eq!(
+            evidence.exit_code,
+            Some(0),
+            "iteration {iteration}: {}",
+            evidence.detail
+        );
+        assert!(
+            !evidence.detail.contains("ESRCH"),
+            "iteration {iteration}: {}",
+            evidence.detail
+        );
+        supervisor.release(&handle);
+        assert_eq!(supervisor.tracked_process_count(), 0);
+        assert_no_worker_scopes(root.path());
+    }
+}
+
+#[test]
 fn failed_spawn_cleans_up_its_empty_scope_and_leaves_no_directory() {
     let dir = test_dir("spawn-failure");
     let Some(root) = delegated_subroot("spawn-failure") else {
