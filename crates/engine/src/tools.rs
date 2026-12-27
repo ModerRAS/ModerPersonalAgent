@@ -108,17 +108,34 @@ impl ApprovalRequirement {
     }
 }
 
+/// Stable identity of the durable tool effect which is dispatching a call.
+///
+/// The Engine passes this only after the effect was marked `dispatched` and
+/// only for a call that crossed that boundary. A backend may derive a
+/// deterministic external idempotency key (for example a Worker job id) from
+/// [`effect_key`](Self::effect_key), even if the process dies before any tool
+/// result can be written. The key is stable across restart for the same
+/// committed `(run_id, absolute turn, tool_call_id)` and unique across Runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolExecutionContext<'a> {
+    pub run_id: &'a str,
+    pub turn: u32,
+    pub tool_call_id: &'a str,
+    pub effect_key: &'a str,
+}
+
 /// Port used by `RunDriver` to expose and execute tools.
 ///
 /// Tools are pre-authorized by default. A backend that needs a durable
 /// operator decision for a particular invocation overrides
 /// [`ToolBackend::approval_requirement`]; the driver then creates the approval
 /// before any call of that assistant turn is dispatched, parks the Run in
-/// `Waiting/Approval`, and only calls [`ToolBackend::execute`] after the
-/// approval was granted and re-validated against this exact invocation.
+/// `Waiting/Approval`, and only calls [`ToolBackend::execute_for_effect`] after
+/// the approval was granted and re-validated against this exact invocation.
 /// The driver records at most one effect per `(run, turn, tool_call_id)` and
-/// invokes [`ToolBackend::execute`] only after that effect was marked
+/// invokes [`ToolBackend::execute_for_effect`] only after that effect was marked
 /// dispatched, so an interrupted or replayed call is never executed twice.
+/// The default implementation forwards to [`ToolBackend::execute`].
 #[async_trait]
 pub trait ToolBackend: Send + Sync {
     /// Tool schemas offered to the model for the next turn of `run`.
@@ -129,6 +146,22 @@ pub trait ToolBackend: Send + Sync {
     /// observe it where possible, and the driver records the returned outcome
     /// as the authoritative side-effect result even if cancellation raced it.
     async fn execute(&self, call: &ToolInvocation, cancel: &CancelToken) -> ToolExecutionResult;
+
+    /// Execute one call with its stable durable-effect identity.
+    ///
+    /// The default delegates to [`ToolBackend::execute`] unchanged, so existing
+    /// backends keep their behavior. Backends with durable external identities
+    /// (such as Worker jobs) may override this to derive an idempotency key from
+    /// `context.effect_key`; the Engine calls this method only after marking
+    /// the effect dispatched and invokes it at most once for that effect.
+    async fn execute_for_effect(
+        &self,
+        _context: &ToolExecutionContext<'_>,
+        call: &ToolInvocation,
+        cancel: &CancelToken,
+    ) -> ToolExecutionResult {
+        self.execute(call, cancel).await
+    }
 
     /// Return `Ok(Some(requirement))` when this exact invocation requires a
     /// durable approval before dispatch. The default, `Ok(None)`, keeps every

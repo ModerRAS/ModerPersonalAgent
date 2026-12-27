@@ -802,6 +802,13 @@ async fn real_worker_tool_approval_survives_full_restart_and_executes_once() {
     assert!(durable_details["attempt_id"].as_str().is_some());
     assert!(durable_details["terminal_id"].as_str().is_some());
     assert!(!durable_details.to_string().contains("exit_code"));
+    let derived_from_durable_effect =
+        WorkerToolBackend::job_id_for_effect(&tool_effect.idempotency_key)
+            .expect("durable Engine effect key derives a Worker job id");
+    assert_eq!(
+        durable_details["job_id"], derived_from_durable_effect,
+        "the Brain job id is reconstructible from the durable Engine effect alone"
+    );
 
     // A completed persisted Run is inert, even when asked again after restart.
     assert!(resumed_driver
@@ -1309,5 +1316,172 @@ async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
     drop(raw_tx);
     drop(default_backend);
     drop(backend);
+    brain.stop().await;
+}
+
+/// With only a durable Engine tool effect key (before any ToolResult exists),
+/// an operator can already derive the exact Brain job id. This exercises the
+/// real Engine -> ToolBackend context -> WorkerToolBackend -> Brain boundary
+/// while the backend is still inside its bounded wait, then after restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_engine_effect_alone_identifies_the_real_brain_job_before_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let brain = Brain::start("pair-unused-offline-jobs", "worker-unused").await;
+    let worker_id = "worker-offline";
+    let backend = Arc::new(
+        WorkerToolBackend::new(
+            brain.handle.clone(),
+            [WorkerTool::requiring_approval(
+                definition("echo"),
+                worker_id,
+                2_500,
+                "policy-worker-effect-v1",
+            )
+            .without_approval()],
+        )
+        .expect("valid pre-authorized offline Worker tool"),
+    );
+    let engine = Engine::open(EngineOptions::new(dir.path())).await.unwrap();
+    let agent = engine
+        .create_agent("deterministic-job-id-test")
+        .await
+        .unwrap();
+    let thread = engine.create_thread(&agent.id, None).await.unwrap();
+    let submitted = engine
+        .submit_user_message(&thread.id, "enqueue one offline worker job")
+        .await
+        .unwrap();
+    let run_id = submitted.run_id;
+    let thread_id = thread.id;
+    let call_arguments = exit_args(0);
+    let model = Arc::new(FakeModel::new([
+        Script::Calls(vec![ScriptedCall {
+            id: "call-effect-identity".into(),
+            name: "echo".into(),
+            arguments: call_arguments,
+        }]),
+        Script::Text("must never be requested after Unknown".into()),
+    ]));
+    let driver = RunDriver::new(
+        engine.clone(),
+        model.clone(),
+        Some("You are a deterministic Worker effect identity test."),
+        "deterministic-effect-driver",
+    )
+    .with_tools(backend.clone());
+    let drive_thread = thread_id.clone();
+    let drive =
+        tokio::spawn(async move { driver.drive_next(&drive_thread).await.unwrap().unwrap() });
+
+    // Observe the real in-flight boundary before the backend returns any
+    // ToolExecutionResult and before a ToolResult message can exist.
+    let deadline = Instant::now() + WAIT;
+    let (effect_key, derived_job_id) = loop {
+        let effects = engine.effects_for_run(&run_id).await.unwrap();
+        if let Some(effect) = effects
+            .iter()
+            .find(|e| e.kind == EffectKind::Tool && e.status == EffectStatus::Dispatched)
+        {
+            let derived = WorkerToolBackend::job_id_for_effect(&effect.idempotency_key)
+                .expect("dispatched Engine effect has a derivable Brain job id");
+            if let Some(attempt) = brain.handle.attempt(&derived).await {
+                assert_eq!(attempt.state, AttemptState::Queued);
+                assert_eq!(attempt.target_worker_id, worker_id);
+                assert_eq!(attempt.tool_name, "echo");
+                assert!(attempt.terminal.is_none());
+                assert!(brain.handle.job_result(&derived).await.is_none());
+                break (effect.idempotency_key.clone(), derived);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dispatched effect never reached Brain"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        brain.handle.worker_snapshot(worker_id).await.queued_jobs,
+        vec![derived_job_id.clone()],
+        "the queued offline job is identified solely by the durable Engine effect"
+    );
+    let during = engine.read_thread_messages(&thread_id).await.unwrap();
+    assert!(
+        tool_results(&during).is_empty(),
+        "the job id is discoverable before any ToolResult or details are committed"
+    );
+
+    let finished = timeout(WAIT, drive)
+        .await
+        .expect("bounded backend timeout completes the Engine drive")
+        .expect("Engine drive task joined");
+    assert_eq!(finished.run.status, RunStatus::Unknown);
+    assert_eq!(
+        model.call_count(),
+        1,
+        "Unknown is never retried or regressed"
+    );
+    let effects = engine.effects_for_run(&run_id).await.unwrap();
+    let tool_effect = effects.iter().find(|e| e.kind == EffectKind::Tool).unwrap();
+    assert_eq!(tool_effect.status, EffectStatus::Unknown);
+    assert_eq!(tool_effect.idempotency_key, effect_key);
+    assert_eq!(
+        WorkerToolBackend::job_id_for_effect(&tool_effect.idempotency_key).as_deref(),
+        Some(derived_job_id.as_str())
+    );
+    assert_eq!(
+        brain.handle.attempt(&derived_job_id).await.unwrap().state,
+        AttemptState::Queued,
+        "backend timeout does not rewrite the remote nonterminal job"
+    );
+    let after = engine.read_thread_messages(&thread_id).await.unwrap();
+    let error_results = tool_results(&after);
+    assert_eq!(error_results.len(), 1);
+    assert_eq!(error_results[0].0, "call-effect-identity");
+    assert!(error_results[0].1);
+    let timeout_details = match &after[2].content[0] {
+        ContentPart::ToolResult {
+            details: Some(details),
+            is_error: true,
+            ..
+        } => {
+            assert_eq!(details["job_id"], derived_job_id);
+            assert_eq!(details["backend_timeout_ms"], 2_500);
+            details
+        }
+        other => panic!("expected Unknown timeout canonical details, got {other:?}"),
+    };
+    assert_eq!(timeout_details["worker_id"], worker_id);
+
+    // The durable effect alone survives restart and still names the same
+    // nonterminal Brain job; no automatic retry, cancellation or rewrite occurs.
+    drop(engine);
+    let reopened = Engine::open(EngineOptions::new(dir.path())).await.unwrap();
+    assert_eq!(
+        reopened.get_run(&run_id).await.unwrap().status,
+        RunStatus::Unknown
+    );
+    let persisted_effects = reopened.effects_for_run(&run_id).await.unwrap();
+    let persisted_tool = persisted_effects
+        .iter()
+        .find(|e| e.kind == EffectKind::Tool)
+        .unwrap();
+    assert_eq!(persisted_tool.idempotency_key, effect_key);
+    assert_eq!(persisted_tool.status, EffectStatus::Unknown);
+    assert_eq!(
+        WorkerToolBackend::job_id_for_effect(&persisted_tool.idempotency_key).as_deref(),
+        Some(derived_job_id.as_str())
+    );
+    let persisted = reopened.read_thread_messages(&thread_id).await.unwrap();
+    assert_eq!(persisted[2].content[0], after[2].content[0]);
+    let attempt = brain
+        .handle
+        .attempt(&derived_job_id)
+        .await
+        .expect("re-derived id still names the original Brain attempt");
+    assert_eq!(attempt.state, AttemptState::Queued);
+    assert!(attempt.terminal.is_none());
+    assert!(brain.handle.job_result(&derived_job_id).await.is_none());
+    drop(backend);
+    drop(reopened);
     brain.stop().await;
 }

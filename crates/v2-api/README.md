@@ -58,7 +58,7 @@ Lower-level pieces for tests/embedders:
 
 `approval_requirement` returns `ApprovalRequirement::new(policy_version).with_worker(target_worker_id)` for required tools (the existing Engine binds exact run/tool/payload and re-vets after restart); `without_approval` is an explicit opt-out for a fixed trusted schema. This port is not its own authorization gate: `execute` trusts the Engine to have dispatched only after approval. Arguments must be a JSON object and are forwarded as the Worker job's `arguments_json`; the real V2 process runner interprets those as OS command coordinates. There is no fixed command template here, so keep approval required unless that target/schema is trusted. Model arguments cannot change the configured Worker/tool name/timeout/policy.
 
-`execute` allocates a fresh `engine-worker-<uuid>` job id, enqueues it once on the Brain, and polls for an authoritative terminal outcome. It never retries. Inline `Completed` content becomes one `ContentBlock::Text` containing the exact bounded JSON text, with metadata in `details`. For a verified `Artifact`, the default `WorkerArtifactDelivery::MetadataOnly` returns a `Success` text summary and `details.artifact` metadata (id/size/hash/content_type/original upload provenance) with `content_delivered=false` and `artifact_delivery="metadata_only"`; bytes stay out of model content and details and remain retrievable through the Brain job id. `WorkerTool::with_utf8_text_artifacts(max_bytes)` is an explicit per-tool opt-in (it never disables approval): the verified bytes become exactly one `ContentBlock::Text` with `content_delivered=true`, `artifact_delivery="utf8_text"`, and unchanged provenance in `details` when the declared media type is a recognized textual type (`text/*`, `application/json`, `application/*+json`, `application/xml`, `application/*+xml`, or `image/svg+xml`), the bytes are strict UTF-8, and `len <= max_bytes <= MAX_WORKER_TEXT_ARTIFACT_BYTES`. This is an explicit bounded delivery decision, not an assertion that the UTF-8 payload is semantically safe or well-formed JSON/XML. Oversize, non-textual, or invalid UTF-8 artifacts are never truncated or lossily decoded: they return `Success` metadata with `content_delivered=false`, `artifact_delivery="metadata_only_fallback"`, `artifact_delivery_reason` (`exceeds_configured_limit`, `content_type_not_textual`, or `invalid_utf8`), and a summary naming the reason. Binary bytes are never guessed into text. Completed-but-unverifiable results and local timeout expiry become `Unknown`. A running job is asked to cancel cooperatively; `Cancelled` is returned only for a confirmed terminal cancellation. Local malformed/undeclared calls fail and pre-cancelled calls cancel without enqueue. A queued offline job that cannot be cancelled stays nonterminal and reaches conservative `Unknown`, never fabricated cancellation. Backend timeouts call `cancel_job` best-effort but do not wait for confirmation or alter the Brain's terminal state.
+A direct call to `execute` allocates a fresh random `engine-worker-<uuid>` job id. When the real Engine dispatches the tool it calls `ToolBackend::execute_for_effect` with the durable `(run_id, absolute turn, tool_call_id, effect_key)`; the default trait method delegates to `execute` unchanged for other backends, while `WorkerToolBackend` derives `engine-worker-<64 lowercase hex>` as SHA-256 over the domain `personal-agent.worker-tool.effect.v1\0` followed by `effect_key`. `WorkerToolBackend::job_id_for_effect(effect_key)` exposes the same stable mapping (golden tested, empty/whitespace keys rejected), so an operator holding only the persisted Engine effect can derive the Brain job id even if the process died before a ToolResult/details were written. This is read-only correlation guidance: it does not query, cancel, retry, replay, rewrite Unknown, or clean up a remote job. Each execution enqueues its chosen id once on the Brain and polls for an authoritative terminal outcome. It never retries. Inline `Completed` content becomes one `ContentBlock::Text` containing the exact bounded JSON text, with metadata in `details`. For a verified `Artifact`, the default `WorkerArtifactDelivery::MetadataOnly` returns a `Success` text summary and `details.artifact` metadata (id/size/hash/content_type/original upload provenance) with `content_delivered=false` and `artifact_delivery="metadata_only"`; bytes stay out of model content and details and remain retrievable through the Brain job id. `WorkerTool::with_utf8_text_artifacts(max_bytes)` is an explicit per-tool opt-in (it never disables approval): the verified bytes become exactly one `ContentBlock::Text` with `content_delivered=true`, `artifact_delivery="utf8_text"`, and unchanged provenance in `details` when the declared media type is a recognized textual type (`text/*`, `application/json`, `application/*+json`, `application/xml`, `application/*+xml`, or `image/svg+xml`), the bytes are strict UTF-8, and `len <= max_bytes <= MAX_WORKER_TEXT_ARTIFACT_BYTES`. This is an explicit bounded delivery decision, not an assertion that the UTF-8 payload is semantically safe or well-formed JSON/XML. Oversize, non-textual, or invalid UTF-8 artifacts are never truncated or lossily decoded: they return `Success` metadata with `content_delivered=false`, `artifact_delivery="metadata_only_fallback"`, `artifact_delivery_reason` (`exceeds_configured_limit`, `content_type_not_textual`, or `invalid_utf8`), and a summary naming the reason. Binary bytes are never guessed into text. Completed-but-unverifiable results and local timeout expiry become `Unknown`. A running job is asked to cancel cooperatively; `Cancelled` is returned only for a confirmed terminal cancellation. Local malformed/undeclared calls fail and pre-cancelled calls cancel without enqueue. A queued offline job that cannot be cancelled stays nonterminal and reaches conservative `Unknown`, never fabricated cancellation. Backend timeouts call `cancel_job` best-effort but do not wait for confirmation or alter the Brain's terminal state.
 
 ## Routes (JSON + SSE: committed state and ephemeral deltas)
 
@@ -538,17 +538,17 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **68 tests** in the current
-package run: 12 lib unit tests (2 `events` cursor/config + 10 `worker_tools`
-allowlist/approval/error/timeout/extreme-boundary/artifact-delivery pure-mapping
-tests), 27 real-HTTP/SSE tests in `tests/api.rs`, 18 real-HTTP session-auth tests
-in `tests/auth.rs`, 7 pagination tests in `tests/pagination.rs`, and 4 real Brain
-gRPC integration tests in `tests/worker_tools.rs`. The direct-process test uses
-the actual Worker runner and OS processes for inline success (zero exit),
-definitive failure (nonzero exit), and cancellation only after confirmed process
-exit; it also checks the `Arc<dyn ToolBackend>` injection type. Two tests drive
-a real Engine `RunDriver` with a scripted `ModelClient` and the injected
-`WorkerToolBackend`:
+`cargo test --offline -p personal-agent-v2-api` — **71 tests** in the current
+package run: 14 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
+allowlist/approval/error/timeout/extreme-boundary/artifact-delivery/
+deterministic-effect-id pure-mapping tests), 27 real-HTTP/SSE tests in
+`tests/api.rs`, 18 real-HTTP session-auth tests in `tests/auth.rs`, 7 pagination
+tests in `tests/pagination.rs`, and 5 real Brain gRPC integration tests in
+`tests/worker_tools.rs`. The direct-process test uses the actual Worker runner
+and OS processes for inline success (zero exit), definitive failure (nonzero
+exit), and cancellation only after confirmed process exit; it also checks the
+`Arc<dyn ToolBackend>` injection type. Three tests drive a real Engine
+`RunDriver` with a scripted `ModelClient` and the injected `WorkerToolBackend`:
 - `real_worker_tool_approval_survives_full_restart_and_executes_once` parks the
   tool at `WaitKind::Approval`, checks the durable policy/Worker/payload binding,
   and proves zero tool effects and zero Worker jobs before approval. After
@@ -561,6 +561,16 @@ a real Engine `RunDriver` with a scripted `ModelClient` and the injected
 - `denied_real_worker_tool_never_starts_a_job_or_process` denies the durable
   approval, lets the model finish after the error tool result, and checks no
   tool effect and a real Worker report with zero started jobs.
+- `durable_engine_effect_alone_identifies_the_real_brain_job_before_timeout`
+  dispatches a pre-authorized tool to an offline target with a 2.5s bounded
+  backend timeout. While the backend is still waiting and no ToolResult or
+  details exist yet, it reads the Engine's real Dispatched tool effect, derives
+  the job id from that durable key alone, and finds the actual Queued Brain job
+  in `worker_snapshot`. The tool becomes conservative Unknown, the Brain job
+  stays nonterminal without a result, and after dropping/reopening the Engine
+  the persisted effect derives the same job id with no replay. It does not kill
+  a process mid-call; it exercises the durable identity before settlement and
+  after restart.
 
 The fourth test, `real_grpc_verified_text_artifact_delivery_honors_policy_and_budget`,
 starts a real in-memory tonic Brain and uses a low-level protocol-conformant

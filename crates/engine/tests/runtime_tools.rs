@@ -7,7 +7,7 @@ use futures::StreamExt;
 use personal_agent_agent_loop::{
     CancelToken, ModelClient, ModelError, ModelIdentity, ModelRequest, ToolInvocation,
 };
-use personal_agent_engine::tools::{ToolBackend, ToolExecutionResult};
+use personal_agent_engine::tools::{ToolBackend, ToolExecutionContext, ToolExecutionResult};
 use personal_agent_engine::{
     ContentPart, EffectAttempt, EffectKind, EffectStatus, Engine, EngineOptions, EntryStatus,
     MessageRole, Run, RunDriver, RunStatus,
@@ -156,6 +156,7 @@ struct FakeBackend {
     definitions: Vec<ToolDefinition>,
     definitions_calls: AtomicUsize,
     calls: Mutex<Vec<ToolInvocation>>,
+    contexts: Mutex<Vec<(String, u32, String, String)>>,
     replies: Mutex<VecDeque<Reply>>,
 }
 
@@ -165,6 +166,7 @@ impl FakeBackend {
             definitions,
             definitions_calls: AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
+            contexts: Mutex::new(Vec::new()),
             replies: Mutex::new(replies.into_iter().collect()),
         }
     }
@@ -176,6 +178,10 @@ impl FakeBackend {
     fn call_count(&self) -> usize {
         self.calls.lock().unwrap().len()
     }
+
+    fn contexts(&self) -> Vec<(String, u32, String, String)> {
+        self.contexts.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
@@ -183,6 +189,23 @@ impl ToolBackend for FakeBackend {
     async fn definitions(&self, _run: &Run) -> Result<Vec<ToolDefinition>, String> {
         self.definitions_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.definitions.clone())
+    }
+
+    async fn execute_for_effect(
+        &self,
+        context: &ToolExecutionContext<'_>,
+        call: &ToolInvocation,
+        cancel: &CancelToken,
+    ) -> ToolExecutionResult {
+        self.contexts.lock().unwrap().push((
+            context.run_id.to_owned(),
+            context.turn,
+            context.tool_call_id.to_owned(),
+            context.effect_key.to_owned(),
+        ));
+        // Prove the default trait path used by other backends can delegate to
+        // the existing execute implementation without changing its result.
+        self.execute(call, cancel).await
     }
 
     async fn execute(&self, call: &ToolInvocation, cancel: &CancelToken) -> ToolExecutionResult {
@@ -333,6 +356,16 @@ async fn successful_tool_call_persists_result_and_feeds_next_model_turn() {
         serde_json::json!({ "text": "hello tool" })
     );
     assert_eq!(invoked[0].turn, 1);
+    assert_eq!(
+        backend.contexts(),
+        vec![(
+            outcome.run_id.clone(),
+            1,
+            "call-1".into(),
+            format!("tool:{}:1:call-1", outcome.run_id),
+        )],
+        "the dispatched backend receives the persisted Run/turn/call/effect identity once"
+    );
 
     // First model request exposes the definition; the second sees the real
     // persisted tool result as a tool-result message.

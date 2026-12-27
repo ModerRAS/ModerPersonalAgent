@@ -53,7 +53,7 @@ pub mod runtime;
 pub mod thread;
 pub mod tools;
 
-pub use tools::{ApprovalRequirement, ToolBackend, ToolExecutionResult};
+pub use tools::{ApprovalRequirement, ToolBackend, ToolExecutionContext, ToolExecutionResult};
 
 pub use actor::{ActorManager, ThreadActor};
 pub use engine::{payload_hash, sha256_json, Engine, EngineOptions};

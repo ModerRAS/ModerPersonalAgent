@@ -42,7 +42,7 @@ use crate::model::{
 use crate::thread::{
     now_ms, AssistantMetadata, ContentPart, EntryStatus, MessageEntry, MessageRole,
 };
-use crate::tools::{ApprovalRequirement, ToolBackend, ToolExecutionResult};
+use crate::tools::{ApprovalRequirement, ToolBackend, ToolExecutionContext, ToolExecutionResult};
 
 const DEFAULT_LEASE_MS: i64 = 30_000;
 
@@ -843,7 +843,16 @@ async fn execute_and_settle_tool(
         };
     }
     // Only after the effect is durably dispatched: at most one backend call.
-    let executed = AssertUnwindSafe(backend.execute(&call, &cancel))
+    // The stable effect key is available to backends even if this call returns
+    // no result (crash, timeout, Unknown), enabling deterministic external job
+    // identities for later operator reconciliation without replaying the call.
+    let context = ToolExecutionContext {
+        run_id,
+        turn: call.turn,
+        tool_call_id: &call.tool_call_id,
+        effect_key: &key,
+    };
+    let executed = AssertUnwindSafe(backend.execute_for_effect(&context, &call, &cancel))
         .catch_unwind()
         .await;
     let result = match executed {

@@ -22,10 +22,17 @@
 //! failure, or expiry of the caller's timeout is conservative Unknown, never a
 //! retry and never a fabricated cancellation.
 //!
+//! Engine dispatch comes through [`ToolBackend::execute_for_effect`] with the
+//! durable effect key. `job_id_for_effect` derives a stable, domain-separated
+//! `engine-worker-<sha256>` id from that key, so an operator can correlate a
+//! persisted Engine effect with its Brain job even before any ToolResult or
+//! details exist. This read-only derivation never queries, cancels, retries or
+//! cleans up a job; direct calls to `execute` keep fresh random ids.
+//!
 //! Security boundary: this adapter is an execution port, not an authorization
 //! decision point of its own. The Engine calls approval_requirement before
-//! dispatch and only invokes execute for a pre-authorized or durably approved
-//! invocation. These tools should stay approval-required unless the operator
+//! dispatch and only invokes execute_for_effect (whose default forwards to
+//! execute) for a pre-authorized or durably approved invocation. These tools should stay approval-required unless the operator
 //! explicitly trusts the schema and target: arguments are forwarded as the
 //! Worker job's arguments_json, which the real Worker process runner interprets
 //! as OS command coordinates. The backend never adds an executable template or
@@ -37,7 +44,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use personal_agent_agent_loop::{CancelToken, ToolInvocation};
-use personal_agent_engine::{ApprovalRequirement, Run, ToolBackend, ToolExecutionResult};
+use personal_agent_engine::{
+    ApprovalRequirement, Run, ToolBackend, ToolExecutionContext, ToolExecutionResult,
+};
 use personal_agent_pi_ai::{ContentBlock, ToolDefinition};
 use personal_agent_worker_v2::grpc::BrainGrpcHandle;
 use personal_agent_worker_v2::job_result_resolution::{
@@ -47,6 +56,7 @@ use personal_agent_worker_v2::routing::{
     AttemptRecord, JobResultPayload, JobSpec, TerminalOutcome,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -55,6 +65,8 @@ pub const MAX_WORKER_TOOL_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Upper bound for an explicit UTF-8 text artifact delivery budget (1 MiB).
 pub const MAX_WORKER_TEXT_ARTIFACT_BYTES: u64 = 1024 * 1024;
+
+const WORKER_JOB_EFFECT_DOMAIN: &[u8] = b"personal-agent.worker-tool.effect.v1\0";
 
 /// Whether an invocation of a configured Worker tool needs durable approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +253,29 @@ impl WorkerToolBackend {
     /// The immutable declaration for name, if configured.
     pub fn tool(&self, name: &str) -> Option<&WorkerTool> {
         self.tools.get(name)
+    }
+
+    /// Derive the deterministic Brain job id for a durable Engine tool effect.
+    ///
+    /// The Engine calls this backend through
+    /// [`ToolBackend::execute_for_effect`] with the persisted effect key
+    /// (`tool:<run_id>:<turn>:<tool_call_id>`). The SHA-256-derived id exists
+    /// before `enqueue_job` is attempted, so an operator holding the durable
+    /// effect can compute the same id after a crash even when no tool result or
+    /// transcript details were written. It is read-only correlation guidance:
+    /// this method does not query, cancel, retry or enqueue anything.
+    ///
+    /// Returns `None` for an empty/whitespace effect key. Distinct keys produce
+    /// distinct ids with cryptographic collision resistance; callers must not
+    /// reuse an effect key for a different job.
+    pub fn job_id_for_effect(effect_key: &str) -> Option<String> {
+        if effect_key.trim().is_empty() {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(WORKER_JOB_EFFECT_DOMAIN);
+        hasher.update(effect_key.as_bytes());
+        Some(format!("engine-worker-{}", hex::encode(hasher.finalize())))
     }
 
     async fn await_terminal(
@@ -530,6 +565,36 @@ impl ToolBackend for WorkerToolBackend {
     }
 
     async fn execute(&self, call: &ToolInvocation, cancel: &CancelToken) -> ToolExecutionResult {
+        let job_id = format!("engine-worker-{}", Uuid::now_v7());
+        self.execute_with_job_id(call, cancel, job_id).await
+    }
+
+    async fn execute_for_effect(
+        &self,
+        context: &ToolExecutionContext<'_>,
+        call: &ToolInvocation,
+        cancel: &CancelToken,
+    ) -> ToolExecutionResult {
+        let Some(job_id) = Self::job_id_for_effect(context.effect_key) else {
+            return ToolExecutionResult::Failed {
+                message: format!(
+                    "worker tool {:?} has no valid durable effect key; nothing was dispatched",
+                    call.tool_name
+                ),
+                details: Some(json!({"enqueued": false})),
+            };
+        };
+        self.execute_with_job_id(call, cancel, job_id).await
+    }
+}
+
+impl WorkerToolBackend {
+    async fn execute_with_job_id(
+        &self,
+        call: &ToolInvocation,
+        cancel: &CancelToken,
+        job_id: String,
+    ) -> ToolExecutionResult {
         let Some(tool) = self.tools.get(&call.tool_name) else {
             return ToolExecutionResult::Failed {
                 message: format!(
@@ -566,7 +631,6 @@ impl ToolBackend for WorkerToolBackend {
                 };
             }
         };
-        let job_id = format!("engine-worker-{}", Uuid::now_v7());
         let record = match self
             .handle
             .enqueue_job(JobSpec::new(
@@ -1258,6 +1322,102 @@ mod tests {
                 other => panic!("fallback artifact output changed shape: {other:?}"),
             }
             assert!(!details.to_string().contains("SECRET_BODY_MARKER"));
+        }
+    }
+
+    #[test]
+    fn effect_derived_job_ids_are_stable_unique_and_domain_separated() {
+        let key = "tool:run-a:1:call-1";
+        let expected =
+            "engine-worker-5f185b80bff33e5eb8caf39531662df7a6b34bfb3ffd82ad159f68c5abfa15c8";
+        let id = WorkerToolBackend::job_id_for_effect(key).expect("non-empty effect key");
+        assert_eq!(
+            id, expected,
+            "stable golden vector for external reconciliation"
+        );
+        assert_eq!(id.len(), "engine-worker-".len() + 64);
+        assert_eq!(
+            WorkerToolBackend::job_id_for_effect(key).as_deref(),
+            Some(expected)
+        );
+        assert_ne!(
+            WorkerToolBackend::job_id_for_effect("tool:run-a:1:call-2").unwrap(),
+            id
+        );
+        assert_ne!(
+            WorkerToolBackend::job_id_for_effect("tool:run-b:1:call-1").unwrap(),
+            id
+        );
+        assert_ne!(
+            WorkerToolBackend::job_id_for_effect("tool:run-a:2:call-1").unwrap(),
+            id
+        );
+        assert_ne!(WorkerToolBackend::job_id_for_effect(key).unwrap(), key);
+        assert_eq!(WorkerToolBackend::job_id_for_effect(""), None);
+        assert_eq!(WorkerToolBackend::job_id_for_effect("  \t\n"), None);
+    }
+
+    #[tokio::test]
+    async fn execute_for_effect_enqueues_its_derived_id_while_direct_execute_stays_random() {
+        let handle = handle();
+        let backend = WorkerToolBackend::new(
+            handle.clone(),
+            [tool("echo", "worker-offline", 30, "policy")],
+        )
+        .unwrap();
+        let call = invocation("echo", json!({"argv": ["echo", "offline"]}));
+        let effect_key = "tool:run-deterministic:1:call-1";
+        let expected = WorkerToolBackend::job_id_for_effect(effect_key).unwrap();
+        let context = ToolExecutionContext {
+            run_id: "run-deterministic",
+            turn: 1,
+            tool_call_id: "call-1",
+            effect_key,
+        };
+        let invalid = ToolExecutionContext {
+            effect_key: "   ",
+            ..context
+        };
+        match backend
+            .execute_for_effect(&invalid, &call, &CancelToken::new())
+            .await
+        {
+            ToolExecutionResult::Failed { details, .. } => {
+                let details = details.expect("invalid effect key details");
+                assert_eq!(details["enqueued"], false);
+                assert_eq!(handle.attempt(&expected).await, None);
+            }
+            other => panic!("blank effect key must fail locally, got {other:?}"),
+        }
+
+        match backend
+            .execute_for_effect(&context, &call, &CancelToken::new())
+            .await
+        {
+            ToolExecutionResult::Unknown { details, .. } => {
+                let details = details.expect("timeout diagnostics");
+                assert_eq!(details["job_id"], expected);
+                let attempt = handle
+                    .attempt(&expected)
+                    .await
+                    .expect("derived id was the id enqueued on the real Brain handle");
+                assert_eq!(attempt.state, AttemptState::Queued);
+                assert!(attempt.terminal.is_none());
+            }
+            other => panic!("offline derived job should time out Unknown, got {other:?}"),
+        }
+
+        // Existing callers of execute() keep an independent random id; only
+        // Engine dispatch through execute_for_effect binds the durable key.
+        match backend.execute(&call, &CancelToken::new()).await {
+            ToolExecutionResult::Unknown { details, .. } => {
+                let details = details.expect("direct timeout diagnostics");
+                let random_id = details["job_id"].as_str().expect("direct job id");
+                assert!(random_id.starts_with("engine-worker-"));
+                assert_ne!(random_id, expected);
+                assert!(handle.attempt(random_id).await.is_some());
+            }
+            other => panic!("direct offline call should time out Unknown, got {other:?}"),
         }
     }
 }
