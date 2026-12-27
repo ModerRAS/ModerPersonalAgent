@@ -178,6 +178,46 @@ impl ArtifactUploadStore {
         self.finalized.get(artifact_id)
     }
 
+    /// Restore a finalized artifact loaded from the durable store. Used only by
+    /// the durable Brain open path: limits, size and SHA-256 are re-validated
+    /// so a tampered or truncated persisted artifact is rejected, not trusted.
+    pub(crate) fn restore_stored(&mut self, stored: StoredArtifact) -> Result<(), ArtifactError> {
+        let size = stored.bytes.len() as u64;
+        if size > self.limits.max_artifact_bytes {
+            return Err(ArtifactError::ArtifactTooLarge {
+                declared: size,
+                limit: self.limits.max_artifact_bytes,
+            });
+        }
+        if stored.reference.size_bytes != size {
+            return Err(ArtifactError::SizeMismatch {
+                expected: stored.reference.size_bytes,
+                actual: size,
+            });
+        }
+        let actual = hex::encode(Sha256::digest(&stored.bytes));
+        if actual != stored.reference.sha256_hex {
+            return Err(ArtifactError::DigestMismatch {
+                expected: stored.reference.sha256_hex.clone(),
+                actual,
+            });
+        }
+        if self.finalized.contains_key(&stored.reference.artifact_id) {
+            return Err(ArtifactError::DuplicateArtifact(
+                stored.reference.artifact_id.clone(),
+            ));
+        }
+        self.finalized
+            .insert(stored.reference.artifact_id.clone(), stored);
+        Ok(())
+    }
+
+    /// Drop a finalized artifact from memory (durable-store rollback when the
+    /// artifact could not be committed to SQLite).
+    pub(crate) fn remove_stored(&mut self, artifact_id: &str) -> Option<StoredArtifact> {
+        self.finalized.remove(artifact_id)
+    }
+
     /// True when `upload_id` currently has temporary data.
     pub fn is_active(&self, upload_id: &str) -> bool {
         self.active.contains_key(upload_id)

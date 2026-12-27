@@ -58,6 +58,17 @@ enum Script {
         entered: Arc<Notify>,
         release: Arc<Notify>,
     },
+    /// In-flight Provider-like stream controlled by the test through a bounded
+    /// channel. Dropping the sender ends the stream without a terminal event.
+    Live {
+        events: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<AssistantMessageEvent>>>,
+    },
+    /// Fast burst of `chunks` incremental text deltas (`"x"` each) followed by
+    /// a terminal `Done` whose authoritative final text is `final_text`.
+    Burst {
+        chunks: usize,
+        final_text: &'static str,
+    },
 }
 
 struct ScriptedModel {
@@ -188,6 +199,58 @@ impl ModelClient for ScriptedModel {
                     }
                 });
                 Ok(head.chain(tail).boxed())
+            }
+            Script::Live { events } => {
+                // Real-time control: the test pushes real `AssistantMessageEvent`s
+                // (Start, TextStart, TextDelta, ..., Done) with arbitrary gaps.
+                let stream = futures::stream::unfold(events, |events| async move {
+                    let event = events.lock().await.recv().await?;
+                    Some((event, events))
+                });
+                Ok(stream.boxed())
+            }
+            Script::Burst { chunks, final_text } => {
+                let start = base_message(StopReason::Stop);
+                let mut partial_content = ContentBlock::Text {
+                    text: String::new(),
+                };
+                let mut events = vec![
+                    AssistantMessageEvent::Start { partial: start },
+                    AssistantMessageEvent::TextStart {
+                        content_index: 0,
+                        partial: base_message(StopReason::Stop),
+                    },
+                ];
+                for _ in 0..chunks {
+                    if let ContentBlock::Text { text } = &mut partial_content {
+                        text.push('x');
+                    }
+                    let mut partial = base_message(StopReason::Stop);
+                    partial.content.push(partial_content.clone());
+                    events.push(AssistantMessageEvent::TextDelta {
+                        content_index: 0,
+                        delta: "x".into(),
+                        partial,
+                    });
+                }
+                let mut partial = base_message(StopReason::Stop);
+                partial.content.push(ContentBlock::Text {
+                    text: "draft burst text".into(),
+                });
+                events.push(AssistantMessageEvent::TextEnd {
+                    content_index: 0,
+                    content: "draft burst text".into(),
+                    partial,
+                });
+                let mut done = base_message(StopReason::Stop);
+                done.content.push(ContentBlock::Text {
+                    text: final_text.into(),
+                });
+                events.push(AssistantMessageEvent::Done {
+                    reason: DoneReason::Stop,
+                    message: done,
+                });
+                Ok(futures::stream::iter(events).boxed())
             }
         }
     }
@@ -1703,7 +1766,9 @@ async fn ephemeral_listener_serves_real_http_and_shuts_down_gracefully() {
 // Real HTTP / SSE streaming tests
 // ---------------------------------------------------------------------------
 
-use personal_agent_v2_api::events::{EVENT_ERROR, EVENT_MESSAGE, EVENT_RUN};
+use personal_agent_v2_api::events::{
+    EVENT_DELTA, EVENT_DELTA_GAP, EVENT_ERROR, EVENT_MESSAGE, EVENT_RUN,
+};
 
 struct LiveServer {
     addr: SocketAddr,
@@ -3054,5 +3119,618 @@ async fn sse_emits_pending_running_and_failed_run_transitions() {
         .any(|frame| message_text(&frame.json()).contains("gated-release")));
 
     drop(sse);
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Ephemeral in-flight token/delta streaming over the same SSE endpoint
+// ---------------------------------------------------------------------------
+
+/// A controllable Provider-like stream: the test pushes real
+/// `AssistantMessageEvent`s while the Run is in flight.
+fn live_script() -> (Script, tokio::sync::mpsc::Sender<AssistantMessageEvent>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    (
+        Script::Live {
+            events: Arc::new(tokio::sync::Mutex::new(rx)),
+        },
+        tx,
+    )
+}
+
+fn delta_frames(frames: &[SseFrame]) -> Vec<&SseFrame> {
+    frames
+        .iter()
+        .filter(|frame| frame.event.as_deref() == Some(EVENT_DELTA))
+        .collect()
+}
+
+fn delta_gap_frames(frames: &[SseFrame]) -> Vec<&SseFrame> {
+    frames
+        .iter()
+        .filter(|frame| frame.event.as_deref() == Some(EVENT_DELTA_GAP))
+        .collect()
+}
+
+fn has_message(frames: &[SseFrame], role: &str, text: &str) -> bool {
+    message_refs(frames).iter().any(|frame| {
+        let message = frame.json();
+        message["role"] == role && message_text(&message) == text
+    })
+}
+
+fn has_run(frames: &[SseFrame], run_id: &str, status: &str) -> bool {
+    run_refs(frames).iter().any(|frame| {
+        let run = frame.json();
+        run["id"] == run_id && run["status"] == status
+    })
+}
+
+#[tokio::test]
+async fn sse_streams_ephemeral_deltas_before_committed_message_and_never_replays_them() {
+    let (live, tx) = live_script();
+    let app = setup_with_sse(
+        vec![live],
+        None,
+        None,
+        SseConfig::new(Duration::from_millis(10), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-delta-agent", None).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, None).await;
+    let submitted = submit_message(&app.router, &thread_id, "hello delta sse").await;
+    let run_id = submitted["run_id"].as_str().unwrap().to_owned();
+
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let events_url = server.url(&format!("/v2/threads/{thread_id}/events"));
+    // Connected while the model is parked waiting for its first provider event.
+    let mut sse = open_sse(&client, &events_url, None, None).await;
+    let initial = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        has_message(frames, "user", "hello delta sse") && has_run(frames, &run_id, "running")
+    })
+    .await;
+    assert!(delta_frames(&initial).is_empty());
+    assert!(message_refs(&initial)
+        .iter()
+        .all(|frame| frame.json()["role"] != "assistant"));
+    let user_seq = message_refs(&initial)
+        .iter()
+        .find(|frame| frame.json()["role"] == "user")
+        .map(|frame| frame.json()["seq"].as_u64().unwrap())
+        .expect("initial user message frame");
+
+    // Provider opens the stream, starts a text block and emits its first chunk.
+    let partial = base_message(StopReason::Stop);
+    tx.send(AssistantMessageEvent::Start {
+        partial: partial.clone(),
+    })
+    .await
+    .unwrap();
+    tx.send(AssistantMessageEvent::TextStart {
+        content_index: 0,
+        partial: partial.clone(),
+    })
+    .await
+    .unwrap();
+    tx.send(AssistantMessageEvent::TextDelta {
+        content_index: 0,
+        delta: "Hel".into(),
+        partial: partial.clone(),
+    })
+    .await
+    .unwrap();
+    let first = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        delta_frames(frames).len() >= 2
+    })
+    .await;
+    let first_deltas = delta_frames(&first);
+    assert_eq!(first_deltas.len(), 2);
+    for frame in &first_deltas {
+        assert_eq!(frame.event.as_deref(), Some(EVENT_DELTA));
+        assert!(
+            frame.id.is_none(),
+            "ephemeral delta events must not set an SSE id: {frame:?}"
+        );
+    }
+    let start_json = first_deltas[0].json();
+    assert_eq!(start_json["type"], "delta");
+    assert_eq!(start_json["kind"], "text_start");
+    assert_eq!(start_json["run_id"], run_id.as_str());
+    assert_eq!(start_json["thread_id"], thread_id.as_str());
+    assert_eq!(start_json["sequence"], 1);
+    assert_eq!(start_json["content_index"], 0);
+    assert_eq!(start_json["turn"], 1);
+    assert_eq!(start_json["call"], 0);
+    assert!(start_json.get("delta").is_none());
+    let delta_json = first_deltas[1].json();
+    assert_eq!(delta_json["kind"], "text_delta");
+    assert_eq!(delta_json["delta"], "Hel");
+    assert_eq!(delta_json["sequence"], 2);
+    assert!(delta_json.get("content").is_none());
+    // Still streaming: no committed assistant message yet.
+    assert!(message_refs(&first)
+        .iter()
+        .all(|frame| frame.json()["role"] != "assistant"));
+
+    // Remaining chunks, block end and the authoritative terminal message.
+    for chunk in ["lo ", "world"] {
+        tx.send(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: chunk.into(),
+            partial: partial.clone(),
+        })
+        .await
+        .unwrap();
+    }
+    let mut with_end = base_message(StopReason::Stop);
+    with_end.content.push(ContentBlock::Text {
+        text: "Hello world".into(),
+    });
+    tx.send(AssistantMessageEvent::TextEnd {
+        content_index: 0,
+        content: "Hello world".into(),
+        partial: with_end.clone(),
+    })
+    .await
+    .unwrap();
+    tx.send(AssistantMessageEvent::Done {
+        reason: DoneReason::Stop,
+        message: with_end,
+    })
+    .await
+    .unwrap();
+    let tail = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        has_message(frames, "assistant", "Hello world") && has_run(frames, &run_id, "completed")
+    })
+    .await;
+    let tail_deltas = delta_frames(&tail);
+    assert_eq!(
+        tail_deltas
+            .iter()
+            .map(|frame| frame.json()["sequence"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![3, 4, 5]
+    );
+    assert_eq!(tail_deltas[0].json()["kind"], "text_delta");
+    assert_eq!(tail_deltas[0].json()["delta"], "lo ");
+    assert_eq!(tail_deltas[1].json()["kind"], "text_delta");
+    assert_eq!(tail_deltas[1].json()["delta"], "world");
+    assert_eq!(tail_deltas[2].json()["kind"], "text_end");
+    assert_eq!(tail_deltas[2].json()["content"], "Hello world");
+    assert!(tail_deltas[2].json().get("delta").is_none());
+    for frame in &tail_deltas {
+        assert!(frame.id.is_none());
+    }
+    let last_delta_index = tail
+        .iter()
+        .rposition(|frame| frame.event.as_deref() == Some(EVENT_DELTA))
+        .expect("a forwarded delta frame");
+    let assistant_index = tail
+        .iter()
+        .position(|frame| {
+            frame.event.as_deref() == Some(EVENT_MESSAGE) && frame.json()["role"] == "assistant"
+        })
+        .expect("committed assistant message frame");
+    let completed_index = tail
+        .iter()
+        .position(|frame| {
+            frame.event.as_deref() == Some(EVENT_RUN)
+                && frame.json()["id"] == run_id.as_str()
+                && frame.json()["status"] == "completed"
+        })
+        .expect("completed run frame");
+    assert!(
+        last_delta_index < assistant_index,
+        "deltas must be forwarded before the committed assistant message"
+    );
+    assert!(assistant_index < completed_index);
+    let assistant_frames: Vec<&SseFrame> = message_refs(&tail)
+        .into_iter()
+        .filter(|frame| frame.json()["role"] == "assistant")
+        .collect();
+    assert_eq!(assistant_frames.len(), 1);
+    let assistant_frame = assistant_frames[0];
+    let assistant_json = assistant_frame.json();
+    assert_eq!(message_text(&assistant_json), "Hello world");
+    assert_eq!(assistant_json["status"], "complete");
+    let assistant_seq = assistant_json["seq"].as_u64().unwrap();
+    assert_eq!(assistant_seq, user_seq + 1);
+    assert_eq!(
+        assistant_frame.id.as_deref(),
+        Some(assistant_seq.to_string().as_str()),
+        "only committed messages carry the durable SSE id"
+    );
+
+    // Late subscriber: committed history and run snapshot replay, no deltas.
+    let mut late = open_sse(&client, &events_url, None, None).await;
+    let history = collect_until(&mut late, Duration::from_secs(5), |frames| {
+        has_message(frames, "assistant", "Hello world") && has_run(frames, &run_id, "completed")
+    })
+    .await;
+    assert!(
+        history.iter().all(|frame| {
+            let event = frame.event.as_deref();
+            event != Some(EVENT_DELTA) && event != Some(EVENT_DELTA_GAP)
+        }),
+        "a late subscriber must never receive historical deltas: {history:#?}"
+    );
+    let ordered = assert_message_sequence(&message_refs(&history));
+    assert_eq!(ordered.len(), 2);
+    assert_eq!(ordered[0].0, user_seq);
+    assert_eq!(ordered[1].0, assistant_seq);
+    assert_eq!(ordered[1].1["role"], "assistant");
+    assert_eq!(message_text(&ordered[1].1), "Hello world");
+
+    // Browser-style reconnect with Last-Event-ID: only the message after the
+    // cursor plus the run snapshot; still no delta/delta_gap replay.
+    let mut resumed = open_sse(&client, &events_url, None, Some(&user_seq.to_string())).await;
+    let replayed = collect_until(&mut resumed, Duration::from_secs(5), |frames| {
+        has_message(frames, "assistant", "Hello world") && has_run(frames, &run_id, "completed")
+    })
+    .await;
+    assert!(replayed.iter().all(|frame| {
+        let event = frame.event.as_deref();
+        event != Some(EVENT_DELTA) && event != Some(EVENT_DELTA_GAP)
+    }));
+    let replayed_messages = message_refs(&replayed);
+    assert_eq!(replayed_messages.len(), 1);
+    let replayed_json = replayed_messages[0].json();
+    assert_eq!(replayed_json["seq"], assistant_seq);
+    assert_eq!(replayed_json["role"], "assistant");
+    assert_eq!(message_text(&replayed_json), "Hello world");
+    assert_eq!(
+        replayed_messages[0].id.as_deref(),
+        Some(assistant_seq.to_string().as_str())
+    );
+    assert_eq!(
+        app.model.calls(),
+        1,
+        "reconnect must not start another model call"
+    );
+
+    drop(sse);
+    drop(late);
+    drop(resumed);
+    drop(tx);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_slow_and_disconnected_clients_do_not_block_model_completion_or_persistence() {
+    const CHUNKS: usize = 3_000;
+    let (live, live_tx) = live_script();
+    let app = setup_with_sse(
+        vec![
+            Script::Burst {
+                chunks: CHUNKS,
+                final_text: "burst final answer",
+            },
+            live,
+        ],
+        None,
+        None,
+        SseConfig::new(Duration::from_millis(10), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-slow-agent", None).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, None).await;
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let events_url = server.url(&format!("/v2/threads/{thread_id}/events"));
+
+    // Slow client: connect and read headers, then never poll the body while
+    // the model emits far more deltas than the SSE queue and broadcast ring hold.
+    let mut slow = open_sse(&client, &events_url, None, None).await;
+    let submitted = submit_message(&app.router, &thread_id, "slow client").await;
+    let run_id = submitted["run_id"].as_str().unwrap().to_owned();
+    // Durable completion must not wait for the slow SSE consumer.
+    let completed = wait_for_status(&app.router, &run_id, "completed").await;
+    assert_eq!(completed["status"], "completed");
+    let (status, messages) = request(
+        &app.router,
+        Method::GET,
+        &format!("/v2/threads/{thread_id}/messages"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        texts(&messages),
+        vec!["slow client".to_owned(), "burst final answer".to_owned()]
+    );
+    let log = std::fs::read_to_string(app.service.engine().thread_path(&thread_id)).unwrap();
+    assert!(
+        !log.contains("draft burst text"),
+        "staged draft deltas must never reach the durable Thread JSONL"
+    );
+    // Once the slow client resumes reading it still gets the committed truth.
+    let slow_frames = collect_until(&mut slow, Duration::from_secs(10), |frames| {
+        has_message(frames, "assistant", "burst final answer")
+            && has_run(frames, &run_id, "completed")
+    })
+    .await;
+    let slow_deltas = delta_frames(&slow_frames);
+    assert!(slow_deltas.len() <= CHUNKS + 2);
+    for frame in &slow_deltas {
+        assert!(frame.id.is_none(), "ephemeral delta carried an SSE id");
+        assert_eq!(frame.json()["type"], "delta");
+    }
+    for frame in delta_gap_frames(&slow_frames) {
+        assert!(frame.id.is_none(), "delta_gap carried an SSE id");
+        assert_eq!(frame.json()["type"], "delta_gap");
+        assert_eq!(frame.json()["thread_id"], thread_id.as_str());
+    }
+    let slow_assistant: Vec<&SseFrame> = message_refs(&slow_frames)
+        .into_iter()
+        .filter(|frame| frame.json()["role"] == "assistant")
+        .collect();
+    assert_eq!(slow_assistant.len(), 1);
+    assert_eq!(
+        message_text(&slow_assistant[0].json()),
+        "burst final answer"
+    );
+    assert!(slow_assistant[0].id.is_some());
+    drop(slow);
+
+    // Disconnected client: connect, observe the running Run, drop the response
+    // body, then let the provider finish the stream. The Run must still commit.
+    let second = submit_message(&app.router, &thread_id, "disconnect client").await;
+    let run_id_2 = second["run_id"].as_str().unwrap().to_owned();
+    let mut doomed = open_sse(&client, &events_url, None, None).await;
+    let before_drop = collect_until(&mut doomed, Duration::from_secs(5), |frames| {
+        has_message(frames, "user", "disconnect client") && has_run(frames, &run_id_2, "running")
+    })
+    .await;
+    assert!(delta_frames(&before_drop).is_empty());
+    drop(doomed);
+    let partial = base_message(StopReason::Stop);
+    live_tx
+        .send(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        })
+        .await
+        .unwrap();
+    live_tx
+        .send(AssistantMessageEvent::TextStart {
+            content_index: 0,
+            partial: partial.clone(),
+        })
+        .await
+        .unwrap();
+    for chunk in ["DRAFT-DISCONNECTED ", "client"] {
+        live_tx
+            .send(AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: chunk.into(),
+                partial: partial.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    let mut second_end = base_message(StopReason::Stop);
+    second_end.content.push(ContentBlock::Text {
+        text: "second final answer".into(),
+    });
+    live_tx
+        .send(AssistantMessageEvent::TextEnd {
+            content_index: 0,
+            content: "DRAFT-DISCONNECTED client".into(),
+            partial: partial.clone(),
+        })
+        .await
+        .unwrap();
+    live_tx
+        .send(AssistantMessageEvent::Done {
+            reason: DoneReason::Stop,
+            message: second_end,
+        })
+        .await
+        .unwrap();
+    let completed_2 = wait_for_status(&app.router, &run_id_2, "completed").await;
+    assert_eq!(completed_2["status"], "completed");
+    let (status, messages) = request(
+        &app.router,
+        Method::GET,
+        &format!("/v2/threads/{thread_id}/messages"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        texts(&messages),
+        vec![
+            "slow client".to_owned(),
+            "burst final answer".to_owned(),
+            "disconnect client".to_owned(),
+            "second final answer".to_owned(),
+        ]
+    );
+    let log = std::fs::read_to_string(app.service.engine().thread_path(&thread_id)).unwrap();
+    assert!(!log.contains("DRAFT-DISCONNECTED"));
+
+    // A fresh connection after both Runs replays only committed state.
+    let mut late = open_sse(&client, &events_url, None, None).await;
+    let history = collect_until(&mut late, Duration::from_secs(5), |frames| {
+        has_message(frames, "assistant", "second final answer")
+            && has_run(frames, &run_id_2, "completed")
+    })
+    .await;
+    assert!(history.iter().all(|frame| {
+        let event = frame.event.as_deref();
+        event != Some(EVENT_DELTA) && event != Some(EVENT_DELTA_GAP)
+    }));
+    let ordered = assert_message_sequence(&message_refs(&history));
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|(_, message)| message["role"].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            json!("user"),
+            json!("assistant"),
+            json!("user"),
+            json!("assistant")
+        ]
+    );
+    assert_eq!(message_text(&ordered[1].1), "burst final answer");
+    assert_eq!(message_text(&ordered[3].1), "second final answer");
+
+    drop(late);
+    drop(live_tx);
+    wait_for_active_streams(&app.service, 0).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_unauthorized_stays_json_401_while_authorized_stream_receives_deltas() {
+    let (live, tx) = live_script();
+    let app = setup_with_sse(
+        vec![live],
+        None,
+        Some(BEARER),
+        SseConfig::new(Duration::from_millis(10), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-delta-auth-agent", Some(BEARER)).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, Some(BEARER)).await;
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let events_url = server.url(&format!("/v2/threads/{thread_id}/events"));
+    let submitted: Value = client
+        .post(server.url(&format!("/v2/threads/{thread_id}/messages")))
+        .bearer_auth(BEARER)
+        .json(&json!({ "text": "authorized streaming" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = submitted["run_id"].as_str().unwrap().to_owned();
+
+    // The provider stream is live while unauthorized clients try to subscribe.
+    let partial = base_message(StopReason::Stop);
+    tx.send(AssistantMessageEvent::Start {
+        partial: partial.clone(),
+    })
+    .await
+    .unwrap();
+    tx.send(AssistantMessageEvent::TextStart {
+        content_index: 0,
+        partial: partial.clone(),
+    })
+    .await
+    .unwrap();
+    for token in [None, Some("wrong-token")] {
+        let mut request = client.get(&events_url);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = tokio::time::timeout(Duration::from_secs(3), request.send())
+            .await
+            .expect("unauthorized SSE request hung")
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 401);
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            content_type.starts_with("application/json"),
+            "401 must be JSON, not an upgraded stream: {content_type}"
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "unauthorized");
+    }
+    assert_eq!(
+        app.service.active_event_streams(),
+        0,
+        "rejected requests must not open an event stream"
+    );
+
+    // Authorized subscriber connects while the stream is still in flight.
+    let mut sse = open_sse(&client, &events_url, Some(BEARER), None).await;
+    tx.send(AssistantMessageEvent::TextDelta {
+        content_index: 0,
+        delta: "AUTH-LIVE ".into(),
+        partial: partial.clone(),
+    })
+    .await
+    .unwrap();
+    tx.send(AssistantMessageEvent::TextDelta {
+        content_index: 0,
+        delta: "draft".into(),
+        partial: partial.clone(),
+    })
+    .await
+    .unwrap();
+    let mut end = base_message(StopReason::Stop);
+    end.content.push(ContentBlock::Text {
+        text: "authorized final answer".into(),
+    });
+    tx.send(AssistantMessageEvent::TextEnd {
+        content_index: 0,
+        content: "AUTH-LIVE draft".into(),
+        partial: partial.clone(),
+    })
+    .await
+    .unwrap();
+    tx.send(AssistantMessageEvent::Done {
+        reason: DoneReason::Stop,
+        message: end,
+    })
+    .await
+    .unwrap();
+    let frames = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        has_message(frames, "assistant", "authorized final answer")
+            && has_run(frames, &run_id, "completed")
+    })
+    .await;
+    let deltas = delta_frames(&frames);
+    assert_eq!(
+        deltas
+            .iter()
+            .filter(|frame| frame.json()["kind"] == "text_delta")
+            .map(|frame| frame.json()["delta"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["AUTH-LIVE ".to_owned(), "draft".to_owned()]
+    );
+    for frame in &deltas {
+        assert!(frame.id.is_none());
+        assert_eq!(frame.json()["type"], "delta");
+        assert_eq!(frame.json()["run_id"], run_id.as_str());
+        assert_eq!(frame.json()["thread_id"], thread_id.as_str());
+    }
+    let last_delta_index = frames
+        .iter()
+        .rposition(|frame| frame.event.as_deref() == Some(EVENT_DELTA))
+        .unwrap();
+    let assistant_index = frames
+        .iter()
+        .position(|frame| {
+            frame.event.as_deref() == Some(EVENT_MESSAGE) && frame.json()["role"] == "assistant"
+        })
+        .expect("committed assistant frame");
+    assert!(last_delta_index < assistant_index);
+    let committed = frames[assistant_index].json();
+    assert_eq!(message_text(&committed), "authorized final answer");
+    assert!(!frames[assistant_index]
+        .data
+        .as_deref()
+        .unwrap()
+        .contains("AUTH-LIVE"));
+    let log = std::fs::read_to_string(app.service.engine().thread_path(&thread_id)).unwrap();
+    assert!(!log.contains("AUTH-LIVE"));
+    assert_eq!(app.model.calls(), 1);
+
+    drop(sse);
+    drop(tx);
     server.stop().await;
 }

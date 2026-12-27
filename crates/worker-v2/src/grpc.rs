@@ -14,11 +14,36 @@
 //!
 //! ## What this runtime is, and is not
 //!
-//! This is a pragmatic in-memory vertical slice, **not** the production Brain:
+//! This is a pragmatic vertical slice, **not** the production Brain. The
+//! default [`BrainGrpcServer::new`] runtime is in-memory; the optional durable
+//! runtime is [`BrainGrpcServer::open`] / [`BrainGrpcServer::open_durable`]
+//! with [`BrainGrpcConfig::with_state_path`].
 //!
-//! * Everything (routing state, registrations, credentials, pairing codes,
-//!   heartbeat monitors, artifacts) lives in process memory and is lost on
-//!   restart. There is no SQLite, no durable attempt log, no restart recovery.
+//! ## Durable mode (opt-in SQLite)
+//!
+//! * With a state path, routing state (queued `JobSpec`s, FIFO order, attempt
+//!   lifecycle, terminal outcomes), SHA-256 credential/pairing verifiers, the
+//!   consumed-pairing set, the fence epoch, the auto-assigned worker counter
+//!   and finalized artifacts (metadata + exact bytes) live in a SQLite database
+//!   at that path (WAL, `synchronous = FULL`, schema `PRAGMA user_version = 1`).
+//!   Every mutation is committed in one transaction before the in-memory state
+//!   is advanced or any frame is sent; if the commit fails, no frame is sent and
+//!   the live state is unchanged. Plaintext pairing codes and credentials are
+//!   never written to the database.
+//! * Reopening the same path bumps and persists the fence epoch, reloads
+//!   credentials, artifacts and terminal outcomes, and applies conservative
+//!   recovery: only attempts persisted as `Queued` are dispatchable again (they
+//!   are re-keyed to the new epoch and keep their FIFO position). Attempts
+//!   persisted as `Dispatched`, `Accepted`, `StartCommitted` or `Running` may
+//!   have had `JobStart` handed to the transport at crash time, so they are
+//!   restored as terminal `Unknown` with reason `BrainEpochSuperseded` and are
+//!   never auto-dispatched again. Workers are offline until they reconnect with
+//!   a persisted credential. One live Brain server per database file is assumed
+//!   (no cross-process lease).
+//! * Without a state path everything (routing state, registrations, credential
+//!   verifiers, pairing codes, heartbeat monitors, artifacts) lives in process
+//!   memory and is lost on restart. `BrainGrpcServer::new` rejects a config
+//!   carrying a state path instead of silently dropping durability.
 //! * Transport is plaintext `http://` by default (loopback tests use plaintext
 //!   TCP on `127.0.0.1`). TLS is opt-in: [`BrainGrpcConfig::with_tls`] or
 //!   [`BrainGrpcConfig::with_mtls`] on the Brain, and
@@ -31,11 +56,12 @@
 //!   tonic: there is no file loading, rotation, revocation, secret storage or
 //!   production TLS policy here, and an `https://` URL without an explicit CA
 //!   is rejected rather than falling back to system roots.
-//! * Pairing codes are supplied in-memory by the embedder. A consumed code
+//! * Pairing codes are supplied to the embedder-side config. A consumed code
 //!   mints a deterministic, domain-separated SHA-256 credential; this is **not**
-//!   a CSPRNG and the Brain stores the credential in memory as an index key.
-//!   Production needs OS randomness, hashed credentials, expiry/revocation APIs
-//!   and rate limiting.
+//!   a CSPRNG. The Brain indexes credentials only by a domain-separated SHA-256
+//!   verifier (in memory, and in SQLite in durable mode) and compares verifiers
+//!   in constant time; pairing codes are stored as verifiers too. Production
+//!   still needs OS randomness, expiry/revocation APIs and rate limiting.
 //! * The Brain does not run a liveness timer that marks workers offline, does
 //!   not enforce job deadlines or attempt timeouts, and does not retry or
 //!   auto-reconnect workers. The worker runner enforces neither `timeout_ms` nor
@@ -44,8 +70,11 @@
 //!   `ALREADY_CONNECTED`; there is no takeover. There is no client reconnect
 //!   backoff loop (reconnect by calling [`WorkerGrpcRunner::connect`] again).
 //! * Worker-side artifact upload is not implemented. Brain-side artifact frames
-//!   are handled and verified in memory and are bounded by
-//!   [`crate::artifact_upload::ArtifactLimits`].
+//!   are verified and bounded by [`crate::artifact_upload::ArtifactLimits`].
+//!   In durable mode a *finished* artifact is committed before
+//!   `ArtifactUploadComplete` is sent and survives restarts; an upload that was
+//!   still in progress at crash time is volatile and must be retried by the
+//!   Worker (`UNKNOWN_UPLOAD`).
 //! * `JobResult` payloads come from a [`JobResultHandler`] fed with OS process
 //!   exit evidence; stdout/stderr are not captured or uploaded.
 //! * `WorkerGrpcRunner::run` polls the real process with a short async ticker
@@ -53,9 +82,10 @@
 //!   blocks a worker thread while waiting for exit. Exit *confirmation* for
 //!   cancel/shutdown uses the supervisor's bounded blocking API inline.
 //!
-//! Linux cgroup v2, orphan recovery, a job allow-list/tool layer and HTTP/Web/auth
-//! are out of scope. Linux execution uses the existing Unix process-group
-//! fallback.
+//! Linux cgroup v2, orphan recovery, a job allow-list/tool layer, HTTP/Web/auth,
+//! worker-side automatic reconnect/backoff, TLS certificate persistence and
+//! multi-process high availability are out of scope. Linux execution uses the
+//! existing Unix process-group fallback.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -153,6 +183,8 @@ pub enum WorkerGrpcError {
     SendFailed,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("durable state error: {0}")]
+    Persistence(String),
 }
 
 impl From<tonic::Status> for WorkerGrpcError {

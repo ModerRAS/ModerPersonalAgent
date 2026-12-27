@@ -1,8 +1,11 @@
 //! Axum router and JSON handlers for the V2 HTTP API.
 //!
 //! JSON routes are request/response; `GET /v2/threads/{id}/events` is a
-//! committed-state Server-Sent Events stream (see [`crate::events`]). It is
-//! not token-delta streaming and never exposes staging/partial model output.
+//! Server-Sent Events stream of committed state plus ephemeral, in-memory
+//! in-flight model deltas (see [`crate::events`]). `message`/`run` events come
+//! only from committed Engine reads; `delta`/`delta_gap` events have no SSE
+//! `id`, are best effort, are never staged or persisted, and are never
+//! replayed. A committed `message` is the full authoritative assistant text.
 //! A submission returns `202 Accepted` as soon as the user entry and its
 //! pending Run are durable; the detached driver then executes model and tool
 //! turns, and the event stream observes the committed results. Cancellation is

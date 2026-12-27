@@ -8,16 +8,18 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
  > state machines remain pure, deterministic, in-memory and clock-injected. `process_supervisor`
  > spawns and supervises **real** OS processes behind the `ProcessSupervisor` trait (one Windows Job
  > Object per attempt, or a Unix process-group fallback, not cgroup v2). `grpc` now implements the
- > generated `WorkerV2` service (bidi `Attach` + three unary RPCs) and a real Worker runner using
- > the generated client stub: pairing/credential Hello, heartbeat/config ACK, two-phase job
- > handshake, real command execution, result/failure, confirmed cancellation and in-memory artifact
- > frames. Transport is plaintext loopback by default and also supports **optional TLS and mutual
- > TLS** (in-memory PEM identities, rustls certificate + hostname/IP SAN verification, explicit CA
- > roots; see "Optional TLS and mutual TLS" below). All state stays in memory; there is no database,
- > durable queue, CSPRNG credentials, automatic reconnect, job timeout enforcement, worker-side
- > artifact upload, cgroup v2 isolation, restricted job account, orphan recovery after a supervisor
- > crash, certificate rotation/revocation, secret storage, production TLS policy, runnable binaries or
- > production Brain yet. See "gRPC runtime" below.
+> generated `WorkerV2` service (bidi `Attach` + three unary RPCs) and a real Worker runner using
+> the generated client stub: pairing/credential Hello, heartbeat/config ACK, two-phase job
+> handshake, real command execution, result/failure, confirmed cancellation and artifact frames.
+> Transport is plaintext loopback by default and also supports **optional TLS and mutual TLS**
+> (in-memory PEM identities, rustls certificate + hostname/IP SAN verification, explicit CA roots;
+> see "Optional TLS and mutual TLS" below). The default Brain is in memory; passing
+> `BrainGrpcConfig::with_state_path(...)` to `BrainGrpcServer::open` opts into a **durable SQLite
+> database** (WAL, hashed credentials, persisted artifacts, conservative crash recovery; see
+> "Durable SQLite runtime" below). Still absent: CSPRNG credentials, automatic reconnect/backoff,
+> job timeout enforcement, worker-side artifact upload, cgroup v2 isolation, restricted job account,
+> orphan recovery after a supervisor crash, certificate rotation/revocation, secret storage,
+> production TLS policy, runnable binaries or production Brain. See "gRPC runtime" below.
 
 ## Layout
 
@@ -25,7 +27,7 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 | --- | --- |
 | `proto/worker_v2.proto` | Complete V2 wire schema (package `personal_agent.worker.v2`): registration, heartbeat/config ACK, two-phase job handshake, result/failure, cancel, chunked artifacts, error, stream envelopes and the `WorkerV2` service contract. Contains no legacy browser-tool fields. |
 | `build.rs` | `tonic_build` 0.12 generation of Rust messages and **both** client and server stubs into `pb` (`tonic::include_proto!("personal_agent.worker.v2")`). Both stubs are used by `grpc`. |
-| `src/routing.rs` | Brain-side, database-free routing and two-phase start state machine (`BrainState`). |
+| `src/routing.rs` | Brain-side routing and two-phase start state machine (`BrainState`), plus serializable snapshot export/validation and conservative `recover_after_restart` used by the durable runtime. |
 | `src/worker_session.rs` | Worker-side session state machine (`WorkerSession`), `ProcessSupervisor` trait and `InMemorySupervisor` fake. |
 | `src/process_supervisor/mod.rs` | Real `OsProcessSupervisor` (implements `ProcessSupervisor`), `ProcessCommand` + `arguments_json` command decoding, natural-exit observation (`try_wait` / `wait_for_exit`), job accounting (`scope_process_count`), release/drop cleanup policy. |
 | `src/process_supervisor/windows.rs` | Windows backend: Job Object per attempt (`KILL_ON_JOB_CLOSE`, no breakaway flags), `CreateProcessW` suspended → `AssignProcessToJobObject` → `ResumeThread`, `TerminateJobObject` + job-handle wait + accounting confirmation, NUL standard handles with a one-handle inheritance list. |
@@ -33,11 +35,13 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 | `src/heartbeat.rs` | Heartbeat configuration negotiation (`HeartbeatMonitor` on the Brain, `HeartbeatAgent` on the Worker) and ACK-gated offline thresholds. |
 | `src/artifact_upload.rs` | In-memory ordered, bounded, SHA-256-verified chunked artifact upload receiver (`ArtifactUploadStore`). |
 | `src/grpc.rs` | Shared gRPC runtime module (`pub mod grpc`): error type, protocol constants, re-exports of the Brain service, `BrainTlsConfig` and Worker runner; private `tls` helper module. |
-| `src/grpc_brain.rs` | `BrainGrpcServer` / `BrainGrpcHandle` / `BrainGrpcConfig` / `BrainTlsConfig`: real tonic `WorkerV2` service backed by shared `BrainState` + `ArtifactUploadStore` (in-memory session/registration/heartbeat state); plaintext by default, optional TLS and mutual TLS via `with_tls` / `with_mtls` / `with_tls_config`. |
+| `src/grpc_brain.rs` | `BrainGrpcServer` / `BrainGrpcHandle` / `BrainGrpcConfig` / `BrainTlsConfig`: real tonic `WorkerV2` service backed by shared `BrainState` + `ArtifactUploadStore`; `new` is in-memory, `open` / `open_durable` add the optional SQLite store (`with_state_path`); plaintext by default, optional TLS and mutual TLS via `with_tls` / `with_mtls` / `with_tls_config`. |
+| `src/persistence.rs` | Private durable-store implementation behind `BrainGrpcServer::open`: SQLite WAL schema v1, snapshot per committed transition, SHA-256 credential/pairing verifiers, consumed pairing rows, finalized artifact metadata + BLOB content, append-only attempt lifecycle audit, integrity checks on open. |
 | `src/grpc_worker.rs` | `WorkerGrpcRunner` / `WorkerGrpcRunnerConfig` / `JobResultHandler`: generated tonic client + existing `WorkerSession` + real `OsProcessSupervisor`; optional TLS via `with_tls_ca_pem`, `with_tls_domain`, `with_tls_client_identity`. |
 | `src/grpc_tls.rs` | Private TLS helper module: eager PEM/domain validation (`rustls-pemfile`) and tonic `ServerTlsConfig` / `ClientTlsConfig` construction; 2 in-module unit tests. |
 | `tests/handshake_flow.rs` | Brain routing ↔ Worker session flow with the in-memory fake supervisor. |
 | `tests/grpc_e2e.rs` | 9 real plaintext TCP-loopback gRPC end-to-end tests (register, dispatch + real process result, cancel a real process, heartbeat config ACK, artifact frames, malformed/unauthenticated frames, unary RPCs). |
+| `tests/grpc_persistence.rs` | 7 real restart/crash-recovery end-to-end tests over temp SQLite files + loopback gRPC + real marker processes: artifact/result survival, durably queued jobs executing once after reconnect, Running and Start-sent process-kill recovery to Unknown without replay, persisted credential/fence/pairing single-use/auto-id, artifact-backed result after restart, corrupt/foreign schema rejection. Contains one ignored child-process crash fixture driven by the two process-kill tests. |
 | `tests/grpc_tls.rs` | 11 real TLS/mTLS loopback tests with an in-memory `rcgen` PKI: TLS register + echo job, IP SAN without domain override, wrong CA, wrong domain, malformed/missing TLS config (Worker + Brain), mTLS success, mTLS without client certificate, mTLS with untrusted client CA, Debug redaction. |
 | `tests/os_process_supervisor.rs` | Windows real-process integration tests (natural exit, terminate + confirm, job tree kill, env/cwd forwarding, invalid spawn, drop cleanup, session cancel confirmed by a real Job Object). |
 | `tests/os_process_supervisor_linux.rs` | Linux-gated real-process tests for the process-group fallback. Authored but **not executed** on the Windows-only development host. |
@@ -46,8 +50,8 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 to the OS FFI in `src/process_supervisor/{mod,windows,unix}.rs` (every `unsafe` block carries a `SAFETY:`
 comment) plus one `unsafe impl Send` for the private `SendSupervisor` newtype in `src/grpc_worker.rs`
 (see the gRPC section); the protocol state machines remain safe code. Dependencies reuse workspace crates (`prost`,
-`tonic` with its `tls` feature, `tokio` (direct, for the async runtime/net/sync/time), `tokio-stream` (with `sync` + `net` features enabled in this crate), `sha2`, `hex`, `thiserror`, `serde_json`) plus direct dependency `rustls-pemfile = "2"` for eager PEM validation, build-dependency `tonic-build = 0.12`, and dev-dependency `rcgen = "0.13"` for in-memory test certificates; target-specific `windows-sys 0.61.2` (Win32 Foundation/Security/FileSystem/JobObjects/Threading features) and `libc 0.2`.
-No root `Cargo.toml` change was needed and no new package version was added to `Cargo.lock`: `rustls-pemfile 2.2.0` and `rcgen 0.13.2` were already locked (as tonic / app dev-dependency), and cargo only added them to the `personal-agent-worker-v2` dependency list in `Cargo.lock`.
+`tonic` with its `tls` feature, `tokio` (direct, for the async runtime/net/sync/time), `tokio-stream` (with `sync` + `net` features enabled in this crate), `sha2`, `hex`, `thiserror`, `serde`, `serde_json`, `sqlx` 0.8 with `runtime-tokio` + `sqlite` + `migrate` + `macros`) plus direct dependency `rustls-pemfile = "2"` for eager PEM validation, build-dependency `tonic-build = 0.12`, and dev-dependencies `rcgen = "0.13"` for in-memory test certificates and `tempfile` for durable-store tests; target-specific `windows-sys 0.61.2` (Win32 Foundation/Security/FileSystem/JobObjects/Threading features) and `libc 0.2`.
+No root `Cargo.toml` was edited for this crate. Cargo added `serde`, `sqlx` and dev-dependency `tempfile` to the `personal-agent-worker-v2` dependency list in `Cargo.lock`; all were already workspace dependencies and no new package version was introduced.
 
 ## Public API at a glance
 
@@ -329,6 +333,77 @@ let terminal = brain.wait_for_terminal("job-1", Duration::from_secs(20)).await?;
   pending and confirms it only on the Worker's ACK; a re-emitted ACK for the already-confirmed version
   is accepted idempotently (legacy v0 is re-ACKed on every registration). No offline timer is driven.
 
+### Durable SQLite runtime (opt-in)
+
+The default `BrainGrpcServer::new(BrainState, BrainGrpcConfig)` remains purely in memory and the
+existing tests are unchanged. Passing a path opts the same tonic service into a SQLite-backed store:
+
+```rust
+let config = BrainGrpcConfig::new()
+    .with_pairing_code("pair-code", "worker-1")
+    .with_artifact_limits(ArtifactLimits::default())
+    .with_state_path("data/worker-v2/brain.sqlite3");
+let server = BrainGrpcServer::open(config).await?;   // or open_durable(path, config).await?
+let brain = server.handle();
+// ... serve_listener(...), enqueue_job(...), workers connect as usual ...
+```
+
+* `BrainGrpcConfig::with_state_path(path)` (plus a `state_path()` getter) selects durable mode; parent
+  directories are created on open. `BrainGrpcServer::open(config).await` requires the path;
+  `BrainGrpcServer::open_durable(path, config).await` supplies it explicitly. `BrainGrpcServer::new`
+  rejects a path-carrying config with `WorkerGrpcError::InvalidConfig` instead of dropping durability.
+  `WorkerGrpcError::Persistence(String)` reports every storage/schema/corruption error.
+* `enqueue_job` returns `Result<AttemptRecord, WorkerGrpcError>` (`Routing` or `Persistence`); all
+  other handle queries and commands (`attempt`, `worker_snapshot`, `stored_artifact`, `online_workers`,
+  `worker_presence`, `wait_until_online`, `wait_for_state`, `wait_for_terminal`, `fence_epoch`,
+  `cancel_job`) work unchanged and operate on persisted records after a reopen. Workers are offline
+  until they really reconnect.
+* **Schema** (SQLite WAL, `synchronous = FULL`, one pooled connection, `PRAGMA user_version = 1`;
+  implemented in the private `src/persistence.rs`):
+  * `meta` - `fence_epoch`, `next_auto_worker_id`;
+  * `brain_state(id = 1)` - one JSON snapshot per committed mutation: fence epoch, every
+    `AttemptRecord` (job spec, lifecycle state, start token/sent flag, cancel flag, deadline,
+    terminal outcome), worker FIFO queues and in-flight slots;
+  * `credentials` - domain-separated SHA-256 verifier -> owning worker id, never the plaintext
+    credential; authentication hashes the presented credential and compares every verifier in
+    constant time;
+  * `pairings` - domain-separated SHA-256 verifier of the single-use pairing code plus binding and
+    consumed flag/worker/time; a consumed code stays consumed across restarts even if the embedder
+    configures it again;
+  * `artifacts` - finalized artifact id, reference fields, worker/upload/job/attempt ids, fence epoch,
+    content type and exact bytes (BLOB), reloaded on open and re-checked against size + SHA-256;
+  * `attempt_events` - append-only audit trail of persisted attempt lifecycle transitions.
+* **Durable-first ordering.** In durable mode each mutation runs on a detached copy of `BrainState`,
+  is committed in one SQLite transaction, and only then adopted as live state before the matching
+  frame is handed to the transport. That covers enqueue, `Queued -> Dispatched`, accept +
+  `commit_start` + `take_job_start` (before `JobStart` is sent), `JobStarted`, result, failure,
+  confirmed cancellation, `cancel_requested`, disconnect handling (requeue / Unknown) and artifact
+  finalization (before `ArtifactUploadComplete`). A failed transaction leaves memory untouched and
+  sends `Error { code: "PERSISTENCE_FAILED" }` (or returns `WorkerGrpcError::Persistence`) instead
+  of a frame that would claim success.
+* **Recovery cutoff.** Every `open` reads, bumps and commits the persisted fence epoch together with
+  the recovered snapshot (first open of a fresh file: epoch 0 -> 1). Only attempts persisted as
+  `Queued` stay dispatchable: they are re-keyed to the new epoch (`fence_epoch`, `attempt_id`), keep
+  `attempt_no` and their FIFO position, and are dispatched after the same explicit worker reconnects
+  with its persisted credential. Every attempt persisted as `Dispatched`, `Accepted`,
+  `StartCommitted` or `Running` is restored as terminal `Unknown { reason: BrainEpochSuperseded }`:
+  the crash may have happened after `JobStart` was committed/handed to the transport, so the side
+  effect is uncertain and the job is **never auto-dispatched again**. Terminal attempts and artifacts
+  keep their recorded outcome. Old-epoch frames cannot mutate the new state (`STALE_EPOCH` /
+  attempt / routing rejection).
+* **Credentials across restart.** Persisted credential verifiers authenticate the original worker
+  after reopen even when the new config omits that pairing code or credential; a config credential
+  already bound in the database keeps its persisted owner (seeding is insert-if-absent). Pairing a
+  new code for a worker revokes that worker's previous verifiers in the same transaction. The
+  auto-worker id counter is persisted so a later pairing cannot reuse `worker-1`.
+* **Not covered:** in-progress artifact uploads are volatile (the worker retries and gets
+  `UNKNOWN_UPLOAD`), TLS material/pairing expiry/revocation/rate limiting remain as before, there is
+  no cross-process lease or HA (one live Brain per database file is assumed), and `WorkerGrpcRunner`
+  still does **not** auto-reconnect or back off - tests reconnect explicitly with the saved
+  credential. Opening a corrupt file, a foreign/newer `user_version`, a version-1 database missing
+  required tables, a corrupt snapshot or an artifact failing its integrity check returns
+  `WorkerGrpcError::Persistence` without migrating or guessing.
+
 ### Worker
 
 ```rust
@@ -453,9 +528,10 @@ derivation, persistence gaps or any other limitation below.
 * Plaintext `http://` remains the default. TLS/mTLS is available in-memory as described above; there is
   no certificate rotation/revocation, secret store or production TLS policy. No runnable Worker/Brain
   binary in this crate.
-* In-memory only: no SQLite, durable queue/attempt log/terminal results, persisted credentials/artifacts
-  or restart recovery. No pairing-code expiry, revocation API, rate limiting, admin API or liveness
-  offline marking. Heartbeat deadlines are tracked but not enforced.
+* Persistence is an opt-in, single-process SQLite store (see "Durable SQLite runtime" above); there is
+  no HA/cross-process lease, in-progress upload checkpointing or TLS material persistence. No
+  pairing-code expiry, revocation API, rate limiting, admin API or liveness offline marking. Heartbeat
+  deadlines are tracked but not enforced.
 * Pairing mints a deterministic domain-separated SHA-256 credential from pairing code, worker id, fence
   epoch and nonce: **not a CSPRNG**. Production needs OS randomness and hashed-at-rest credentials.
 * No job timeout/deadline enforcement (`timeout_ms`/`deadline_unix_ms` are carried but unused), no
@@ -505,6 +581,53 @@ The binary finished in ~0.3 s on this host. The 2 unit tests in `src/grpc_tls.rs
 wrong-kind PEM and empty/whitespace domain rejection.
 
 
+### Durable restart test evidence (`tests/grpc_persistence.rs`, 7 tests + 1 ignored fixture, Windows)
+
+Run against temporary SQLite files under the exclusive test temp dir with real loopback tonic
+servers, real `WorkerGrpcRunner` processes and harmless marker commands
+(`cmd.exe /D /C echo ...>> marker.txt` with an explicit cwd):
+
+1. `completed_job_and_artifact_survive_server_drop_and_reopen` (a) - a raw worker completes an
+   artifact-backed job; the server stops and the same path is reopened with a config containing no
+   pairing code or credential: epoch 1 -> 2, the terminal `Completed` outcome/attempt id and the
+   stored artifact bytes/reference survive, online workers are empty, and the old credential
+   reconnects (no new credential issued) without receiving any duplicate frame.
+2. `queued_jobs_survive_restart_and_execute_exactly_once_after_reconnect` (b) - a pairing credential
+   is saved and the worker stopped; two marker jobs are enqueued offline (Queued, FIFO on disk);
+   the path is reopened with no old pairing config; both attempts are re-keyed to epoch 2 and stay
+   Queued; the real worker reconnects with the saved credential and executes both once in FIFO
+   order (marker lines `one`, `two`; report `jobs_started == 2`, `jobs_completed == 2`, no extra
+   dispatch).
+3. `running_attempt_recovers_unknown_after_process_kill_and_never_replays` (c) - a raw start reaches
+   Running, then the fixture **child process is killed** (no detach handler runs); reopen finds
+   terminal `Unknown { BrainEpochSuperseded }` with an empty slot/queue; a reconnecting real worker
+   with the persisted credential runs no command (marker still absent after 700 ms); a fresh job
+   then runs exactly once (report `jobs_started == 1`); a stale old-epoch `JobAccepted` receives
+   `ROUTING_REJECTED` and leaves the attempt Unknown.
+4. `start_sent_attempt_recovers_unknown_after_process_kill_and_never_replays` (c) - the same, killed
+   after `JobStart` was handed out but before `JobStarted` (StartCommitted/start_sent persisted).
+5. `credentials_fence_pairing_and_auto_ids_survive_restart` (d) - auto pairing to `worker-1` and a
+   pre-provisioned credential; reopen with the consumed pairing re-supplied plus a new one and no
+   credentials in config: epoch advances; replaying the consumed pairing is rejected
+   UNAUTHENTICATED; the new pairing gets `worker-2` (not a reused id); the old credential and the
+   pre-provisioned one reconnect without reissue; the same credential for a different worker id and
+   a random credential are rejected; scanning all database/WAL files finds no plaintext credential
+   or pairing code.
+6. `artifact_uploaded_before_restart_backs_job_result_after_restart` (e) - an artifact is finalized
+   and persisted before the restart; the old Running attempt becomes Unknown; a new-epoch attempt on
+   the persisted worker completes with a `JobResult` referencing the pre-restart artifact; one more
+   reopen keeps both that Completed outcome and the artifact.
+7. `incompatible_corrupt_and_foreign_schema_are_rejected_cleanly` (f) - `new` rejects a state path,
+   `open` without a path is InvalidConfig; a fresh DB opens at epoch 1 then 2 with Queued survival;
+   a garbage file, `user_version = 99`, a version-1 DB without tables and corrupt snapshot JSON are
+   all rejected as `Persistence` with reasons.
+
+The fixture `crash_fixture_child` is `#[ignore]`d in normal runs and is spawned by the two
+process-kill tests (`--exact crash_fixture_child --ignored`), running the crash setup in a child
+process so `Child::kill` terminates it abruptly at OS level. In-progress artifact uploads are
+intentionally not persisted. The binary finished in ~2 s on this host.
+
+
 ## Tests and verification
 
 ```powershell
@@ -514,6 +637,18 @@ cargo fmt -p personal-agent-worker-v2 -- --check
 cargo test --offline -p personal-agent-worker-v2
 cargo clippy --offline -p personal-agent-worker-v2 --all-targets -- -D warnings
 ```
+
+After adding the optional SQLite durable runtime: **123 test results passed on Windows** (121
+unit/integration tests + 2 doc-tests), with 1 ignored child-process crash fixture. Breakdown: 82 unit
+tests (including 3 new `persistence::tests` for the conservative recovery cutoff, snapshot roundtrip
+and verifier hashing) + 9 `tests/grpc_e2e.rs` + **7 `tests/grpc_persistence.rs`** (+ 1 ignored
+fixture) + 11 `tests/grpc_tls.rs` + 2 `tests/handshake_flow.rs` + 10 `tests/os_process_supervisor.rs`
+(0 Linux-gated tests on this host) + 2 doc-tests. Run offline with
+`CARGO_TARGET_DIR=C:\Users\ModerRAS\AppData\Local\Temp\pa-grpc-persist-target` and
+`TEMP/TMP=C:\Users\ModerRAS\AppData\Local\Temp\pa-grpc-persist-temp`; `cargo fmt -p
+personal-agent-worker-v2 -- --check`, `cargo test --offline -p personal-agent-worker-v2` and
+`cargo clippy --offline -p personal-agent-worker-v2 --all-targets -- -D warnings` are clean. All 111
+pre-existing unit/integration tests and 2 doc-tests still pass.
 
 After adding optional TLS/mTLS: **111 unit/integration tests plus 2 doc-tests passed on Windows**
 (113 test results in total) — 79 unit tests (the 77 below + 2 TLS validation helpers in
@@ -568,9 +703,9 @@ Coverage highlights (in-module `#[cfg(test)]` tests plus the integration tests n
 
 ## Explicitly not implemented (next round)
 
-* Persistence/production auth: pairing code / credential persistence, expiry, revocation, rate limiting,
-  OS-random (CSPRNG) credentials and hashed-at-rest storage. In-memory pairing/credential authentication
-  and the real gRPC server/client (plaintext or TLS/mTLS) are implemented above.
+* Production auth: pairing-code expiry, revocation API, rate limiting and OS-random (CSPRNG)
+  credentials. Pairing-code/credential persistence as SHA-256 verifiers and hashed-at-rest storage are
+  implemented for the opt-in durable Brain (see "Durable SQLite runtime" above).
 * Linux cgroup v2 isolation (`cgroup.kill`, `cgroup.events` `populated=0`), per-job cgroup scopes and
   persistent/system-level cleanup of scopes after a supervisor crash; the Unix path here is only a
   process-group fallback that `setsid`/double-fork can escape. Container PID-namespace/systemd

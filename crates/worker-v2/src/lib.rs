@@ -6,6 +6,10 @@
 //!
 //! * [`pb`] — generated wire types for `proto/worker_v2.proto` (messages and
 //!   gRPC stubs); the [`grpc`] module wires them to a real tonic runtime.
+//! * [`grpc::BrainGrpcServer::open`] — optional durable SQLite-backed Brain
+//!   state (WAL, snapshot per committed transition, hashed credentials and
+//!   pairing verifiers, finalized artifacts) with conservative restart
+//!   recovery; the default in-memory constructors and behavior are unchanged.
 //! * [`routing`] — Brain-side, database-free routing and the two-phase start
 //!   commit state machine.
 //! * [`worker_session`] — Worker-side session state machine with an injectable
@@ -55,6 +59,7 @@ pub mod pb {
 pub mod artifact_upload;
 pub mod grpc;
 pub mod heartbeat;
+pub(crate) mod persistence;
 pub mod process_supervisor;
 pub mod routing;
 pub mod worker_session;

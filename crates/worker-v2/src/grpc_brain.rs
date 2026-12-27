@@ -1,8 +1,16 @@
-//! Brain-side tonic `WorkerV2` service over an in-memory `BrainState` and
+//! Brain-side tonic `WorkerV2` service over a `BrainState` and
 //! `ArtifactUploadStore`.
+//!
+//! [`BrainGrpcServer::new`] keeps everything in memory (the default).
+//! [`BrainGrpcServer::open`] / [`BrainGrpcServer::open_durable`] back the same
+//! runtime with an optional SQLite durable store (see
+//! [`BrainGrpcConfig::with_state_path`]): credentials and pairing codes are
+//! stored as SHA-256 verifiers, routing state is committed before frames are
+//! sent, and reopening the same path performs conservative restart recovery.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -22,6 +30,7 @@ use crate::grpc::{artifact_error_code, unix_ms_now, WorkerGrpcError, WORKER_V2_P
 use crate::heartbeat::{HeartbeatConfig, HeartbeatError, HeartbeatMonitor};
 use crate::pb;
 use crate::pb::worker_v2_server::{WorkerV2, WorkerV2Server};
+use crate::persistence::{constant_time_eq, credential_digest, pairing_code_digest, DurableStore};
 use crate::routing::{
     AttemptRecord, AttemptState, BrainState, JobSpec, RoutingError, WorkerSnapshot,
 };
@@ -76,6 +85,9 @@ pub struct BrainGrpcConfig {
     pairing_codes: HashMap<String, Option<String>>,
     /// long-lived credential -> worker id.
     credentials: HashMap<String, String>,
+    /// Optional SQLite path for the durable runtime. `None` keeps the
+    /// in-memory behavior of [`BrainGrpcServer::new`].
+    state_path: Option<PathBuf>,
     tls: Option<BrainTlsConfig>,
 }
 
@@ -134,6 +146,7 @@ impl Default for BrainGrpcConfig {
             artifact_limits: ArtifactLimits::default(),
             pairing_codes: HashMap::new(),
             credentials: HashMap::new(),
+            state_path: None,
             tls: None,
         }
     }
@@ -205,6 +218,30 @@ impl BrainGrpcConfig {
     ) -> Self {
         self.credentials.insert(credential.into(), worker_id.into());
         self
+    }
+
+    /// Opt into the durable SQLite-backed runtime stored at `path`.
+    ///
+    /// A config carrying a state path is accepted only by
+    /// [`BrainGrpcServer::open`] or [`BrainGrpcServer::open_durable`] (both
+    /// async). [`BrainGrpcServer::new`] rejects it instead of silently dropping
+    /// durability. Pairing codes and credentials stay in the config as
+    /// plaintext inputs; only domain-separated SHA-256 verifiers are written to
+    /// the database. Reopening the same path bumps and persists the fence
+    /// epoch, restores queued work and turns any attempt whose start may have
+    /// been sent into terminal `Unknown` (see
+    /// [`crate::routing::BrainState::recover_after_restart`]).
+    ///
+    /// The parent directory is created on open. One live Brain server per
+    /// database file is assumed; there is no cross-process lease.
+    pub fn with_state_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.state_path = Some(path.into());
+        self
+    }
+
+    /// The configured durable state path, if any.
+    pub fn state_path(&self) -> Option<&Path> {
+        self.state_path.as_deref()
     }
 
     /// Enable TLS with an in-memory server certificate chain and matching
@@ -397,9 +434,12 @@ struct Shared {
     config: BrainGrpcConfig,
     state: Arc<Mutex<BrainState>>,
     artifacts: Arc<Mutex<ArtifactUploadStore>>,
+    /// Present only for the durable runtime opened by `BrainGrpcServer::open`.
+    store: Option<Arc<DurableStore>>,
     /// upload_id -> owning worker_id (set on a successful Begin).
     upload_owners: Mutex<HashMap<String, String>>,
     pairings: Mutex<HashMap<String, PairingEntry>>,
+    /// SHA-256 credential verifier -> worker_id.
     credentials: RwLock<HashMap<String, String>>,
     /// worker_id -> instance_id of the most recent successful registration.
     registered: RwLock<HashMap<String, String>>,
@@ -427,8 +467,17 @@ pub struct BrainGrpcHandle {
 
 impl BrainGrpcServer {
     /// Build the service over `state` (its `fence_epoch` is used for every
-    /// registration and heartbeat) and validate `config`.
+    /// registration and heartbeat) and validate `config`. This constructor is
+    /// purely in-memory: a config carrying [`BrainGrpcConfig::with_state_path`]
+    /// is rejected with [`WorkerGrpcError::InvalidConfig`] so durability is
+    /// never silently dropped. Use [`Self::open`] / [`Self::open_durable`] for
+    /// the SQLite-backed runtime.
     pub fn new(state: BrainState, config: BrainGrpcConfig) -> Result<Self, WorkerGrpcError> {
+        if config.state_path.is_some() {
+            return Err(WorkerGrpcError::InvalidConfig(
+                "BrainGrpcConfig::with_state_path requires the async BrainGrpcServer::open or BrainGrpcServer::open_durable constructor; BrainGrpcServer::new is in-memory only".to_owned(),
+            ));
+        }
         config.validate()?;
         let fence_epoch = state.fence_epoch();
         let artifacts = ArtifactUploadStore::new(config.artifact_limits)?;
@@ -444,18 +493,184 @@ impl BrainGrpcServer {
                 )
             })
             .collect();
+        // Only SHA-256 verifiers are kept, in both the in-memory and durable
+        // modes; the presented credential is hashed during authentication.
+        let credentials = config
+            .credentials
+            .iter()
+            .map(|(credential, worker_id)| (credential_digest(credential), worker_id.clone()))
+            .collect();
         let (shutdown, _) = watch::channel(false);
         let shared = Arc::new(Shared {
             fence_epoch,
-            credentials: RwLock::new(config.credentials.clone()),
+            credentials: RwLock::new(credentials),
             pairings: Mutex::new(pairings),
             state: Arc::new(Mutex::new(state)),
             artifacts: Arc::new(Mutex::new(artifacts)),
+            store: None,
             upload_owners: Mutex::new(HashMap::new()),
             registered: RwLock::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             next_connection_id: AtomicU64::new(0),
             next_auto_worker_id: AtomicU64::new(0),
+            next_credential_nonce: AtomicU64::new(0),
+            shutdown,
+            config,
+        });
+        Ok(Self { shared })
+    }
+
+    /// Open (creating it when absent) the SQLite-backed durable Brain at the
+    /// path configured with [`BrainGrpcConfig::with_state_path`].
+    ///
+    /// This is the constructor for the restart-safe runtime: it creates or
+    /// validates schema version 1 (WAL, synchronous = FULL), advances and
+    /// persists the fence epoch, restores terminal outcomes, queued jobs and
+    /// artifacts, and conservatively turns every attempt that may already have
+    /// had its start sent into terminal `Unknown` (see
+    /// [`crate::routing::BrainState::recover_after_restart`]). Workers are
+    /// offline until they reconnect with a persisted credential. The default
+    /// in-memory constructor [`Self::new`] is unchanged.
+    ///
+    /// Errors: [`WorkerGrpcError::InvalidConfig`] without a state path or with
+    /// invalid config/TLS; [`WorkerGrpcError::Persistence`] for an unreadable,
+    /// corrupt or foreign-version database, an inconsistent snapshot or an
+    /// artifact failing its integrity check; [`WorkerGrpcError::Routing`] if the
+    /// persisted fence epoch is exhausted.
+    pub async fn open(config: BrainGrpcConfig) -> Result<Self, WorkerGrpcError> {
+        config.validate()?;
+        let Some(path) = config.state_path.clone() else {
+            return Err(WorkerGrpcError::InvalidConfig(
+                "BrainGrpcServer::open requires BrainGrpcConfig::with_state_path(...); use BrainGrpcServer::new for the in-memory runtime".to_owned(),
+            ));
+        };
+        Self::open_durable(path, config).await
+    }
+
+    /// Like [`Self::open`], with the SQLite path passed explicitly (it replaces
+    /// any path already in `config`). See [`Self::open`] for durability and
+    /// recovery semantics.
+    pub async fn open_durable(
+        state_path: impl AsRef<Path>,
+        mut config: BrainGrpcConfig,
+    ) -> Result<Self, WorkerGrpcError> {
+        config.state_path = Some(state_path.as_ref().to_path_buf());
+        config.validate()?;
+        let Some(path) = config.state_path.clone() else {
+            return Err(WorkerGrpcError::InvalidConfig(
+                "durable state path must not be empty".to_owned(),
+            ));
+        };
+        let store = Arc::new(
+            DurableStore::open(&path)
+                .await
+                .map_err(WorkerGrpcError::Persistence)?,
+        );
+        let persisted_epoch = store
+            .persisted_fence_epoch()
+            .await
+            .map_err(WorkerGrpcError::Persistence)?;
+        let mut state = match store
+            .load_snapshot()
+            .await
+            .map_err(WorkerGrpcError::Persistence)?
+        {
+            Some(snapshot) => {
+                if snapshot.fence_epoch != persisted_epoch {
+                    return Err(WorkerGrpcError::Persistence(format!(
+                        "durable state meta fence_epoch {persisted_epoch} disagrees with snapshot fence_epoch {}",
+                        snapshot.fence_epoch
+                    )));
+                }
+                BrainState::from_snapshot(snapshot).map_err(WorkerGrpcError::Persistence)?
+            }
+            None => BrainState::new(persisted_epoch),
+        };
+        // Conservative recovery: bump the epoch, keep only persisted Queued
+        // attempts dispatchable (re-keyed to the new epoch), and turn anything
+        // that may have had JobStart sent into terminal Unknown. The epoch bump
+        // and recovered snapshot commit atomically before this server can
+        // accept a connection.
+        let fence_epoch = state.recover_after_restart()?;
+        store
+            .checkpoint_open(&state.export_snapshot())
+            .await
+            .map_err(WorkerGrpcError::Persistence)?;
+
+        let mut artifacts = ArtifactUploadStore::new(config.artifact_limits)?;
+        for stored in store
+            .load_artifacts()
+            .await
+            .map_err(WorkerGrpcError::Persistence)?
+        {
+            artifacts.restore_stored(stored).map_err(|error| {
+                WorkerGrpcError::Persistence(format!(
+                    "persisted artifact rejected on open: {error}"
+                ))
+            })?;
+        }
+
+        // Pairing codes and pre-provisioned credentials enter as plaintext
+        // inputs only; the database and the in-memory indexes keep SHA-256
+        // verifiers.
+        let config_credentials: Vec<(String, String)> = config
+            .credentials
+            .iter()
+            .map(|(credential, worker_id)| (credential_digest(credential), worker_id.clone()))
+            .collect();
+        let config_pairings: Vec<(String, Option<String>)> = config
+            .pairing_codes
+            .iter()
+            .map(|(code, assigned)| (pairing_code_digest(code), assigned.clone()))
+            .collect();
+        store
+            .seed_config(&config_credentials, &config_pairings)
+            .await
+            .map_err(WorkerGrpcError::Persistence)?;
+        let credentials: HashMap<String, String> = store
+            .load_credentials()
+            .await
+            .map_err(WorkerGrpcError::Persistence)?
+            .into_iter()
+            .collect();
+        let persisted_pairings = store
+            .load_pairings()
+            .await
+            .map_err(WorkerGrpcError::Persistence)?;
+        // Only raw pairing codes from the current config whose persisted
+        // verifier is still unconsumed are live; a consumed code stays consumed
+        // across restarts even if the embedder configures it again.
+        let mut pairings = HashMap::new();
+        for code in config.pairing_codes.keys() {
+            let hash = pairing_code_digest(code);
+            if let Some(row) = persisted_pairings.iter().find(|row| row.code_hash == hash) {
+                if !row.consumed {
+                    pairings.insert(
+                        code.clone(),
+                        PairingEntry {
+                            assigned_worker_id: row.assigned_worker_id.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        let next_auto_worker_id = store
+            .load_next_auto_worker_id()
+            .await
+            .map_err(WorkerGrpcError::Persistence)?;
+        let (shutdown, _) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            fence_epoch,
+            credentials: RwLock::new(credentials),
+            pairings: Mutex::new(pairings),
+            state: Arc::new(Mutex::new(state)),
+            artifacts: Arc::new(Mutex::new(artifacts)),
+            store: Some(store),
+            upload_owners: Mutex::new(HashMap::new()),
+            registered: RwLock::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            next_connection_id: AtomicU64::new(0),
+            next_auto_worker_id: AtomicU64::new(next_auto_worker_id),
             next_credential_nonce: AtomicU64::new(0),
             shutdown,
             config,
@@ -544,8 +759,19 @@ impl BrainGrpcHandle {
 
     /// Enqueue a job for an explicit target worker and, if that worker is
     /// connected and idle, immediately send its `JobDispatch`.
-    pub async fn enqueue_job(&self, spec: JobSpec) -> Result<AttemptRecord, RoutingError> {
-        let record = self.shared.state.lock().await.enqueue(spec)?;
+    ///
+    /// On a durable server the `Queued` state is committed to SQLite before
+    /// this returns (and before any `JobDispatch` frame is sent). A routing
+    /// rejection arrives as [`WorkerGrpcError::Routing`]; a storage failure as
+    /// [`WorkerGrpcError::Persistence`], in which case neither memory nor disk
+    /// was advanced.
+    pub async fn enqueue_job(&self, spec: JobSpec) -> Result<AttemptRecord, WorkerGrpcError> {
+        let record = {
+            let mut state = self.shared.state.lock().await;
+            self.shared
+                .commit_state(&mut state, |candidate| candidate.enqueue(spec))
+                .await?
+        };
         self.shared
             .try_dispatch_next(&record.target_worker_id)
             .await;
@@ -559,22 +785,27 @@ impl BrainGrpcHandle {
     pub async fn cancel_job(&self, job_id: &str, reason: &str) -> Result<bool, WorkerGrpcError> {
         let frame = {
             let mut state = self.shared.state.lock().await;
-            let attempt = state.attempt(job_id).cloned().ok_or_else(|| {
-                WorkerGrpcError::Routing(RoutingError::UnknownJob(job_id.to_owned()))
-            })?;
-            if let Some(outcome) = attempt.terminal {
-                return Err(WorkerGrpcError::Routing(RoutingError::AlreadyTerminal {
-                    job_id: attempt.job_id,
-                    outcome,
-                }));
-            }
-            state.request_cancel(
-                &attempt.target_worker_id,
-                job_id,
-                &attempt.attempt_id,
-                attempt.fence_epoch,
-                reason,
-            )?
+            self.shared
+                .commit_state(&mut state, |candidate| {
+                    let attempt = candidate
+                        .attempt(job_id)
+                        .cloned()
+                        .ok_or_else(|| RoutingError::UnknownJob(job_id.to_owned()))?;
+                    if let Some(outcome) = attempt.terminal {
+                        return Err(RoutingError::AlreadyTerminal {
+                            job_id: attempt.job_id,
+                            outcome,
+                        });
+                    }
+                    candidate.request_cancel(
+                        &attempt.target_worker_id,
+                        job_id,
+                        &attempt.attempt_id,
+                        attempt.fence_epoch,
+                        reason,
+                    )
+                })
+                .await?
         };
         let target_worker_id = frame.target_worker_id.clone();
         self.shared
@@ -764,6 +995,51 @@ impl WorkerV2 for BrainGrpcServer {
 }
 
 impl Shared {
+    /// Apply one routing mutation with durable-first ordering.
+    ///
+    /// In-memory mode: mutate the live state directly. Durable mode: apply the
+    /// mutation to a detached candidate state, commit the candidate snapshot to
+    /// SQLite (one transaction, WAL, synchronous = FULL), and only after that
+    /// commit succeeds adopt the candidate as the live state. If the mutation or
+    /// the commit fails, the live state is untouched and the caller must not
+    /// send any frame that depends on the transition.
+    async fn commit_state<T, F>(
+        &self,
+        state: &mut BrainState,
+        mutate: F,
+    ) -> Result<T, WorkerGrpcError>
+    where
+        F: FnOnce(&mut BrainState) -> Result<T, RoutingError>,
+    {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(mutate(state)?);
+        };
+        let mut candidate = BrainState::from_snapshot(state.export_snapshot())
+            .map_err(WorkerGrpcError::Persistence)?;
+        let outcome = mutate(&mut candidate)?;
+        store
+            .save_state(&candidate.export_snapshot())
+            .await
+            .map_err(WorkerGrpcError::Persistence)?;
+        *state = candidate;
+        Ok(outcome)
+    }
+
+    /// Resolve a presented long-lived credential against the stored SHA-256
+    /// verifiers. Every verifier is compared in constant time without an early
+    /// exit; the presented credential itself is never stored.
+    async fn lookup_credential(&self, credential: &str) -> Option<String> {
+        let digest = credential_digest(credential);
+        let credentials = self.credentials.read().await;
+        let mut owner: Option<String> = None;
+        for (stored, worker_id) in credentials.iter() {
+            if constant_time_eq(stored.as_bytes(), digest.as_bytes()) && owner.is_none() {
+                owner = Some(worker_id.clone());
+            }
+        }
+        owner
+    }
+
     fn brain_message(body: pb::brain_message::Body) -> pb::BrainMessage {
         pb::BrainMessage { body: Some(body) }
     }
@@ -858,14 +1134,39 @@ impl Shared {
                 if self.sessions.lock().await.contains_key(&worker_id) {
                     return Err(Rejection::AlreadyConnected(worker_id));
                 }
+                let credential = self.mint_credential(code, &worker_id);
+                let credential_hash = credential_digest(&credential);
+                if let Some(store) = self.store.as_ref() {
+                    // Durable mode: consume the pairing verifier and install the
+                    // new credential verifier in one SQLite transaction BEFORE
+                    // the credential is handed to the Worker or memory changes.
+                    let consumed = store
+                        .consume_pairing(
+                            &pairing_code_digest(code),
+                            &worker_id,
+                            &credential_hash,
+                            self.next_auto_worker_id.load(Ordering::Relaxed),
+                        )
+                        .await
+                        .map_err(|error| {
+                            Rejection::Internal(format!(
+                                "durable pairing state unavailable: {error}"
+                            ))
+                        })?;
+                    if !consumed {
+                        pairings.remove(code);
+                        return Err(Rejection::Unauthenticated(
+                            "pairing code is unknown, expired or already used".to_owned(),
+                        ));
+                    }
+                }
                 // Single-use: only a successful pairing removes the code.
                 pairings.remove(code);
                 drop(pairings);
-                let credential = self.mint_credential(code, &worker_id);
                 {
                     let mut credentials = self.credentials.write().await;
                     credentials.retain(|_, owner| owner != &worker_id);
-                    credentials.insert(credential.clone(), worker_id.clone());
+                    credentials.insert(credential_hash, worker_id.clone());
                 }
                 Ok(AuthOutcome {
                     worker_id,
@@ -879,15 +1180,11 @@ impl Shared {
                         "Hello.credential must be non-empty".to_owned(),
                     ));
                 }
-                let worker_id = self
-                    .credentials
-                    .read()
-                    .await
-                    .get(credential)
-                    .cloned()
-                    .ok_or_else(|| {
-                        Rejection::Unauthenticated("unknown or revoked credential".to_owned())
-                    })?;
+                // Only stored SHA-256 verifiers exist in memory; the presented
+                // credential is hashed and compared in constant time.
+                let worker_id = self.lookup_credential(credential).await.ok_or_else(|| {
+                    Rejection::Unauthenticated("unknown or revoked credential".to_owned())
+                })?;
                 if !hello.worker_id.is_empty() && hello.worker_id != worker_id {
                     return Err(Rejection::Unauthenticated(
                         "credential does not belong to the requested worker_id".to_owned(),
@@ -988,7 +1285,17 @@ impl Shared {
         };
         if removed {
             let mut state = self.state.lock().await;
-            let _ = state.on_worker_disconnect(&identity.worker_id);
+            // Durable-first: the disconnect transition (Unknown after a start
+            // may have been sent, or a fresh Queued attempt) is committed before
+            // it is adopted. If the commit fails, the previous state stays both
+            // in memory and on disk.
+            let _ = self
+                .commit_state(&mut state, |candidate| {
+                    candidate
+                        .on_worker_disconnect(&identity.worker_id)
+                        .map(|_| ())
+                })
+                .await;
         }
     }
 
@@ -1357,19 +1664,24 @@ impl Shared {
                 )
                 .await;
         }
-        // Two-phase start: in memory, accept -> commit_start -> take_job_start.
-        // A durable Brain must persist the committed intent before sending.
+        // Two-phase start: accept -> commit_start -> take_job_start, applied to
+        // the durable candidate copy. On a durable Brain the transaction
+        // commits Accepted -> StartCommitted (start_sent = true, the
+        // conservative direction) BEFORE the JobStart frame is released, so a
+        // crash between commit and send recovers as Unknown, never re-dispatched.
         let outcome = {
             let mut state = self.state.lock().await;
-            state.accept_dispatch(&accepted).and_then(|()| {
-                let committed = state.commit_start(
+            self.commit_state(&mut state, |candidate| {
+                candidate.accept_dispatch(&accepted)?;
+                let committed = candidate.commit_start(
                     &accepted.worker_id,
                     &accepted.job_id,
                     &accepted.attempt_id,
                     accepted.fence_epoch,
                 )?;
-                state.take_job_start(&committed).map(Some)
+                candidate.take_job_start(&committed).map(Some)
             })
+            .await
         };
         match outcome {
             Ok(Some(start)) => {
@@ -1381,8 +1693,13 @@ impl Shared {
             }
             Ok(None) => true,
             Err(error) => {
-                self.send_error(tx, "ROUTING_REJECTED", error.to_string(), self.fence_epoch)
-                    .await
+                self.send_error(
+                    tx,
+                    routing_error_code(&error),
+                    error.to_string(),
+                    self.fence_epoch,
+                )
+                .await
             }
         }
     }
@@ -1403,12 +1720,21 @@ impl Shared {
                 )
                 .await;
         }
-        let outcome = { self.state.lock().await.on_job_started(&started) };
+        let outcome = {
+            let mut state = self.state.lock().await;
+            self.commit_state(&mut state, |candidate| candidate.on_job_started(&started))
+                .await
+        };
         match outcome {
             Ok(()) => true,
             Err(error) => {
-                self.send_error(tx, "ROUTING_REJECTED", error.to_string(), self.fence_epoch)
-                    .await
+                self.send_error(
+                    tx,
+                    routing_error_code(&error),
+                    error.to_string(),
+                    self.fence_epoch,
+                )
+                .await
             }
         }
     }
@@ -1455,15 +1781,24 @@ impl Shared {
                     .await;
             }
         }
-        let outcome = { self.state.lock().await.on_job_result(&result) };
+        let outcome = {
+            let mut state = self.state.lock().await;
+            self.commit_state(&mut state, |candidate| candidate.on_job_result(&result))
+                .await
+        };
         match outcome {
             Ok(()) => {
                 self.try_dispatch_next(&ident.worker_id).await;
                 true
             }
             Err(error) => {
-                self.send_error(tx, "ROUTING_REJECTED", error.to_string(), self.fence_epoch)
-                    .await
+                self.send_error(
+                    tx,
+                    routing_error_code(&error),
+                    error.to_string(),
+                    self.fence_epoch,
+                )
+                .await
             }
         }
     }
@@ -1484,15 +1819,24 @@ impl Shared {
                 )
                 .await;
         }
-        let outcome = { self.state.lock().await.on_job_failed(&failed) };
+        let outcome = {
+            let mut state = self.state.lock().await;
+            self.commit_state(&mut state, |candidate| candidate.on_job_failed(&failed))
+                .await
+        };
         match outcome {
             Ok(()) => {
                 self.try_dispatch_next(&ident.worker_id).await;
                 true
             }
             Err(error) => {
-                self.send_error(tx, "ROUTING_REJECTED", error.to_string(), self.fence_epoch)
-                    .await
+                self.send_error(
+                    tx,
+                    routing_error_code(&error),
+                    error.to_string(),
+                    self.fence_epoch,
+                )
+                .await
             }
         }
     }
@@ -1513,15 +1857,26 @@ impl Shared {
                 )
                 .await;
         }
-        let outcome = { self.state.lock().await.on_job_cancelled(&cancelled) };
+        let outcome = {
+            let mut state = self.state.lock().await;
+            self.commit_state(&mut state, |candidate| {
+                candidate.on_job_cancelled(&cancelled)
+            })
+            .await
+        };
         match outcome {
             Ok(()) => {
                 self.try_dispatch_next(&ident.worker_id).await;
                 true
             }
             Err(error) => {
-                self.send_error(tx, "ROUTING_REJECTED", error.to_string(), self.fence_epoch)
-                    .await
+                self.send_error(
+                    tx,
+                    routing_error_code(&error),
+                    error.to_string(),
+                    self.fence_epoch,
+                )
+                .await
             }
         }
     }
@@ -1692,6 +2047,41 @@ impl Shared {
         self.upload_owners.lock().await.remove(&upload_id);
         match outcome {
             Ok(artifact) => {
+                // Durable mode: the finalized artifact (metadata + bytes) is
+                // committed before ArtifactUploadComplete is sent. On failure the
+                // in-memory artifact is rolled back and the Worker is told the
+                // upload was aborted, so it never treats unpersisted bytes as durable.
+                if let Some(store) = self.store.as_ref() {
+                    let stored = {
+                        self.artifacts
+                            .lock()
+                            .await
+                            .stored_artifact(&artifact.artifact_id)
+                            .cloned()
+                    };
+                    let persisted = match stored {
+                        Some(stored) => store.insert_artifact(&stored).await,
+                        None => Err(
+                            "finalized artifact disappeared before it could be persisted"
+                                .to_owned(),
+                        ),
+                    };
+                    if let Err(error) = persisted {
+                        self.artifacts
+                            .lock()
+                            .await
+                            .remove_stored(&artifact.artifact_id);
+                        return self
+                            .send_artifact_error(
+                                tx,
+                                &upload_id,
+                                "PERSISTENCE_FAILED",
+                                &format!("artifact was not durably stored: {error}"),
+                                true,
+                            )
+                            .await;
+                    }
+                }
                 Self::send_frame(
                     tx,
                     Self::brain_message(pb::brain_message::Body::ArtifactUploadComplete(
@@ -1828,18 +2218,49 @@ impl Shared {
                 .map(|session| session.outbound.clone())
         };
         let Some(outbound) = outbound else { return };
-        let dispatch = self
-            .state
-            .lock()
-            .await
-            .dispatch_next(worker_id, unix_ms_now())
-            .unwrap_or_default();
-        let Some(dispatch) = dispatch else { return };
+        // The Queued -> Dispatched transition (with its deadline) is committed
+        // to SQLite before the JobDispatch frame is handed to the outbound
+        // channel. If that commit fails nothing is sent and the job stays Queued.
+        let dispatch = {
+            let mut state = self.state.lock().await;
+            match self
+                .commit_state(&mut state, |candidate| {
+                    candidate.dispatch_next(worker_id, unix_ms_now())
+                })
+                .await
+            {
+                Ok(Some(dispatch)) => dispatch,
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = self
+                        .send_error(
+                            &outbound,
+                            routing_error_code(&error),
+                            error.to_string(),
+                            self.fence_epoch,
+                        )
+                        .await;
+                    return;
+                }
+            }
+        };
         let frame = Self::brain_message(pb::brain_message::Body::JobDispatch(dispatch));
         if outbound.send(Ok(frame)).await.is_err() {
             let mut state = self.state.lock().await;
-            let _ = state.on_worker_disconnect(worker_id);
+            let _ = self
+                .commit_state(&mut state, |candidate| {
+                    candidate.on_worker_disconnect(worker_id).map(|_| ())
+                })
+                .await;
         }
+    }
+}
+
+/// Error frame code for a failed routing/durable-state mutation.
+fn routing_error_code(error: &WorkerGrpcError) -> &'static str {
+    match error {
+        WorkerGrpcError::Persistence(_) => "PERSISTENCE_FAILED",
+        _ => "ROUTING_REJECTED",
     }
 }
 

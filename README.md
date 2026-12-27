@@ -1,7 +1,7 @@
 # Personal Agent
 
-> **当前状态（2026-12-27，核对基线 `HEAD 0846cfb`）：V2 是目标，尚未实现；仓库中当前可运行的程序是已冻结的 V1。**
-> 现有运行程序是 V1，不是 V2。V1 的共享网络单 Compose、systemd 备用、内置 `local_browser`/浏览器工具、SQLite 内联消息与 FTS5、池化 Worker 都不是 V2 目标。
+> **当前状态（2026-12-27）：V2 尚未完成主链路替换；不设置 `PA_RUNTIME` 时当前可运行的完整程序仍是已冻结的 V1。**
+> V2 已有独立内核库、实验性 `PA_RUNTIME=v2` HTTP 入口与离线运维子命令，但尚无 V1 等价的认证/Web/部署验收，不能把独立库或实验入口当作默认主链路已经切换。V1 的共享网络单 Compose、systemd 备用、内置 `local_browser`/浏览器工具、SQLite 内联消息与 FTS5、池化 Worker 都不是 V2 目标。
 
 | 想知道 | 看 |
 | --- | --- |
@@ -10,7 +10,7 @@
 | 目标依据与新旧决策 | [docs/DECISIONS.md](docs/DECISIONS.md) 的 ADR-038～054 |
 | V2 任务、需求与内核边界 | [specs/personal-agent/tasks.md](specs/personal-agent/tasks.md)、[requirements.md](specs/personal-agent/requirements.md)、[rust-port-contract.md](specs/personal-agent/rust-port-contract.md) |
 
-## V2 目标（尚未实现）
+## V2 目标与当前进度
 
 - **数据与恢复**：Thread 历史改为追加式 JSONL，SQLite 只保留控制面；删除 `messages`/`message_parts`/FTS 与同步触发器；大对象内容寻址外置，SQLite 字段有界；恢复以已提交完整消息为界，外部副作用另记尝试和唯一终态，`unknown` 不自动重发（ADR-038～041、053）。
 - **运行时与模型**：每 Thread 一个 Actor + Mailbox，单写者与持久 Run 驱动；PI 风格 Rust Agent Loop + 协议族 Provider 适配器；审批等待、租约与跨重启恢复由驱动层负责，不把内存 loop 当持久状态机（ADR-046、049～053）。
@@ -19,7 +19,7 @@
 - **工具与审批**：Worker 只提供 `local_fs`、`local_fs_write`、`local_shell`、`local_echo`；**没有 `local_browser`、`browser_bin`、`host_allow` 或浏览器环回豁免**；浏览器由 Agent 通过 shell/文件工具安装并运行，由 JobScope 统一清理，网络限制交给系统/容器策略；审批绑定 `worker_id`、规范化工作目录与参数、payload hash 和策略版本（ADR-048、054）。
 - **部署与 CI**：Brain 与 Worker 部署在不同机器，各自独立镜像与 Compose；GHCR 发布 `linux/amd64`、`linux/arm64`；Worker 镜像不预装 Chromium；Docker 与 systemd（brain、worker）并列为一等部署方式；原生 Linux/Windows Worker；CI 用 buildx/QEMU 实际构建并做启动冒烟（ADR-043）。
 
-以上均为目标，当前主链路没有实现。**已落地但未接线**的只有两个独立库：`personal-agent-pi-ai`（52 个测试）与 `personal-agent-agent-loop`（45 个测试），它们尚未被主程序、`model-gateway`、`agent-runtime`、API 或 Worker 使用。详见 [docs/V2_STATUS.md](docs/V2_STATUS.md)。
+以上均为目标，**当前默认主链路尚未替换，不能把目标当作已验收能力**。仓库已落地 `personal-agent-pi-ai`、`personal-agent-agent-loop`、`personal-agent-engine`、`personal-agent-worker-v2` 与 `personal-agent-v2-api`，并由同一 `personal-agent` 二进制通过实验性 `PA_RUNTIME=v2` 提供真实 HTTP 服务；离线 V2 备份/校验/恢复/GC 命令也已接入主二进制。各项真实测试、接线状态、安全边界与剩余工作（默认切换、V1 等价认证/Web、Worker 自动重连与主程序接入、维护写门禁、cgroup v2 与远端 CI 等）以 [docs/V2_STATUS.md](docs/V2_STATUS.md) 为唯一权威状态页。
 
 ## V1 现状（可运行，已冻结）
 

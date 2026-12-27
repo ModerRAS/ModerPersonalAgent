@@ -27,7 +27,10 @@ pub use maintenance::{
 };
 pub use model::*;
 pub use objects::{ObjectRef, ObjectStore};
-pub use runtime::{DriveOutcome, NoTools, ProviderModelClient, RunDriver};
+pub use runtime::{
+    DeltaKind, DriveOutcome, NoTools, ProviderModelClient, RunDriver, RunStreamEvent,
+    RUN_STREAM_CAPACITY,
+};
 pub use thread::{
     AssistantMetadata, ContentPart, EntryStatus, MessageEntry, MessageRole, RecoveryReport,
     ThreadHeader, ThreadLog, ThreadRecord, THREAD_FORMAT_VERSION,

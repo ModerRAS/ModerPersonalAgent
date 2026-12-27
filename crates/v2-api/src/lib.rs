@@ -14,8 +14,9 @@
 //!   [`V2Service::active_event_streams`] (active SSE source gauge).
 //! - [`router`] / [`router_with_token`] / [`router_with_sse_config`] —
 //!   `axum::Router` with JSON DTOs, a consistent
-//!   `{"error":{"code","message"}}` envelope, and committed-state SSE
-//!   (`SseConfig` sets poll/keepalive intervals; see [`events`]).
+//!   `{"error":{"code","message"}}` envelope, and SSE carrying committed
+//!   state plus ephemeral in-flight model deltas (`SseConfig` sets
+//!   poll/keepalive intervals; see [`events`]).
 //! - [`run_from_env`] / [`serve_from_env`] — public async entry points that read
 //!   `PA_V2_*`, validate bind/auth policy, bind, serve and stop on Ctrl-C.
 //! - [`build_provider`] / [`build_provider_with_env`] — real pi-ai provider
@@ -33,25 +34,35 @@
 //! | POST | `/v2/threads/{id}/messages` | `{text}` -> 202 `{message_id, run_id, message}` (detached run) |
 //! | GET | `/v2/threads/{id}/messages` | MessageListDto |
 //! | GET | `/v2/threads/{id}/runs` | RunListDto |
-//! | GET | `/v2/threads/{id}/events` | SSE (`text/event-stream`): committed `message` and `run` events |
+//! | GET | `/v2/threads/{id}/events` | SSE: committed `message`/`run` events plus ephemeral, non-replayed `delta`/`delta_gap` events |
 //! | GET | `/v2/runs/{id}` | RunDto |
 //! | POST | `/v2/runs/{id}/cancel` | RunDto (durable cancel + live token) |
 //! | GET | `/v2/runs/{id}/approvals` | ApprovalListDto |
 //! | GET | `/v2/approvals/{id}` | ApprovalDto |
 //! | POST | `/v2/approvals/{id}/decide` | `{approve, decided_by}` -> ApprovalDto; actor auto-resumes |
 //!
-//! `GET /v2/threads/{id}/events` is a committed-state Server-Sent Events
-//! stream: `message` events carry committed transcript entries (`id` = durable
-//! message seq) and `run` events carry [`dto::RunDto`] snapshots/deltas
-//! (current runs are re-emitted on every connect). It polls the public Engine
-//! read APIs; it is **not** token-delta streaming and never emits
-//! staging/partial model output. Resume with `?after_seq=N` (takes precedence)
-//! or the standard `Last-Event-ID` header; invalid cursors are 400 JSON.
+//! `GET /v2/threads/{id}/events` is a Server-Sent Events stream with two
+//! classes of events. Durable state is still polled from the public Engine
+//! read APIs: `message` events carry committed transcript entries (`id` =
+//! durable message seq) and `run` events carry [`dto::RunDto`] snapshots/deltas
+//! (current runs are re-emitted on every connect). In addition, `delta` events
+//! forward sanitized in-flight model deltas from the live in-memory
+//! `RunDriver` broadcast hub (`RunDriver::subscribe_stream`): they carry no SSE
+//! `id`, are best effort (dropped under broadcast lag or a full SSE queue), are
+//! never staged, persisted or replayed, and stop when the provider stream
+//! ends. `delta_gap` is an advisory no-`id` notice emitted before a delta whose
+//! per-run `sequence` jumped on that connection. The eventual committed
+//! `message` is the full authoritative text. Resume committed messages with
+//! `?after_seq=N` (takes precedence) or the standard `Last-Event-ID` header;
+//! invalid cursors are 400 JSON. Neither reconnect nor a late subscriber ever
+//! replays deltas; only committed messages after the cursor and the current run
+//! snapshot are replayed.
 //!
-//! Not implemented in this round: token-delta streaming, API-key/session/CSRF
+//! Not implemented in this round: durable or replayable token-delta streaming,
+//! resumable delta cursors, WebSocket transport, API-key/session/CSRF
 //! management, rate limits, per-user authorization, or integration with the V1
 //! auth/session middleware (the only auth here is the optional static bearer
-//! token configured through `PA_V2_API_TOKEN`).
+//! token configured through `PA_V2_API_TOKEN`, unchanged by delta streaming).
 //!
 //! ## Required environment (binary / [`run_from_env`])
 //!

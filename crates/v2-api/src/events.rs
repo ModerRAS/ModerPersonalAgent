@@ -1,11 +1,11 @@
-//! Committed-state Server-Sent Events for a Thread.
+//! Committed-state plus ephemeral-delta Server-Sent Events for a Thread.
 //!
 //! `GET /v2/threads/{thread_id}/events` upgrades to `text/event-stream` after
 //! the same bearer-token check as every `/v2/*` route and a durable existence
 //! check (unknown/invalid thread IDs are an ordinary JSON 404, and missing or
 //! bad auth is a JSON 401, both *before* the stream upgrade).
 //!
-//! The stream reflects only state already committed to the V2 [`Engine`]:
+//! Durable state comes only from what is already committed to the V2 [`Engine`]:
 //!
 //! - `event: message` — one committed transcript entry per event, JSON shaped
 //!   exactly like an entry in `GET /v2/threads/{id}/messages`. SSE `id:` is the
@@ -18,6 +18,25 @@
 //!   which is the run snapshot: reconnecting always resyncs run state even
 //!   though resume cursors are message-seq based. `run` events carry no SSE
 //!   `id:`.
+//! - `event: delta` — **ephemeral, best-effort, in-memory** model output
+//!   while a Provider stream is still in flight. Data is the engine
+//!   `RunStreamEvent` JSON: `type` (`delta`), `run_id`, `thread_id`,
+//!   `sequence` (1-based per Run), `kind` (`text_start`, `text_delta`,
+//!   `text_end`, `thinking_start`, `thinking_delta`, `thinking_end`,
+//!   `tool_call_start`, `tool_call_delta`, `tool_call_end`), `content_index`
+//!   and, when applicable, `delta` (incremental chunk), `content` (full block
+//!   text on `*_end`), `tool_call_id`, `tool_name`, `arguments` (full JSON
+//!   argument string on `tool_call_end`), `turn` (Run-wide 1-based assistant
+//!   turn) and `call` (Run-wide 0-based model attempt index matching the
+//!   `{run_id}:call:{n}` effect key). `delta` events carry **no SSE `id:`**
+//!   and are published only when a consumer happens to be attached; they
+//!   are never staged, persisted or replayed after reconnect.
+//! - `event: delta_gap` — best-effort advisory, no SSE `id:`:
+//!   `{"type":"delta_gap","thread_id":...,"run_id":...,"expected_sequence":N,
+//!   "received_sequence":M,"missed":K}`. Emitted immediately before a
+//!   `delta` whose per-Run `sequence` jumped on a connection that already
+//!   saw an earlier delta for that Run. The first delta seen for a Run only
+//!   sets a baseline (joining mid-Run is not a gap).
 //! - `event: error` — best-effort JSON `{"error":{"code":"stream_error",
 //!   "message":"..."}}` emitted immediately before closing the stream if an
 //!   Engine read fails mid-stream. The stream never spins or stalls silently
@@ -30,16 +49,34 @@
 //! cursor is HTTP 400 with `{"error":{"code":"invalid_cursor",...}}` before
 //! the upgrade. Because only `message` events set an SSE id, a browser
 //! `EventSource` automatically sends the last seen message seq as
-//! `Last-Event-ID` on reconnect.
+//! `Last-Event-ID` on reconnect. Reconnect replays committed `message`
+//! events after that cursor and the full current `run` snapshot; it never
+//! replays `delta` or `delta_gap` events. A client that connects after a
+//! model has already streamed some text only receives deltas emitted after
+//! it subscribed, followed by the eventual committed `message` with the
+//! complete assistant text.
 //!
-//! This is **not** token-delta streaming: staging/partial model output is never
-//! read or forwarded. Messages produced asynchronously by the detached actor
-//! driver (model calls, tool results, approval waits, auto-resume) appear on an
+//! **Ephemerality and limits.** Deltas are forwarded from the live in-memory
+//! `RunDriver` broadcast hub; staging/partial model output is never read from
+//! or written to durable storage. They are best-effort only: with no
+//! subscriber they are not even allocated, a lagging broadcast receiver or a
+//! full SSE queue drops them (surfacing as a sequence jump / `delta_gap`), and
+//! they stop when the Run's provider stream ends. The eventual committed
+//! `message` and terminal `run` remain the only source of truth, so a lost
+//! delta never loses text. Authentication and route validation are unchanged
+//! (the same bearer-token check and durable thread existence check happen
+//! before the upgrade; there is no token-level authorization).
+//!
+//! Committed messages produced asynchronously by the detached actor driver
+//! (model calls, tool results, approval waits, auto-resume) appear on an
 //! already-open stream without another HTTP request. Each stream owns one
 //! background producer task that polls the public Engine read APIs at
-//! [`SseConfig::poll_interval`] and sends through a bounded channel (64 slots),
-//! so a slow client applies backpressure instead of growing memory. Dropping
-//! the response body closes the channel and ends the producer promptly
+//! [`SseConfig::poll_interval`] and sends committed events through a bounded
+//! channel (64 slots) with backpressure, while ephemeral deltas are enqueued
+//! with non-blocking `try_send` and dropped when the queue is full. A slow
+//! HTTP client therefore never stalls the runtime or displaces committed
+//! events and cannot grow memory without bound. Dropping the response body
+//! closes the channel and ends the producer promptly
 //! (`V2Service::active_event_streams` returns to zero). An idle stream receives
 //! an SSE comment heartbeat (`: keep-alive`) every
 //! [`SseConfig::keepalive_interval`].
@@ -55,10 +92,10 @@ use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
-use personal_agent_engine::Engine;
+use personal_agent_engine::{Engine, RunDriver, RunStreamEvent};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::dto::RunDto;
 use crate::error::ApiError;
@@ -71,6 +108,16 @@ pub const EVENT_MESSAGE: &str = "message";
 pub const EVENT_RUN: &str = "run";
 /// Name of the terminal SSE event emitted when an Engine read fails.
 pub const EVENT_ERROR: &str = "error";
+/// Name of the ephemeral SSE event carrying one in-flight model delta.
+///
+/// `delta` events are memory-only, best-effort and carry no SSE `id:`; they
+/// are never replayed after a reconnect and never replace committed
+/// `message` / `run` events as durable truth.
+pub const EVENT_DELTA: &str = "delta";
+/// Name of the ephemeral advisory event emitted before a delta whose
+/// per-Run `sequence` jumped (broadcast lag or a full SSE queue dropped the
+/// deltas in between). It carries no SSE `id:` and is itself best-effort.
+pub const EVENT_DELTA_GAP: &str = "delta_gap";
 /// Keepalive comment text (emitted as `: keep-alive`).
 pub const KEEPALIVE_COMMENT: &str = "keep-alive";
 /// Bounded per-stream queue between the producer task and the HTTP body.
@@ -188,7 +235,8 @@ fn resolve_cursor(
     }
 }
 
-/// `GET /v2/threads/{thread_id}/events` — committed-state SSE stream.
+/// `GET /v2/threads/{thread_id}/events` — SSE stream of committed state plus
+/// ephemeral, best-effort in-flight model deltas.
 ///
 /// Validation order: cursor first (`invalid_cursor` 400), then durable thread
 /// existence (engine `NotFound` -> JSON 404). Only after both succeed is the
@@ -207,13 +255,25 @@ pub(crate) async fn stream_thread_events(
     // Existing only: unknown or malformed thread IDs are a plain JSON 404
     // before the response upgrades to an event stream.
     service.engine().get_thread(&thread_id).await?;
+    // Subscribe once per connection, before the upgrade. The broadcast hub has
+    // no replay: only deltas published after this call reach this stream.
+    let deltas = service.manager().driver().map(RunDriver::subscribe_stream);
 
     let (tx, rx) = mpsc::channel::<Event>(EVENT_CHANNEL_CAPACITY);
     let guard = EventStreamGuard::new(service.event_stream_counter());
     let engine = service.engine().clone();
     let producer_config = config;
     tokio::spawn(async move {
-        run_producer(engine, thread_id, cursor, tx, guard, producer_config).await;
+        run_producer(
+            engine,
+            thread_id,
+            cursor,
+            tx,
+            guard,
+            producer_config,
+            deltas,
+        )
+        .await;
     });
 
     let events = stream::unfold(rx, |mut rx| async move {
@@ -232,7 +292,8 @@ pub(crate) async fn stream_thread_events(
 }
 
 /// Background producer: poll committed state, enqueue SSE events on a bounded
-/// channel, sleep until the next poll, and exit when the client disconnects
+/// channel, forward ephemeral deltas from the in-memory broadcast hub between
+/// polls, sleep until the next poll, and exit when the client disconnects
 /// (`tx.closed()` during sleep, or a failed `send`) or an Engine read fails.
 async fn run_producer(
     engine: Engine,
@@ -241,12 +302,35 @@ async fn run_producer(
     tx: mpsc::Sender<Event>,
     _guard: EventStreamGuard,
     config: SseConfig,
+    mut deltas: Option<broadcast::Receiver<RunStreamEvent>>,
 ) {
     let poll_interval = config.poll_interval.max(Duration::from_millis(1));
     let mut seen_runs: HashMap<String, RunDto> = HashMap::new();
-    loop {
+    let mut forwarder = DeltaForwarder::new(thread_id.clone());
+    'stream: loop {
         if tx.is_closed() {
             break;
+        }
+        // Drain ephemeral deltas that arrived since the last committed poll
+        // before polling, so a committed `message` never overtakes deltas the
+        // provider already emitted for that message.
+        if let Some(receiver) = deltas.as_mut() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(delta) => {
+                        if !forward_delta(&tx, &mut forwarder, delta) {
+                            break 'stream;
+                        }
+                    }
+                    // Broadcast lag surfaces as a sequence jump on the next
+                    // delta of this thread/Run; other Runs are filtered out.
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(
+                        broadcast::error::TryRecvError::Empty
+                        | broadcast::error::TryRecvError::Closed,
+                    ) => break,
+                }
+            }
         }
         match poll_once(&engine, &thread_id, &mut cursor, &mut seen_runs).await {
             Ok(events) => {
@@ -258,7 +342,7 @@ async fn run_producer(
                     }
                 }
                 if closed {
-                    break;
+                    break 'stream;
                 }
             }
             Err(message) => {
@@ -275,14 +359,135 @@ async fn run_producer(
                     .event(EVENT_ERROR)
                     .data(payload.to_string());
                 let _ = tx.try_send(event);
-                break;
+                break 'stream;
             }
         }
-        tokio::select! {
-            _ = tx.closed() => break,
-            _ = tokio::time::sleep(poll_interval) => {}
+        // Wait for the next poll tick, a new ephemeral delta, or disconnect.
+        let sleep = tokio::time::sleep(poll_interval);
+        tokio::pin!(sleep);
+        loop {
+            if tx.is_closed() {
+                break 'stream;
+            }
+            let mut drop_subscription = false;
+            tokio::select! {
+                biased;
+                _ = tx.closed() => break 'stream,
+                polled = recv_delta(&mut deltas) => match polled {
+                    DeltaPoll::Delta(Ok(delta)) => {
+                        if !forward_delta(&tx, &mut forwarder, delta) {
+                            break 'stream;
+                        }
+                    }
+                    DeltaPoll::Delta(Err(broadcast::error::RecvError::Lagged(_))) => {
+                        // Ephemeral items were overwritten before this
+                        // connection read them. Keep the stream alive: the
+                        // next delta's sequence jump reports the gap and the
+                        // committed poll still delivers complete messages.
+                    }
+                    DeltaPoll::Delta(Err(broadcast::error::RecvError::Closed)) => {
+                        drop_subscription = true;
+                    }
+                },
+                _ = &mut sleep => break,
+            }
+            if drop_subscription {
+                deltas = None;
+            }
         }
     }
+}
+
+/// Result of waiting for one broadcast item while the subscription is alive.
+enum DeltaPoll {
+    Delta(Result<RunStreamEvent, broadcast::error::RecvError>),
+}
+
+async fn recv_delta(deltas: &mut Option<broadcast::Receiver<RunStreamEvent>>) -> DeltaPoll {
+    match deltas {
+        Some(receiver) => DeltaPoll::Delta(receiver.recv().await),
+        // No subscription (no driver/hub or it closed): never resolves, so
+        // only the poll timer or a disconnect wakes the producer.
+        None => std::future::pending().await,
+    }
+}
+
+/// Per-connection filter and gap detector for ephemeral deltas.
+struct DeltaForwarder {
+    thread_id: String,
+    /// Last sequence forwarded per Run. The first delta seen for a Run is only
+    /// a baseline, so joining mid-Run never reports earlier history as lost.
+    last_sequence: HashMap<String, u64>,
+}
+
+impl DeltaForwarder {
+    fn new(thread_id: String) -> Self {
+        Self {
+            thread_id,
+            last_sequence: HashMap::new(),
+        }
+    }
+
+    /// Map one broadcast delta to the SSE frames for this connection: nothing
+    /// for another thread, an optional `delta_gap` notice before a delta whose
+    /// sequence jumped, then the `delta` frame itself. Never any SSE `id`.
+    fn on_delta(&mut self, delta: RunStreamEvent) -> Vec<Event> {
+        if delta.thread_id != self.thread_id {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if let Some(previous) = self.last_sequence.get(&delta.run_id).copied() {
+            if delta.sequence <= previous {
+                // Stale or duplicate item: never forward it twice.
+                return events;
+            }
+            if delta.sequence > previous.saturating_add(1) {
+                let notice = json!({
+                    "type": "delta_gap",
+                    "thread_id": self.thread_id,
+                    "run_id": delta.run_id.clone(),
+                    "expected_sequence": previous.saturating_add(1),
+                    "received_sequence": delta.sequence,
+                    "missed": delta.sequence - previous - 1,
+                });
+                events.push(
+                    Event::default()
+                        .event(EVENT_DELTA_GAP)
+                        .data(notice.to_string()),
+                );
+            }
+        }
+        self.last_sequence
+            .insert(delta.run_id.clone(), delta.sequence);
+        match serde_json::to_string(&delta) {
+            Ok(data) => events.push(Event::default().event(EVENT_DELTA).data(data)),
+            Err(error) => tracing::warn!(
+                thread_id = %self.thread_id,
+                error = %error,
+                "skipping unserializable ephemeral delta"
+            ),
+        }
+        events
+    }
+}
+
+/// Enqueue ephemeral frames without ever awaiting queue capacity. Returns
+/// `false` only when the HTTP body is gone. A full queue drops the ephemeral
+/// frame; committed `message` / `run` events use `send().await` separately and
+/// are never displaced by deltas.
+fn forward_delta(
+    tx: &mpsc::Sender<Event>,
+    forwarder: &mut DeltaForwarder,
+    delta: RunStreamEvent,
+) -> bool {
+    for event in forwarder.on_delta(delta) {
+        match tx.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+    true
 }
 
 /// One poll of committed state: messages first (ascending seq, each advancing

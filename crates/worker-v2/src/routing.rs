@@ -38,6 +38,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::pb;
@@ -74,7 +75,7 @@ impl JobSpec {
 }
 
 /// Per-attempt lifecycle state stored by `BrainState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttemptState {
     Queued,
     Dispatched,
@@ -102,7 +103,7 @@ impl AttemptState {
 }
 
 /// Why an attempt ended without a trustworthy result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnknownReason {
     /// The connection was lost after JobStart was handed out; the process may
     /// have started, so the job must not be retried automatically.
@@ -113,7 +114,7 @@ pub enum UnknownReason {
 
 /// Terminal outcome of an attempt. Only a confirmed JobCancelled may produce
 /// `Cancelled`; natural completion is never overwritten by a late cancellation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TerminalOutcome {
     Completed {
         terminal_id: String,
@@ -131,7 +132,7 @@ pub enum TerminalOutcome {
 
 /// Snapshot of one attempt / job. Returned by value from `BrainState`; mutating
 /// a clone never changes the state machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
     pub job_id: String,
     pub attempt_id: String,
@@ -302,10 +303,26 @@ pub enum RoutingError {
     AttemptCounterExhausted,
 }
 
-#[derive(Debug, Default)]
-struct WorkerSlot {
-    in_flight: Option<String>,
-    queue: VecDeque<String>,
+/// Format version of [`BrainStateSnapshot`]. A snapshot with any other
+/// version is rejected instead of being partially interpreted.
+pub(crate) const BRAIN_STATE_SNAPSHOT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct WorkerSlot {
+    pub(crate) in_flight: Option<String>,
+    pub(crate) queue: VecDeque<String>,
+}
+
+/// Serializable form of the complete `BrainState` routing data. Persisted in
+/// SQLite by the optional durable Brain runtime; never contains credentials.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct BrainStateSnapshot {
+    pub(crate) format_version: u32,
+    pub(crate) fence_epoch: u64,
+    pub(crate) max_inline_result_bytes: usize,
+    pub(crate) next_start_token: u64,
+    pub(crate) workers: HashMap<String, WorkerSlot>,
+    pub(crate) attempts: HashMap<String, AttemptRecord>,
 }
 
 /// Brain-side routing and attempt state for all Workers. No database, no clock.
@@ -1005,6 +1022,136 @@ impl BrainState {
                 }
             }
         }
+    }
+
+    /// Export the complete routing state for a durable store (SQLite snapshot).
+    /// The export contains job specs, attempt lifecycle data and FIFO order, but
+    /// no credentials, pairing codes or network/connection state.
+    pub(crate) fn export_snapshot(&self) -> BrainStateSnapshot {
+        BrainStateSnapshot {
+            format_version: BRAIN_STATE_SNAPSHOT_VERSION,
+            fence_epoch: self.fence_epoch,
+            max_inline_result_bytes: self.max_inline_result_bytes,
+            next_start_token: self.next_start_token,
+            workers: self.workers.clone(),
+            attempts: self.attempts.clone(),
+        }
+    }
+
+    /// Rebuild a routing state from an exported snapshot, validating the
+    /// structural invariants a persisted state must satisfy. A state that was
+    /// not produced by this version is rejected instead of being guessed at.
+    pub(crate) fn from_snapshot(snapshot: BrainStateSnapshot) -> Result<Self, String> {
+        if snapshot.format_version != BRAIN_STATE_SNAPSHOT_VERSION {
+            return Err(format!(
+                "unsupported brain-state snapshot format {}; this build supports {}",
+                snapshot.format_version, BRAIN_STATE_SNAPSHOT_VERSION
+            ));
+        }
+        for (worker_id, slot) in &snapshot.workers {
+            if let Some(job_id) = &slot.in_flight {
+                let attempt = snapshot.attempts.get(job_id).ok_or_else(|| {
+                    format!("worker {worker_id:?} has unknown in-flight job {job_id:?}")
+                })?;
+                if attempt.target_worker_id != *worker_id || !attempt.state.is_in_flight() {
+                    return Err(format!(
+                        "worker {worker_id:?} in-flight job {job_id:?} is inconsistent with its attempt"
+                    ));
+                }
+            }
+            for job_id in &slot.queue {
+                let attempt = snapshot
+                    .attempts
+                    .get(job_id)
+                    .ok_or_else(|| format!("worker {worker_id:?} queues unknown job {job_id:?}"))?;
+                if attempt.target_worker_id != *worker_id || attempt.state != AttemptState::Queued {
+                    return Err(format!(
+                        "worker {worker_id:?} queued job {job_id:?} is inconsistent with its attempt"
+                    ));
+                }
+            }
+        }
+        for (job_id, attempt) in &snapshot.attempts {
+            if attempt.state.is_terminal() {
+                continue;
+            }
+            let slot = snapshot
+                .workers
+                .get(&attempt.target_worker_id)
+                .ok_or_else(|| {
+                    format!("non-terminal job {job_id:?} has no worker slot for its target")
+                })?;
+            if attempt.state.is_in_flight() {
+                if slot.in_flight.as_deref() != Some(job_id.as_str()) {
+                    return Err(format!(
+                        "in-flight job {job_id:?} is not the active attempt of worker {:?}",
+                        attempt.target_worker_id
+                    ));
+                }
+            } else if !slot.queue.iter().any(|queued| queued == job_id) {
+                return Err(format!(
+                    "queued job {job_id:?} is missing from its worker's FIFO queue"
+                ));
+            }
+        }
+        Ok(Self {
+            fence_epoch: snapshot.fence_epoch,
+            max_inline_result_bytes: snapshot.max_inline_result_bytes,
+            next_start_token: snapshot.next_start_token,
+            workers: snapshot.workers,
+            attempts: snapshot.attempts,
+        })
+    }
+
+    /// Conservative restart recovery used by the durable Brain runtime.
+    ///
+    /// Increments the fence epoch and keeps *only* attempts that were persisted
+    /// as `Queued` dispatchable. They are re-keyed to the new epoch (so Worker
+    /// frames from the old epoch can never be accepted for them) while keeping
+    /// their FIFO position. Every attempt persisted as `Dispatched`, `Accepted`,
+    /// `StartCommitted` or `Running` is turned into terminal `Unknown` with
+    /// [`UnknownReason::BrainEpochSuperseded`]: the crash may have happened
+    /// after `JobStart` was handed to the transport, so it may have reached the
+    /// Worker and its side effect is uncertain. Such attempts are never
+    /// auto-dispatched again. Terminal attempts keep their recorded outcome,
+    /// original attempt id and old epoch for audit.
+    ///
+    /// If this method fails (epoch overflow) the state is left unchanged.
+    pub fn recover_after_restart(&mut self) -> Result<u64, RoutingError> {
+        let next = self
+            .fence_epoch
+            .checked_add(1)
+            .ok_or(RoutingError::EpochOverflow)?;
+        for (job_id, record) in self.attempts.iter_mut() {
+            if record.state.is_terminal() {
+                continue;
+            }
+            if record.state == AttemptState::Queued {
+                record.fence_epoch = next;
+                record.attempt_id = make_attempt_id(job_id, next, record.attempt_no);
+                record.start_token = None;
+                record.start_sent = false;
+                record.cancel_requested = false;
+                record.deadline_unix_ms = None;
+                record.terminal = None;
+                continue;
+            }
+            record.state = AttemptState::Terminal;
+            record.terminal = Some(TerminalOutcome::Unknown {
+                reason: UnknownReason::BrainEpochSuperseded,
+            });
+        }
+        let attempts = &self.attempts;
+        for slot in self.workers.values_mut() {
+            slot.in_flight = None;
+            slot.queue.retain(|job_id| {
+                attempts
+                    .get(job_id)
+                    .is_some_and(|attempt| attempt.state == AttemptState::Queued)
+            });
+        }
+        self.fence_epoch = next;
+        Ok(next)
     }
 }
 

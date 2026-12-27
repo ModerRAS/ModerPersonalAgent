@@ -5,8 +5,9 @@ control plane — **not** the frozen V1 database/runtime). Every thread gets an
 actor from `ActorManager::with_driver`; an HTTP submission persists the user
 entry + pending Run, returns `202 Accepted`, and a detached `RunDriver` calls
 the model / tools and commits transcript entries. Clients poll the JSON routes
-or subscribe to the committed-state Server-Sent Events stream
-(`GET /v2/threads/{id}/events`).
+or subscribe to the Server-Sent Events stream (`GET /v2/threads/{id}/events`),
+which carries committed `message` / `run` state plus best-effort, ephemeral
+in-memory model `delta` events while a provider stream is in flight.
 
 ## Names
 
@@ -38,7 +39,7 @@ Lower-level pieces for tests/embedders:
 - `serve(service, addr)`, `serve_with_shutdown(service, listener, shutdown_future)`, `serve_from_env()`.
 - `build_provider(settings)`, `build_provider_with_env(settings, &MemoryEnv)`, `ProviderSettings`.
 
-## Routes (JSON + committed-state SSE)
+## Routes (JSON + SSE: committed state and ephemeral deltas)
 
 | Method | Path | Request | Success |
 | --- | --- | --- | --- |
@@ -50,7 +51,7 @@ Lower-level pieces for tests/embedders:
 | POST | `/v2/threads/{id}/messages` | `{text}` | `202 {message_id, run_id, message}`; driver detached |
 | GET | `/v2/threads/{id}/messages` | — | `200 {thread_id, messages}` (MessageEntry incl. role/content/status/run_id) |
 | GET | `/v2/threads/{id}/runs` | — | `200 {thread_id, runs}` |
-| GET | `/v2/threads/{id}/events` | optional `?after_seq=<seq>`; optional `Last-Event-ID` header | `200 text/event-stream` committed `message`/`run` events (see below) |
+| GET | `/v2/threads/{id}/events` | optional `?after_seq=<seq>`; optional `Last-Event-ID` header | `200 text/event-stream`: committed `message`/`run` events plus ephemeral, non-replayed `delta`/`delta_gap` events (see below) |
 | GET | `/v2/runs/{id}` | — | `200 RunDto` |
 | POST | `/v2/runs/{id}/cancel` | — | `200 RunDto` (durable cancel + live driver token via the thread actor) |
 | GET | `/v2/runs/{id}/approvals` | — | `200 {run_id, approvals}` |
@@ -80,28 +81,54 @@ All failures use `{"error":{"code":"...","message":"..."}}`:
 
 ## Server-Sent Events stream
 
-`GET /v2/threads/{thread_id}/events` is a **committed-state** SSE stream for a
-thread's durable transcript and run state. It is layered on the public
-`Engine` read APIs (`get_thread`, `read_thread_messages`, `list_runs`); no
-engine/runtime hooks or new engine dependencies are added. It is **not**
-token-delta streaming: staging/partial model output is never read or forwarded,
-and only already-committed `MessageEntry` records and durable `Run` rows are
-observed.
+`GET /v2/threads/{thread_id}/events` is an SSE stream for a thread's durable
+transcript and run state plus **ephemeral, best-effort in-flight model
+deltas**. Committed `message` / `run` events are still derived only from the
+public `Engine` read APIs. `delta` / `delta_gap` events are forwarded from the
+live in-memory `RunDriver` broadcast hub (`RunDriver::subscribe_stream()`):
+they are never read from or written to staging, the Thread JSONL, SQLite, the
+mailbox or any other durable store, and they are never replayed.
 
 - **Auth / validation before upgrade:** the same static bearer check as every
   `/v2/*` route (`401 unauthorized` JSON, `WWW-Authenticate: Bearer`); unknown
   or malformed thread IDs are `404 not_found` JSON; invalid cursors are
   `400 invalid_cursor` JSON. Only then does the response become
   `200 text/event-stream` (`Cache-Control: no-cache`, `X-Accel-Buffering: no`).
-  None of these failures upgrade or hang.
+  None of these failures upgrade or hang. Deltas change neither token checking
+  nor per-resource authorization; there is still no token-level scoping.
 - **Events:**
 
   | Event | `data` JSON | SSE `id` | When |
   | --- | --- | --- | --- |
   | `message` | committed `MessageEntry` (same shape as an entry in `GET /v2/threads/{id}/messages`) | decimal message `seq` | once per committed entry with `seq > cursor`, ascending `seq` |
   | `run` | `RunDto` (same shape as `GET /v2/runs/{id}`) | none | on connect for every current run (the run snapshot), then whenever a run appears or any durable field changes (`status`, wait fields, `cancel_requested`, `updated_at`, `terminal_reason`, timestamps, ...) |
+  | `delta` | engine `RunStreamEvent`: `{"type":"delta","run_id","thread_id","sequence","kind","content_index","delta"?,"content"?,"tool_call_id"?,"tool_name"?,"arguments"?,"turn"?,"call"?}` | none | while a Provider stream is live, as chunks arrive; only for deltas published after this connection subscribed |
+  | `delta_gap` | `{"type":"delta_gap","thread_id","run_id","expected_sequence":N,"received_sequence":M,"missed":K}` | none | best effort immediately before a `delta` whose per-run `sequence` jumped on a connection that already saw a delta for that run |
   | `error` | `{"error":{"code":"stream_error","message":"..."}}` | none | best effort immediately before closing if an Engine read fails mid-stream |
 
+- **`delta` kinds and fields:** `kind` is one of `text_start`, `text_delta`,
+  `text_end`, `thinking_start`, `thinking_delta`, `thinking_end`,
+  `tool_call_start`, `tool_call_delta`, `tool_call_end`. `content_index` is the
+  provider content-block index. `delta` is the incremental text / thinking /
+  tool-argument chunk on `*_delta` kinds only; `content` is the complete block
+  text on `text_end` / `thinking_end`; `tool_call_id` / `tool_name` describe
+  the call on `tool_call_*`; `arguments` is the complete JSON argument string
+  on `tool_call_end`. `turn` is the run-wide 1-based assistant-turn ordinal
+  and `call` is the run-wide 0-based durable model-attempt index (matching the
+  `{run_id}:call:{n}` effect key). Optional fields are omitted. Provider
+  `Start` / `Done` / `Error` lifecycle events are not deltas; credentials,
+  request headers and provider internals are never part of an event. The
+  eventual committed `message` carries the full authoritative assistant text
+  (which may differ from streamed draft chunks).
+- **`delta` sequence and gaps:** `sequence` is 1-based per run and increments
+  by one for each delta published while at least one subscriber is attached.
+  It is not a replay cursor and is not comparable across runs. A jump means
+  intermediate deltas were lost (the subscriber lagged, or the bounded SSE
+  queue dropped them); on a connection that already saw that run, a best-effort
+  `delta_gap` precedes the jumping delta. The first delta seen for a run on a
+  new connection only sets a baseline, so joining mid-run never fabricates a
+  gap notice. If the gap notice itself is dropped, the sequence jump still
+  reports the loss.
 - **Run transitions:** durable statuses are passed through unchanged
   (`pending|running|waiting|cancelling|completed|failed|cancelled|unknown`),
   including approval waits (`status=waiting`, `wait_kind=approval`,
@@ -118,31 +145,50 @@ observed.
   `Last-Event-ID` is ignored. Only `message` events set an SSE `id`, so a
   browser `EventSource` reconnects with the last seen message seq as
   `Last-Event-ID`. A cursor ahead of the current head simply waits for seqs
-  greater than the cursor.
+  greater than the cursor. `run`, `delta`, `delta_gap` and `error` never set an
+  SSE `id` and are never replayed: a reconnect or late subscriber receives the
+  committed messages after its cursor, the current run snapshot, and only
+  deltas emitted after it subscribed. If the provider has already finished, it
+  receives no deltas at all, then the committed `message` with the full text.
 - **Reconnect resync:** every connect emits all current runs as `run` events
   (the run snapshot), regardless of the message cursor, so run-state changes
   are never lost even though cursor/`Last-Event-ID` values are message seqs.
 - **Ordering:** within a poll committed messages are emitted first in ascending
-  `seq` order, then run snapshot/deltas. Across event types no ordering is
-  guaranteed (a run event may arrive just before or after a message event);
-  clients should key messages by `seq` and runs by `id`. Duplicate delivery
-  does not occur within one connection.
+  `seq` order, then run snapshot/deltas. Ephemeral deltas are forwarded as soon
+  as the producer receives them and pending deltas are drained before each
+  committed poll, so deltas already emitted by the provider are not overtaken
+  by the eventual committed assistant `message`. Across event types no total
+  ordering is guaranteed (a `run` event may arrive just before or after a
+  `message` or `delta`); clients should key messages by `seq`, runs by `id` and
+  deltas by `(run_id, sequence)`. Duplicate delivery of a message or delta does
+  not occur within one connection.
 - **Keepalive / polling / backpressure:** each subscriber gets one background
-  producer task using a bounded 64-slot channel; a slow client applies
-  backpressure instead of unbounded buffering. Defaults: poll every `150 ms`,
-  idle `: keep-alive` comment every `15 s`. Override with
-  `SseConfig::new(poll_interval, keepalive_interval)` plus
-  `router_with_sse_config(service, config)` (intervals are clamped to >= 1 ms).
-  Dropping the response body closes the channel and ends the producer (the
-  sleep is cancelled via `tx.closed()`); `V2Service::active_event_streams()`
-  exposes the live producer count for observability/tests. An Engine read
-  failure emits one `error` event (when queue space allows) and closes the
-  stream instead of busy-looping.
-- **Fan-out / limits:** each subscriber polls independently; there is no shared
-  broadcast hub or bounded event log beyond durable messages/runs. Not
-  implemented: token-delta streaming, WebSocket transport, event filtering by
-  run/type, historical cursor beyond durable message `seq`, and the Web UI
-  cutover itself (this crate ships the HTTP/SSE API only).
+  producer task with two bounded paths. Committed `message` / `run` events use
+  a 64-slot channel with `send().await`, so a slow client applies backpressure
+  to its own producer and never displaces committed events. Ephemeral
+  `delta` / `delta_gap` events use non-blocking `try_send` and are silently
+  dropped when that queue is full. The runtime side publishes through the
+  driver's bounded `tokio::sync::broadcast` hub (`RUN_STREAM_CAPACITY = 1024`,
+  one hub per `RunDriver` shared by its clones) with non-blocking `send`; no
+  receiver, a lagging receiver, a full SSE queue or a disconnected client can
+  block or fail the model task, and with no subscriber attached deltas are not
+  even allocated. Defaults: poll every `150 ms`, idle `: keep-alive` comment
+  every `15 s`. Override with `SseConfig::new(poll_interval,
+  keepalive_interval)` plus `router_with_sse_config(service, config)`
+  (intervals are clamped to >= 1 ms). Dropping the response body closes the
+  channel and ends the producer (the sleep is cancelled via `tx.closed()`);
+  `V2Service::active_event_streams()` exposes the live producer count for
+  observability/tests. An Engine read failure emits one `error` event (when
+  queue space allows) and closes the stream instead of busy-looping.
+- **Fan-out / limits:** committed state is re-read per subscriber from the
+  Engine. Ephemeral deltas fan out from one bounded in-memory broadcast hub;
+  there is no durable delta log, no replay buffer, no staging persistence and
+  no resumable delta cursor. Deltas are best effort and may be lost under
+  backpressure or lag; the committed `message` / `run` events remain the only
+  source of truth. Not implemented: durable or replayable token-delta
+  streaming, WebSocket transport, event filtering by run/type, historical
+  cursor beyond durable message `seq`, token-level authorization changes, and
+  the Web UI cutover itself (this crate ships the HTTP/SSE API only).
 
 ## Environment (binary / `run_from_env`)
 
@@ -188,10 +234,19 @@ $env:MY_LLM_KEY = '...'
 - Default bind is loopback; non-loopback bind without `PA_V2_API_TOKEN` refuses to
   start (`V2ServerConfig::validate` and `serve_with_shutdown` both enforce it).
 - Static bearer token is compared in constant time. This is the only auth.
+  Ephemeral model deltas add no token-level scopes or per-event authorization:
+  the same `/v2/*` bearer check and thread access rule gate the stream.
+- **Deltas are ephemeral:** `delta` / `delta_gap` SSE events are best-effort,
+  in-memory only, can be dropped under backpressure or broadcast lag, are never
+  staged, persisted or replayed, and carry no SSE `id`. Durable truth is still
+  the committed `message` / `run` state; a provider's final committed text may
+  differ from earlier draft chunks.
 - **Not wired / not implemented this round:** V1 auth/session middleware, user
-  accounts, CSRF, rate limiting, per-agent/per-thread authorization, token-delta/
-  WebSocket streaming, Web UI cutover, file/artifact endpoints, pagination,
-  multi-process/worker scheduling. Committed-state SSE is implemented (above).
+  accounts, CSRF, rate limiting, per-agent/per-thread authorization, durable or
+  replayable token-delta streaming, resumable delta cursors, WebSocket
+  transport, Web UI cutover, file/artifact endpoints, pagination,
+  multi-process/worker scheduling. Committed-state SSE plus ephemeral
+  in-flight deltas is implemented (above).
 - `POST .../cancel` is cooperative: a model/tool already dispatched may finish; the
   engine conservatively records an unobserved dispatched effect as `unknown`.
   A provider stream that observes its cancel token can settle the run as `cancelled`.
@@ -203,9 +258,13 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **26 tests**: the original 15
-integration tests plus 9 new real-HTTP/SSE integration tests in `tests/api.rs`,
-and 2 unit tests in `src/events.rs` (cursor precedence/validation, default config).
+`cargo test --offline -p personal-agent-v2-api` — **29 tests**: the original 15
+integration tests plus 12 real-HTTP/SSE integration tests in `tests/api.rs`
+(9 committed-state SSE + 3 ephemeral-delta SSE), and 2 unit tests in
+`src/events.rs` (cursor precedence/validation, default config). The engine-side
+`RunDriver::subscribe_stream()` has 5 dedicated tests in
+`crates/engine/tests/runtime_stream.rs` (`cargo test --offline -p
+personal-agent-engine --test runtime_stream`).
 
 Original 15 (all still green): health; agent/thread create/list/get; submission
 returns before a gated model completes and transcript updates; second submission
@@ -236,13 +295,28 @@ with reqwest, bounded by timeouts):
 8. deterministic Engine lifecycle transitions `pending` -> `running` -> `failed`;
 9. mid-stream Engine read error emits one `error` event and closes the stream.
 
+Ephemeral in-flight delta tests (also real HTTP/SSE, bounded by timeouts):
+
+10. a live test-driven provider stream emits `text_start`, ordered `text_delta`s
+    and `text_end` as `event: delta` frames with no SSE `id` while the run is
+    still running, before the committed assistant `message` (full text, SSE id)
+    and `completed` `run`; a late subscriber and a `Last-Event-ID` reconnect get
+    the committed messages/run snapshot and never any historical delta or gap;
+11. a slow SSE client that never reads while a 3000-chunk burst streams, and a
+    client that disconnects mid-stream, do not block model completion or durable
+    persistence; the slow client still eventually receives the committed
+    full-text `message` / `completed` run (dropped deltas carry no ids);
+12. unauthorized (`missing` / wrong bearer) SSE requests stay JSON `401` while
+    the authorized provider stream is live and the authorized subscriber receives
+    its ephemeral delta followed by the committed final answer, which contains no
+    draft delta text.
+
 Verification commands (exclusive target/temp dirs under `%TEMP%`):
 
 ```powershell
-$env:CARGO_TARGET_DIR = "$env:TEMP\pa-v2-sse-target"
-$env:TEMP = "$env:TEMP\pa-v2-sse-temp"
-cargo fmt -p personal-agent-v2-api -- --check
-cargo test --offline -p personal-agent-v2-api
-cargo clippy --offline -p personal-agent-v2-api --all-targets -- -D warnings
-cargo check --offline --workspace
+$env:CARGO_TARGET_DIR = "$env:TEMP\pa-token-stream-target"
+$env:TEMP = "$env:TEMP\pa-token-stream-temp"
+cargo fmt -p personal-agent-engine -p personal-agent-v2-api -- --check
+cargo test --offline -p personal-agent-engine -p personal-agent-v2-api --no-fail-fast
+cargo clippy --offline -p personal-agent-engine -p personal-agent-v2-api --all-targets -- -D warnings
 ```

@@ -9,6 +9,12 @@ async fn main() -> anyhow::Result<()> {
         println!("personal-agent {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // Offline V2 maintenance commands operate on a stopped data directory.
+    // They are deliberately dispatched before the V1/V2 runtime switch so an
+    // operator can back up or verify a store without starting an HTTP server.
+    if personal_agent::v2_ops::maybe_run(&args).await? {
+        return Ok(());
+    }
     // Opt-in V2 runtime entry. The default remains the frozen, runnable V1
     // process until the V2 HTTP surface reaches parity with V1 auth/Web/SSE.
     let runtime = std::env::var("PA_RUNTIME");

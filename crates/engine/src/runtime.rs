@@ -5,6 +5,13 @@
 //! assistant/tool-result messages through `MessageEnd` events, and only then
 //! finalizes the Run. A dispatched attempt without an observed terminal event is
 //! never retried: its effect and Run become `unknown`.
+//!
+//! In-flight provider content deltas are mirrored separately as ephemeral,
+//! best-effort events on the per-driver in-memory broadcast hub behind
+//! [`RunDriver::subscribe_stream`]. They never reach the Thread JSONL, SQLite,
+//! the mailbox or staging, are never replayed after a reconnect, and a missing,
+//! lagging or slow subscriber never blocks the model task. Committed messages
+//! remain the only durable truth.
 
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -23,6 +30,8 @@ use personal_agent_pi_ai::{
     CompletionRequest, ContentBlock, ErrorReason, Message, Provider, StopReason, ToolCall,
     ToolDefinition, ToolResultMessage, UserMessage,
 };
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 
 use crate::engine::{sha256_json, Engine};
 use crate::error::EngineError;
@@ -36,6 +45,173 @@ use crate::thread::{
 use crate::tools::{ApprovalRequirement, ToolBackend, ToolExecutionResult};
 
 const DEFAULT_LEASE_MS: i64 = 30_000;
+
+/// Capacity of the bounded in-memory broadcast ring used for ephemeral model
+/// deltas. One ring is owned by each [`RunDriver`] (and shared by its clones);
+/// a subscriber that falls this far behind observes `RecvError::Lagged` and
+/// later sequence gaps instead of slowing the model task down.
+pub const RUN_STREAM_CAPACITY: usize = 1024;
+
+/// Kind of one ephemeral in-flight model delta.
+///
+/// Provider `Start` / `Done` / `Error` events are not deltas; only content
+/// block lifecycle and incremental chunk events are mapped. The wire names
+/// are snake_case (for example `text_delta`, `tool_call_start`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaKind {
+    TextStart,
+    TextDelta,
+    TextEnd,
+    ThinkingStart,
+    ThinkingDelta,
+    ThinkingEnd,
+    ToolCallStart,
+    ToolCallDelta,
+    ToolCallEnd,
+}
+
+/// One ephemeral, best-effort in-flight delta from a live model stream.
+///
+/// Deltas travel only through the in-memory broadcast hub behind
+/// [`RunDriver::subscribe_stream`]. They are never written to the Thread
+/// JSONL, SQLite, the mailbox or staging and are never replayed after a
+/// reconnect or lag. Stored/committed truth remains the complete assistant
+/// message committed on `MessageEnd`.
+///
+/// Serialized JSON shape (optional fields are omitted):
+///
+/// ```json
+/// {"type":"delta","run_id":"run-1","thread_id":"thread-1","sequence":1,
+///  "kind":"text_delta","content_index":0,"delta":"Hel","turn":1,"call":0}
+/// ```
+///
+/// * `sequence` is 1-based per Run and increases by one for every delta
+///   published to the hub while a subscriber is attached. A jump means
+///   intermediate deltas were lost (broadcast lag or a full SSE queue).
+/// * `delta` carries the incremental chunk for `*_delta` kinds only.
+/// * `content` carries the complete block text for `text_end`/`thinking_end`.
+/// * `tool_call_id` / `tool_name` describe the call on `tool_call_*` kinds;
+///   `arguments` carries the complete JSON argument string on `tool_call_end`.
+/// * `turn` is the Run-wide 1-based assistant-turn ordinal (present once the
+///   loop announced the turn); `call` is the Run-wide 0-based durable model
+///   attempt index, matching the `{run_id}:call:{n}` effect key.
+///
+/// Only assistant-generated output is carried: no request headers, provider
+/// credentials or other provider internals become part of an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStreamEvent {
+    pub run_id: String,
+    pub thread_id: String,
+    pub sequence: u64,
+    pub kind: DeltaKind,
+    pub content_index: usize,
+    pub delta: Option<String>,
+    pub content: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub arguments: Option<String>,
+    pub turn: Option<u32>,
+    pub call: Option<u32>,
+}
+
+impl Serialize for RunStreamEvent {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("type", "delta")?;
+        map.serialize_entry("run_id", &self.run_id)?;
+        map.serialize_entry("thread_id", &self.thread_id)?;
+        map.serialize_entry("sequence", &self.sequence)?;
+        map.serialize_entry("kind", &self.kind)?;
+        map.serialize_entry("content_index", &self.content_index)?;
+        if let Some(delta) = &self.delta {
+            map.serialize_entry("delta", delta)?;
+        }
+        if let Some(content) = &self.content {
+            map.serialize_entry("content", content)?;
+        }
+        if let Some(tool_call_id) = &self.tool_call_id {
+            map.serialize_entry("tool_call_id", tool_call_id)?;
+        }
+        if let Some(tool_name) = &self.tool_name {
+            map.serialize_entry("tool_name", tool_name)?;
+        }
+        if let Some(arguments) = &self.arguments {
+            map.serialize_entry("arguments", arguments)?;
+        }
+        if let Some(turn) = self.turn {
+            map.serialize_entry("turn", &turn)?;
+        }
+        if let Some(call) = self.call {
+            map.serialize_entry("call", &call)?;
+        }
+        map.end()
+    }
+}
+
+/// Per-Run broadcast publisher handed to the persisting sink for one drive.
+/// Publishing never waits: the sequence lock is held only around the increment
+/// and the non-blocking `broadcast::Sender::send`.
+#[derive(Clone)]
+struct RunStreamPublisher {
+    tx: tokio::sync::broadcast::Sender<RunStreamEvent>,
+    run_id: String,
+    thread_id: String,
+    sequence: Arc<Mutex<u64>>,
+}
+
+impl RunStreamPublisher {
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &self,
+        kind: DeltaKind,
+        content_index: usize,
+        delta: Option<String>,
+        content: Option<String>,
+        tool_call_id: Option<String>,
+        tool_name: Option<String>,
+        arguments: Option<String>,
+        turn: Option<u32>,
+        call: Option<u32>,
+    ) {
+        // No subscriber: do not allocate or advance the Run's sequence.
+        if self.tx.receiver_count() == 0 {
+            return;
+        }
+        let mut sequence = self.sequence.lock().unwrap_or_else(|e| e.into_inner());
+        *sequence += 1;
+        let event = RunStreamEvent {
+            run_id: self.run_id.clone(),
+            thread_id: self.thread_id.clone(),
+            sequence: *sequence,
+            kind,
+            content_index,
+            delta,
+            content,
+            tool_call_id,
+            tool_name,
+            arguments,
+            turn,
+            call,
+        };
+        // Non-blocking: `Err` only means every receiver disappeared between
+        // the count above and this send. A lagging/slow receiver never blocks.
+        let _ = self.tx.send(event);
+    }
+}
+
+fn tool_call_fields(
+    partial: &AssistantMessage,
+    content_index: usize,
+) -> (Option<String>, Option<String>) {
+    match partial.content.get(content_index) {
+        Some(ContentBlock::ToolCall { id, name, .. }) => (Some(id.clone()), Some(name.clone())),
+        _ => (None, None),
+    }
+}
 
 /// Read-only trait-level view used by tests and diagnostics.
 pub trait ModelCallCounter {
@@ -870,6 +1046,14 @@ impl Tracker {
             .insert(turn, call_no);
     }
 
+    fn call_for_turn(&self, turn: u32) -> Option<u32> {
+        self.turn_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&turn)
+            .copied()
+    }
+
     fn record(&self, call_no: u32, attempt_id: &str) {
         self.calls.lock().unwrap_or_else(|e| e.into_inner()).insert(
             call_no,
@@ -1039,6 +1223,11 @@ impl ModelClient for DurableModelClient {
 struct PersistingSink {
     engine: Engine,
     run_id: String,
+    /// Durable model attempts recorded before this drive started. Added to
+    /// the loop-local 1-based turn so ephemeral `turn` fields stay Run-wide.
+    turn_base: u32,
+    /// Memory-only delta outlet; never used for durable writes.
+    stream: RunStreamPublisher,
     cancel: CancelToken,
     tracker: Arc<Tracker>,
     current_turn: Arc<Mutex<u32>>,
@@ -1058,6 +1247,155 @@ impl PersistingSink {
         drop(slot);
         self.cancel.cancel();
     }
+
+    /// Forward one live provider streaming event as an ephemeral delta.
+    ///
+    /// Only assistant-generated content and call metadata cross this boundary;
+    /// request content, provider credentials and transport details never do.
+    /// Publishing is non-blocking, so a missing, lagging or disappeared
+    /// subscriber can never delay or fail the model task, and nothing here
+    /// touches the Engine, the Thread JSONL or staging.
+    fn publish_delta(&self, loop_turn: u32, event: &AssistantMessageEvent) {
+        let turn = (loop_turn > 0).then(|| self.turn_base.saturating_add(loop_turn));
+        let call = if loop_turn > 0 {
+            self.tracker.call_for_turn(loop_turn)
+        } else {
+            None
+        };
+        let (kind, content_index, delta, content, tool_call_id, tool_name, arguments) = match event
+        {
+            AssistantMessageEvent::TextStart { content_index, .. } => (
+                DeltaKind::TextStart,
+                *content_index,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            AssistantMessageEvent::TextDelta {
+                content_index,
+                delta,
+                ..
+            } => (
+                DeltaKind::TextDelta,
+                *content_index,
+                Some(delta.clone()),
+                None,
+                None,
+                None,
+                None,
+            ),
+            AssistantMessageEvent::TextEnd {
+                content_index,
+                content,
+                ..
+            } => (
+                DeltaKind::TextEnd,
+                *content_index,
+                None,
+                Some(content.clone()),
+                None,
+                None,
+                None,
+            ),
+            AssistantMessageEvent::ThinkingStart { content_index, .. } => (
+                DeltaKind::ThinkingStart,
+                *content_index,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            AssistantMessageEvent::ThinkingDelta {
+                content_index,
+                delta,
+                ..
+            } => (
+                DeltaKind::ThinkingDelta,
+                *content_index,
+                Some(delta.clone()),
+                None,
+                None,
+                None,
+                None,
+            ),
+            AssistantMessageEvent::ThinkingEnd {
+                content_index,
+                content,
+                ..
+            } => (
+                DeltaKind::ThinkingEnd,
+                *content_index,
+                None,
+                Some(content.clone()),
+                None,
+                None,
+                None,
+            ),
+            AssistantMessageEvent::ToolCallStart {
+                content_index,
+                partial,
+            } => {
+                let (tool_call_id, tool_name) = tool_call_fields(partial, *content_index);
+                (
+                    DeltaKind::ToolCallStart,
+                    *content_index,
+                    None,
+                    None,
+                    tool_call_id,
+                    tool_name,
+                    None,
+                )
+            }
+            AssistantMessageEvent::ToolCallDelta {
+                content_index,
+                delta,
+                partial,
+            } => {
+                let (tool_call_id, tool_name) = tool_call_fields(partial, *content_index);
+                (
+                    DeltaKind::ToolCallDelta,
+                    *content_index,
+                    Some(delta.clone()),
+                    None,
+                    tool_call_id,
+                    tool_name,
+                    None,
+                )
+            }
+            AssistantMessageEvent::ToolCallEnd {
+                content_index,
+                tool_call,
+                ..
+            } => (
+                DeltaKind::ToolCallEnd,
+                *content_index,
+                None,
+                None,
+                Some(tool_call.id.clone()),
+                Some(tool_call.name.clone()),
+                Some(tool_call.arguments.to_string()),
+            ),
+            // Lifecycle and terminal provider events are not deltas: the
+            // committed message and its run are reported durably instead.
+            AssistantMessageEvent::Start { .. }
+            | AssistantMessageEvent::Done { .. }
+            | AssistantMessageEvent::Error { .. } => return,
+        };
+        self.stream.publish(
+            kind,
+            content_index,
+            delta,
+            content,
+            tool_call_id,
+            tool_name,
+            arguments,
+            turn,
+            call,
+        );
+    }
 }
 
 #[async_trait]
@@ -1070,6 +1408,7 @@ impl EventSink for PersistingSink {
             AgentEvent::MessageUpdate { event } => {
                 let turn = *self.current_turn.lock().unwrap_or_else(|e| e.into_inner());
                 self.tracker.note_turn_event(turn, event);
+                self.publish_delta(turn, event);
             }
             AgentEvent::MessageEnd { message } => {
                 if self.halt.is_halted() {
@@ -1129,6 +1468,12 @@ pub struct RunDriver {
     lease_owner: String,
     lease_ms: i64,
     cancels: Arc<Mutex<HashMap<String, CancelToken>>>,
+    /// Bounded in-memory hub for ephemeral in-flight model deltas. Clones of
+    /// this driver share the hub; it is never a durable queue.
+    stream: tokio::sync::broadcast::Sender<RunStreamEvent>,
+    /// Per-Run delta sequence counters, kept while a Run is still active or
+    /// waiting so a resumed continuation continues the same sequence.
+    stream_sequences: Arc<Mutex<HashMap<String, Arc<Mutex<u64>>>>>,
 }
 
 impl RunDriver {
@@ -1138,6 +1483,7 @@ impl RunDriver {
         system_prompt: Option<impl Into<String>>,
         lease_owner: impl Into<String>,
     ) -> Self {
+        let (stream, _) = tokio::sync::broadcast::channel(RUN_STREAM_CAPACITY);
         Self {
             engine,
             model,
@@ -1146,6 +1492,44 @@ impl RunDriver {
             lease_owner: lease_owner.into(),
             lease_ms: DEFAULT_LEASE_MS,
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            stream,
+            stream_sequences: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Subscribe to ephemeral in-flight model deltas for every Run driven by
+    /// this driver (all clones share one bounded `RUN_STREAM_CAPACITY` hub).
+    ///
+    /// This is best-effort memory-only output: a subscriber only sees deltas
+    /// published after it subscribed, never historical ones, and a lagging
+    /// receiver observes [`tokio::sync::broadcast::error::RecvError::Lagged`]
+    /// (then sequence jumps) without slowing the model task. The receiver ends
+    /// with `RecvError::Closed` once every `RunDriver` clone is dropped.
+    /// Durable truth is still the committed message/run state read through the
+    /// Engine; nothing delivered here is persisted or replayed.
+    pub fn subscribe_stream(&self) -> tokio::sync::broadcast::Receiver<RunStreamEvent> {
+        self.stream.subscribe()
+    }
+
+    fn stream_sequence(&self, run_id: &str) -> Arc<Mutex<u64>> {
+        Arc::clone(
+            self.stream_sequences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(run_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(0))),
+        )
+    }
+
+    /// Drop the per-Run sequence counter once the Run is terminal. Non-terminal
+    /// drives (for example a park on tool approval) keep it so a resumed
+    /// continuation continues the same per-Run sequence.
+    fn retire_stream_sequence(&self, outcome: &DriveOutcome) {
+        if outcome.run.status.is_terminal() {
+            self.stream_sequences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&outcome.run_id);
         }
     }
 
@@ -1192,6 +1576,7 @@ impl RunDriver {
             .unwrap_or_else(|e| e.into_inner())
             .insert(run.id.clone(), cancel.clone());
         let result = self.drive_claimed(run, cancel).await;
+        self.retire_stream_sequence(&result);
         self.cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1278,6 +1663,7 @@ impl RunDriver {
             .unwrap_or_else(|e| e.into_inner())
             .insert(claimed.id.clone(), cancel.clone());
         let outcome = self.resume_claimed(claimed, cancel).await;
+        self.retire_stream_sequence(&outcome);
         self.cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1334,6 +1720,7 @@ impl RunDriver {
             Err(error) => return self.fail_run(run, error.to_string(), 0, None).await,
         };
         let tracker = Arc::new(Tracker::new(existing_model_calls));
+        let stream_sequence = self.stream_sequence(&run.id);
         let tracked_model: Arc<dyn ModelClient> = Arc::new(DurableModelClient {
             engine: self.engine.clone(),
             inner: Arc::clone(&self.model),
@@ -1345,6 +1732,13 @@ impl RunDriver {
         let sink = PersistingSink {
             engine: self.engine.clone(),
             run_id: run.id.clone(),
+            turn_base: existing_model_calls,
+            stream: RunStreamPublisher {
+                tx: self.stream.clone(),
+                run_id: run.id.clone(),
+                thread_id: run.thread_id.clone(),
+                sequence: stream_sequence,
+            },
             cancel: cancel.clone(),
             tracker: Arc::clone(&tracker),
             current_turn: Arc::new(Mutex::new(0)),
