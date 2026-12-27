@@ -24,11 +24,19 @@ use personal_agent_worker_v2::grpc::{
     BrainGrpcConfig, BrainGrpcServer, ExitStatusHandler, WorkerGrpcError, WorkerGrpcRunner,
     WorkerGrpcRunnerConfig, WorkerRunExit, WorkerRunReport,
 };
-use personal_agent_worker_v2::routing::{AttemptState, BrainState, TerminalOutcome};
+use personal_agent_worker_v2::pb;
+use personal_agent_worker_v2::pb::{
+    brain_message::Body as RawBrainBody, worker_message::Body as RawWorkerBody,
+};
+use personal_agent_worker_v2::routing::{
+    AttemptState, BrainState, JobResultPayload, TerminalOutcome,
+};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::Channel;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -46,6 +54,36 @@ impl Brain {
 
     async fn start_durable(state_path: &Path, pairing_code: &str, worker_id: &str) -> Self {
         Self::start_with_state(Some(state_path), pairing_code, worker_id).await
+    }
+
+    /// In-memory Brain accepting a raw low-level gRPC Worker with a configured
+    /// credential. Used to exercise protocol frames which the real OS-process
+    /// runner does not currently produce (artifact-backed Completed results).
+    async fn start_with_worker_credential(worker_id: &str, credential: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw-artifact Brain listener");
+        let address = listener.local_addr().expect("Brain local address");
+        let server = BrainGrpcServer::new(
+            BrainState::new(23),
+            BrainGrpcConfig::new().with_worker_credential(worker_id, credential),
+        )
+        .expect("valid raw-artifact Brain config");
+        let handle = server.handle();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            server
+                .serve_listener(listener, async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+        Self {
+            handle,
+            url: format!("http://{address}"),
+            shutdown_tx: Some(shutdown_tx),
+            join: Some(join),
+        }
     }
 
     async fn start_with_state(
@@ -862,6 +900,384 @@ async fn denied_real_worker_tool_never_starts_a_job_or_process() {
     assert_eq!(report.jobs_completed, 0);
     assert_eq!(report.jobs_failed, 0);
     assert_eq!(report.cancellations_confirmed, 0);
+    drop(backend);
+    brain.stop().await;
+}
+
+// Low-level gRPC client used only as an artifact-producing Worker peer. The
+// real OS-process runner currently reports inline Result only; this peer uses
+// the same public WorkerV2 wire protocol to upload verified artifact frames.
+async fn raw_worker_attach(
+    url: &str,
+    worker_id: &str,
+    credential: &str,
+) -> (
+    mpsc::Sender<pb::WorkerMessage>,
+    tonic::Streaming<pb::BrainMessage>,
+) {
+    let mut client = timeout(
+        WAIT,
+        pb::worker_v2_client::WorkerV2Client::<Channel>::connect(url.to_owned()),
+    )
+    .await
+    .expect("raw Worker connect bounded")
+    .expect("raw Worker connects to Brain");
+    let (tx, rx) = mpsc::channel::<pb::WorkerMessage>(32);
+    let response = timeout(WAIT, client.attach(ReceiverStream::new(rx)))
+        .await
+        .expect("raw Worker attach bounded")
+        .expect("raw Worker attaches");
+    let mut stream = response.into_inner();
+    tx.send(pb::WorkerMessage {
+        body: Some(RawWorkerBody::Hello(pb::Hello {
+            protocol_version: 2,
+            auth: Some(pb::hello::Auth::Credential(credential.to_owned())),
+            worker_id: worker_id.to_owned(),
+            instance_id: "raw-artifact-instance-1".to_owned(),
+            name: "raw-artifact-peer".to_owned(),
+            platform: std::env::consts::OS.to_owned(),
+            version: "0.1-test".to_owned(),
+            capabilities: vec!["echo".to_owned()],
+        })),
+    })
+    .await
+    .expect("send raw Worker Hello");
+    match raw_next(&mut stream).await {
+        RawBrainBody::RegisterAck(ack) => assert_eq!(ack.worker_id, worker_id),
+        other => panic!("raw Worker expected RegisterAck, got {other:?}"),
+    }
+    (tx, stream)
+}
+
+async fn raw_next(stream: &mut tonic::Streaming<pb::BrainMessage>) -> RawBrainBody {
+    match timeout(WAIT, stream.message()).await {
+        Ok(Ok(Some(message))) => message.body.expect("BrainMessage without body"),
+        Ok(Ok(None)) => panic!("raw Worker Brain stream ended unexpectedly"),
+        Ok(Err(status)) => panic!("raw Worker Brain stream error: {status}"),
+        Err(_) => panic!("raw Worker timed out waiting for Brain frame"),
+    }
+}
+
+async fn raw_send(tx: &mpsc::Sender<pb::WorkerMessage>, body: RawWorkerBody) {
+    tx.send(pb::WorkerMessage { body: Some(body) })
+        .await
+        .expect("send raw Worker frame");
+}
+
+struct RawArtifactJob {
+    job_id: String,
+    artifact_id: String,
+}
+
+/// Serve one enqueued backend job as a Worker: accept/start, upload one
+/// in-order chunk, finish the artifact, and report Completed with its verified
+/// ArtifactRef. Heartbeat/config/result acknowledgements are skipped while
+/// waiting for the next JobDispatch.
+async fn raw_serve_one_artifact_job(
+    tx: &mpsc::Sender<pb::WorkerMessage>,
+    stream: &mut tonic::Streaming<pb::BrainMessage>,
+    worker_id: &str,
+    artifact_id: &str,
+    upload_id: &str,
+    content_type: &str,
+    data: &[u8],
+) -> RawArtifactJob {
+    let dispatch = loop {
+        match raw_next(stream).await {
+            RawBrainBody::JobDispatch(dispatch) => break dispatch,
+            _ => continue,
+        }
+    };
+    let job_id = dispatch.job_id.clone();
+    raw_send(
+        tx,
+        RawWorkerBody::JobAccepted(pb::JobAccepted {
+            job_id: dispatch.job_id.clone(),
+            attempt_id: dispatch.attempt_id.clone(),
+            attempt_no: dispatch.attempt_no,
+            fence_epoch: dispatch.fence_epoch,
+            worker_id: worker_id.to_owned(),
+        }),
+    )
+    .await;
+    let start = match raw_next(stream).await {
+        RawBrainBody::JobStart(start) => start,
+        other => panic!("raw Worker expected JobStart, got {other:?}"),
+    };
+    assert_eq!(start.job_id, job_id);
+    raw_send(
+        tx,
+        RawWorkerBody::JobStarted(pb::JobStarted {
+            job_id: start.job_id.clone(),
+            attempt_id: start.attempt_id.clone(),
+            attempt_no: start.attempt_no,
+            fence_epoch: start.fence_epoch,
+            worker_id: worker_id.to_owned(),
+            start_token: start.start_token,
+            started_at_ms: 1_000,
+        }),
+    )
+    .await;
+    let sha256_hex = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data));
+    raw_send(
+        tx,
+        RawWorkerBody::ArtifactUploadBegin(pb::ArtifactUploadBegin {
+            upload_id: upload_id.to_owned(),
+            job_id: job_id.clone(),
+            attempt_id: start.attempt_id.clone(),
+            attempt_no: start.attempt_no,
+            fence_epoch: start.fence_epoch,
+            worker_id: worker_id.to_owned(),
+            artifact_id: artifact_id.to_owned(),
+            expected_size_bytes: data.len() as u64,
+            expected_sha256_hex: sha256_hex.clone(),
+            content_type: content_type.to_owned(),
+        }),
+    )
+    .await;
+    match raw_next(stream).await {
+        RawBrainBody::ArtifactUploadAck(ack) => {
+            assert_eq!(ack.upload_id, upload_id);
+            assert_eq!(ack.next_offset, 0);
+        }
+        other => panic!("raw Worker expected begin ACK, got {other:?}"),
+    }
+    raw_send(
+        tx,
+        RawWorkerBody::ArtifactUploadChunk(pb::ArtifactUploadChunk {
+            upload_id: upload_id.to_owned(),
+            offset: 0,
+            data: data.to_vec(),
+        }),
+    )
+    .await;
+    match raw_next(stream).await {
+        RawBrainBody::ArtifactUploadAck(ack) => {
+            assert_eq!(ack.upload_id, upload_id);
+            assert_eq!(ack.next_offset, data.len() as u64);
+        }
+        other => panic!("raw Worker expected chunk ACK, got {other:?}"),
+    }
+    raw_send(
+        tx,
+        RawWorkerBody::ArtifactUploadEnd(pb::ArtifactUploadEnd {
+            upload_id: upload_id.to_owned(),
+        }),
+    )
+    .await;
+    let artifact = match raw_next(stream).await {
+        RawBrainBody::ArtifactUploadComplete(complete) => {
+            assert_eq!(complete.upload_id, upload_id);
+            complete.artifact.expect("upload complete ArtifactRef")
+        }
+        other => panic!("raw Worker expected upload completion, got {other:?}"),
+    };
+    assert_eq!(artifact.artifact_id, artifact_id);
+    assert_eq!(artifact.size_bytes, data.len() as u64);
+    assert_eq!(artifact.sha256_hex, sha256_hex);
+    raw_send(
+        tx,
+        RawWorkerBody::JobResult(pb::JobResult {
+            job_id: start.job_id.clone(),
+            attempt_id: start.attempt_id.clone(),
+            attempt_no: start.attempt_no,
+            fence_epoch: start.fence_epoch,
+            worker_id: worker_id.to_owned(),
+            start_token: start.start_token,
+            terminal_id: format!("terminal-{artifact_id}"),
+            payload: Some(pb::job_result::Payload::Artifact(artifact)),
+        }),
+    )
+    .await;
+    RawArtifactJob {
+        job_id,
+        artifact_id: artifact_id.to_owned(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
+    let worker_id = "worker-artifact-text";
+    let credential = "raw-artifact-credential-0123456789";
+    let brain = Brain::start_with_worker_credential(worker_id, credential).await;
+    let (raw_tx, mut raw_stream) = raw_worker_attach(&brain.url, worker_id, credential).await;
+    assert!(brain.handle.wait_until_online(worker_id, WAIT).await);
+
+    let eligible_text = "SECRET_TEXT_BODY_π artifact line 1\nline 2 ✅";
+    let backend = Arc::new(
+        WorkerToolBackend::new(
+            brain.handle.clone(),
+            [WorkerTool::requiring_approval(
+                definition("echo"),
+                worker_id,
+                10_000,
+                "policy-worker-artifact-v1",
+            )
+            .with_utf8_text_artifacts(eligible_text.len() as u64)],
+        )
+        .expect("valid explicit UTF-8 artifact backend"),
+    );
+    let invoke = |backend: Arc<WorkerToolBackend>| async move {
+        backend
+            .execute(&call("echo", exit_args(0)), &CancelToken::new())
+            .await
+    };
+
+    // 1. Exact bytes at the configured budget boundary reach model content.
+    let task = tokio::spawn(invoke(backend.clone()));
+    let first = raw_serve_one_artifact_job(
+        &raw_tx,
+        &mut raw_stream,
+        worker_id,
+        "artifact-text-1",
+        "upload-text-1",
+        "text/plain; charset=utf-8",
+        eligible_text.as_bytes(),
+    )
+    .await;
+    let executed = timeout(WAIT, task)
+        .await
+        .expect("backend artifact-delivery task bounded")
+        .expect("backend artifact-delivery task joined");
+    match executed {
+        ToolExecutionResult::Success { content, details } => {
+            let details = details.expect("delivered metadata");
+            assert_eq!(
+                content,
+                vec![ContentBlock::Text {
+                    text: eligible_text.to_owned()
+                }]
+            );
+            assert_eq!(details["content_delivered"], true);
+            assert_eq!(details["artifact_delivery"], "utf8_text");
+            assert_eq!(details["artifact"]["artifact_id"], "artifact-text-1");
+            assert_eq!(
+                details["artifact"]["size_bytes"],
+                eligible_text.len() as u64
+            );
+            assert_eq!(
+                details["artifact"]["content_type"],
+                "text/plain; charset=utf-8"
+            );
+            assert_eq!(details["artifact"]["upload"]["job_id"], first.job_id);
+            assert_eq!(details["artifact"]["upload"]["upload_id"], "upload-text-1");
+            assert_eq!(details["job_id"], first.job_id);
+            assert!(!details.to_string().contains("SECRET_TEXT_BODY"));
+        }
+        other => panic!("real gRPC verified text artifact mapped to {other:?}"),
+    }
+    let retained = brain
+        .handle
+        .job_result(&first.job_id)
+        .await
+        .expect("Completed artifact result retained by real Brain");
+    assert_eq!(
+        retained.payload,
+        JobResultPayload::Artifact {
+            artifact_id: first.artifact_id.clone(),
+            size_bytes: eligible_text.len() as u64,
+            sha256_hex: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                eligible_text.as_bytes()
+            )),
+        }
+    );
+
+    // 2. The same configured backend must not truncate or deliver one byte over
+    //    the budget. A real uploaded, verified artifact remains metadata-only.
+    let oversized = format!("{eligible_text}!");
+    let task = tokio::spawn(invoke(backend.clone()));
+    let second = raw_serve_one_artifact_job(
+        &raw_tx,
+        &mut raw_stream,
+        worker_id,
+        "artifact-text-over",
+        "upload-text-over",
+        "text/plain",
+        oversized.as_bytes(),
+    )
+    .await;
+    let executed = timeout(WAIT, task)
+        .await
+        .expect("oversize artifact task bounded")
+        .expect("oversize artifact task joined");
+    match executed {
+        ToolExecutionResult::Success { content, details } => {
+            let details = details.expect("fallback metadata");
+            assert_eq!(details["content_delivered"], false);
+            assert_eq!(details["artifact_delivery"], "metadata_only_fallback");
+            assert_eq!(
+                details["artifact_delivery_reason"],
+                "exceeds_configured_limit"
+            );
+            assert_eq!(details["artifact"]["artifact_id"], second.artifact_id);
+            assert_eq!(details["artifact"]["size_bytes"], oversized.len() as u64);
+            match content.as_slice() {
+                [ContentBlock::Text { text }] => {
+                    assert!(text.contains("exceeds_configured_limit"));
+                    assert!(text.contains("not truncated or inlined"));
+                    assert!(!text.contains("SECRET_TEXT_BODY"));
+                }
+                other => panic!("oversize artifact output shape {other:?}"),
+            }
+        }
+        other => panic!("real gRPC oversized verified artifact mapped to {other:?}"),
+    }
+    let stored = brain
+        .handle
+        .stored_artifact(&second.artifact_id)
+        .await
+        .expect("oversized-but-verified object remains stored intact");
+    assert_eq!(stored.bytes, oversized.as_bytes());
+
+    // 3. Default MetadataOnly stays default through real execute: even valid
+    //    textual bytes are absent from content and details.
+    let default_backend = Arc::new(
+        WorkerToolBackend::new(
+            brain.handle.clone(),
+            [WorkerTool::requiring_approval(
+                definition("echo"),
+                worker_id,
+                10_000,
+                "policy-worker-artifact-v1",
+            )],
+        )
+        .expect("valid default metadata-only backend"),
+    );
+    let task = tokio::spawn(invoke(default_backend.clone()));
+    let third = raw_serve_one_artifact_job(
+        &raw_tx,
+        &mut raw_stream,
+        worker_id,
+        "artifact-text-default",
+        "upload-text-default",
+        "text/plain",
+        eligible_text.as_bytes(),
+    )
+    .await;
+    let executed = timeout(WAIT, task)
+        .await
+        .expect("default metadata artifact task bounded")
+        .expect("default metadata artifact task joined");
+    match executed {
+        ToolExecutionResult::Success { content, details } => {
+            let details = details.expect("default artifact metadata");
+            assert_eq!(details["content_delivered"], false);
+            assert_eq!(details["artifact_delivery"], "metadata_only");
+            assert_eq!(details["artifact"]["artifact_id"], third.artifact_id);
+            match content.as_slice() {
+                [ContentBlock::Text { text }] => {
+                    assert!(text.contains("not inlined"));
+                    assert!(!text.contains("SECRET_TEXT_BODY"));
+                }
+                other => panic!("default real gRPC artifact output shape {other:?}"),
+            }
+            assert!(!details.to_string().contains("SECRET_TEXT_BODY"));
+        }
+        other => panic!("real gRPC default metadata artifact mapped to {other:?}"),
+    }
+
+    drop(raw_tx);
+    drop(default_backend);
     drop(backend);
     brain.stop().await;
 }

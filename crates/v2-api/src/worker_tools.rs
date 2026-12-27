@@ -11,12 +11,16 @@
 //! [ToolBackend::execute] and never calls it twice for that effect. This
 //! adapter never retries an enqueued job. A definitive Worker Completed inline
 //! result becomes one model text block. A verified artifact result becomes a
-//! successful, bounded metadata descriptor: its bytes are checked by
-//! BrainGrpcHandle::resolved_job_result but are deliberately not inlined into
-//! model content. Locally observed failure to enqueue is a definite tool
-//! failure; loss of a trustworthy terminal outcome, verification failure, or
-//! expiry of the caller's timeout is conservative Unknown, never a retry and
-//! never a fabricated cancellation.
+//! successful, bounded metadata descriptor by default: its bytes are checked by
+//! BrainGrpcHandle::resolved_job_result but not inlined into model content.
+//! A tool may explicitly opt in via `WorkerTool::with_utf8_text_artifacts`: only
+//! a verified Completed artifact with a recognized textual media type, strict
+//! UTF-8 bytes, and a length within the 1 MiB-capped budget becomes exact text;
+//! all other artifacts keep metadata-only delivery with a stable reason and are
+//! never truncated or decoded lossily. Locally observed failure to enqueue is a
+//! definite tool failure; loss of a trustworthy terminal outcome, verification
+//! failure, or expiry of the caller's timeout is conservative Unknown, never a
+//! retry and never a fabricated cancellation.
 //!
 //! Security boundary: this adapter is an execution port, not an authorization
 //! decision point of its own. The Engine calls approval_requirement before
@@ -49,6 +53,9 @@ use uuid::Uuid;
 /// Upper bound for a configured per-invocation Worker tool timeout (24 hours).
 pub const MAX_WORKER_TOOL_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// Upper bound for an explicit UTF-8 text artifact delivery budget (1 MiB).
+pub const MAX_WORKER_TEXT_ARTIFACT_BYTES: u64 = 1024 * 1024;
+
 /// Whether an invocation of a configured Worker tool needs durable approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerToolApproval {
@@ -56,6 +63,24 @@ pub enum WorkerToolApproval {
     Required,
     /// Explicitly pre-authorize this configured tool.
     NotRequired,
+}
+
+/// How a verified artifact result is exposed to the model.
+///
+/// The safe default is metadata only. Delivering text is an explicit per-tool
+/// opt-in and still requires a verified Completed artifact, a recognized
+/// textual media type, strict UTF-8 and a byte count within the configured
+/// budget. Binary artifacts are never decoded or guessed into model text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerArtifactDelivery {
+    /// Return a verified descriptor and provenance only. Bytes stay out of the
+    /// model transcript and tool details.
+    MetadataOnly,
+    /// Deliver the exact bytes as one text block only when the Worker-declared
+    /// media type is recognized textual, the bytes are strict UTF-8, and their
+    /// length is at most `max_bytes` (configured in `1..=MAX_WORKER_TEXT_ARTIFACT_BYTES`).
+    /// Otherwise return the same metadata-only success with a stable reason.
+    Utf8Text { max_bytes: u64 },
 }
 
 /// One model-facing tool bound to exactly one Worker.
@@ -74,6 +99,8 @@ pub struct WorkerTool {
     pub approval: WorkerToolApproval,
     /// Stable policy version bound into approval when approval is required.
     pub policy_version: String,
+    /// Model delivery policy for a verified artifact result.
+    pub artifact_delivery: WorkerArtifactDelivery,
 }
 
 impl WorkerTool {
@@ -90,6 +117,7 @@ impl WorkerTool {
             timeout_ms,
             approval: WorkerToolApproval::Required,
             policy_version: policy_version.into(),
+            artifact_delivery: WorkerArtifactDelivery::MetadataOnly,
         }
     }
 
@@ -100,6 +128,16 @@ impl WorkerTool {
     /// command template.
     pub fn without_approval(mut self) -> Self {
         self.approval = WorkerToolApproval::NotRequired;
+        self
+    }
+
+    /// Opt in to bounded, exact UTF-8 delivery of verified textual artifacts.
+    ///
+    /// `max_bytes` must be in `1..=MAX_WORKER_TEXT_ARTIFACT_BYTES`. Artifacts
+    /// that are non-textual, invalid UTF-8, or larger than this budget are not
+    /// truncated; they keep metadata-only delivery with a reason in `details`.
+    pub fn with_utf8_text_artifacts(mut self, max_bytes: u64) -> Self {
+        self.artifact_delivery = WorkerArtifactDelivery::Utf8Text { max_bytes };
         self
     }
 }
@@ -117,6 +155,10 @@ pub enum WorkerToolConfigError {
     ZeroTimeout { name: String },
     #[error("Worker tool {name:?} timeout_ms exceeds the supported maximum of {max_ms} ms")]
     TimeoutTooLarge { name: String, max_ms: u64 },
+    #[error("Worker tool {name:?} has a zero UTF-8 text artifact delivery budget")]
+    ZeroArtifactDeliveryLimit { name: String },
+    #[error("Worker tool {name:?} UTF-8 text artifact delivery budget exceeds the supported maximum of {max_bytes} bytes")]
+    ArtifactDeliveryLimitTooLarge { name: String, max_bytes: u64 },
     #[error("Worker tool {name:?} requires approval but has an empty policy version")]
     EmptyPolicyVersion { name: String },
     #[error("Worker tool name {name:?} is declared more than once")]
@@ -166,6 +208,17 @@ impl WorkerToolBackend {
                     max_ms: MAX_WORKER_TOOL_TIMEOUT_MS,
                 });
             }
+            if let WorkerArtifactDelivery::Utf8Text { max_bytes } = tool.artifact_delivery {
+                if max_bytes == 0 {
+                    return Err(WorkerToolConfigError::ZeroArtifactDeliveryLimit { name });
+                }
+                if max_bytes > MAX_WORKER_TEXT_ARTIFACT_BYTES {
+                    return Err(WorkerToolConfigError::ArtifactDeliveryLimitTooLarge {
+                        name,
+                        max_bytes: MAX_WORKER_TEXT_ARTIFACT_BYTES,
+                    });
+                }
+            }
             if tool.approval == WorkerToolApproval::Required
                 && tool.policy_version.trim().is_empty()
             {
@@ -195,6 +248,7 @@ impl WorkerToolBackend {
         worker_id: &str,
         job_id: &str,
         timeout_ms: u64,
+        artifact_delivery: WorkerArtifactDelivery,
         cancel: &CancelToken,
     ) -> ToolExecutionResult {
         let started = Instant::now();
@@ -203,7 +257,9 @@ impl WorkerToolBackend {
         loop {
             if let Some(attempt) = self.handle.attempt(job_id).await {
                 if let Some(terminal) = attempt.terminal.clone() {
-                    return self.classify_terminal(attempt, terminal).await;
+                    return self
+                        .classify_terminal(attempt, terminal, artifact_delivery)
+                        .await;
                 }
             }
             if cancel.is_cancelled() && !cancel_accepted {
@@ -246,6 +302,7 @@ impl WorkerToolBackend {
         &self,
         attempt: AttemptRecord,
         terminal: TerminalOutcome,
+        artifact_delivery: WorkerArtifactDelivery,
     ) -> ToolExecutionResult {
         let base = json!({
             "worker_id": attempt.target_worker_id,
@@ -257,7 +314,7 @@ impl WorkerToolBackend {
         match terminal {
             TerminalOutcome::Completed { terminal_id } => {
                 let resolved = self.handle.resolved_job_result(&attempt.job_id).await;
-                completed_tool_result(&attempt, terminal_id, resolved)
+                completed_tool_result(&attempt, terminal_id, resolved, artifact_delivery)
             }
             TerminalOutcome::Failed {
                 code,
@@ -290,11 +347,75 @@ impl WorkerToolBackend {
     }
 }
 
+enum ArtifactContent {
+    MetadataOnly,
+    Text(String),
+    MetadataFallback(&'static str),
+}
+
+/// Decide whether already verified artifact bytes may be exposed to the model.
+/// This does not validate integrity or trust; the resolver must already have
+/// checked the stored object and its binding. It never truncates or lossily
+/// decodes: every non-eligible artifact keeps metadata-only delivery.
+fn classify_artifact_content(
+    content_type: &str,
+    bytes: &[u8],
+    delivery: WorkerArtifactDelivery,
+) -> ArtifactContent {
+    let WorkerArtifactDelivery::Utf8Text { max_bytes } = delivery else {
+        return ArtifactContent::MetadataOnly;
+    };
+    if !is_textual_artifact_media_type(content_type) {
+        return ArtifactContent::MetadataFallback("content_type_not_textual");
+    }
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return ArtifactContent::MetadataFallback("exceeds_configured_limit");
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => ArtifactContent::Text(text.to_owned()),
+        Err(_) => ArtifactContent::MetadataFallback("invalid_utf8"),
+    }
+}
+
+/// Conservative allowlist of Worker-declared textual media types. The media
+/// type is only a gate, never an encoding or integrity authority: the stored
+/// bytes have already been verified by the resolver and must still be strict
+/// UTF-8 within the configured byte budget.
+fn is_textual_artifact_media_type(content_type: &str) -> bool {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if essence.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    if kind.is_empty() || subtype.is_empty() || subtype.contains('/') {
+        return false;
+    }
+    match kind {
+        "text" => true,
+        "image" => subtype == "svg+xml",
+        "application" => {
+            subtype == "json"
+                || subtype.ends_with("+json")
+                || subtype == "xml"
+                || subtype.ends_with("+xml")
+        }
+        _ => false,
+    }
+}
+
 /// Pure mapping from an already verified completed payload to Engine output.
 fn completed_tool_result(
     attempt: &AttemptRecord,
     terminal_id: String,
     resolved: Result<ResolvedJobResult, JobResultResolutionError>,
+    artifact_delivery: WorkerArtifactDelivery,
 ) -> ToolExecutionResult {
     let mut details = json!({
         "worker_id": attempt.target_worker_id,
@@ -331,7 +452,17 @@ fn completed_tool_result(
                 unreachable!("artifact resolved record carries an artifact payload")
             };
             details["result_kind"] = json!("artifact");
-            details["content_delivered"] = json!(false);
+            let content = classify_artifact_content(&content_type, &bytes, artifact_delivery);
+            let delivered = matches!(content, ArtifactContent::Text(_));
+            details["content_delivered"] = json!(delivered);
+            details["artifact_delivery"] = json!(match content {
+                ArtifactContent::MetadataOnly => "metadata_only",
+                ArtifactContent::Text(_) => "utf8_text",
+                ArtifactContent::MetadataFallback(_) => "metadata_only_fallback",
+            });
+            if let ArtifactContent::MetadataFallback(reason) = &content {
+                details["artifact_delivery_reason"] = json!(reason);
+            }
             details["artifact"] = json!({
                 "artifact_id": artifact_id,
                 "size_bytes": size_bytes,
@@ -345,13 +476,19 @@ fn completed_tool_result(
                     "fence_epoch": upload.fence_epoch,
                 },
             });
+            let text = match content {
+                ArtifactContent::Text(text) => text,
+                ArtifactContent::MetadataOnly => format!(
+                    "Worker completed job {:?} with verified artifact {:?} ({} bytes, {}, content_type {:?}). The verified bytes are not inlined in model content; retrieve them through the Brain handle using this job id.",
+                    attempt.job_id, artifact_id, bytes.len(), sha256_hex, content_type
+                ),
+                ArtifactContent::MetadataFallback(reason) => format!(
+                    "Worker completed job {:?} with verified artifact {:?} ({} bytes, {}, content_type {:?}), but it was not delivered as UTF-8 text ({reason}). The verified bytes were not truncated or inlined; retrieve them through the Brain handle using this job id.",
+                    attempt.job_id, artifact_id, bytes.len(), sha256_hex, content_type
+                ),
+            };
             ToolExecutionResult::Success {
-                content: vec![ContentBlock::Text {
-                    text: format!(
-                        "Worker completed job {:?} with verified artifact {:?} ({} bytes, {}, content_type {:?}). The verified bytes are not inlined in model content; retrieve them through the Brain handle using this job id.",
-                        attempt.job_id, artifact_id, bytes.len(), sha256_hex, content_type
-                    ),
-                }],
+                content: vec![ContentBlock::Text { text }],
                 details: Some(details),
             }
         }
@@ -460,6 +597,7 @@ impl ToolBackend for WorkerToolBackend {
             &record.target_worker_id,
             &record.job_id,
             tool.timeout_ms,
+            tool.artifact_delivery,
             cancel,
         )
         .await
@@ -628,6 +766,45 @@ mod tests {
             [tool("echo", "worker-a", 1, "").without_approval()]
         )
         .is_ok());
+        assert_eq!(
+            WorkerToolBackend::new(
+                handle(),
+                [tool("echo", "worker-a", 1, "policy").with_utf8_text_artifacts(0)]
+            )
+            .unwrap_err(),
+            WorkerToolConfigError::ZeroArtifactDeliveryLimit {
+                name: "echo".into()
+            }
+        );
+        assert_eq!(
+            WorkerToolBackend::new(
+                handle(),
+                [tool("echo", "worker-a", 1, "policy")
+                    .with_utf8_text_artifacts(MAX_WORKER_TEXT_ARTIFACT_BYTES + 1)]
+            )
+            .unwrap_err(),
+            WorkerToolConfigError::ArtifactDeliveryLimitTooLarge {
+                name: "echo".into(),
+                max_bytes: MAX_WORKER_TEXT_ARTIFACT_BYTES,
+            }
+        );
+        let delivered = WorkerToolBackend::new(
+            handle(),
+            [tool("echo", "worker-a", 1, "policy")
+                .with_utf8_text_artifacts(MAX_WORKER_TEXT_ARTIFACT_BYTES)],
+        )
+        .unwrap();
+        assert_eq!(
+            delivered.tool("echo").unwrap().artifact_delivery,
+            WorkerArtifactDelivery::Utf8Text {
+                max_bytes: MAX_WORKER_TEXT_ARTIFACT_BYTES
+            }
+        );
+        assert_eq!(
+            delivered.tool("echo").unwrap().approval,
+            WorkerToolApproval::Required,
+            "artifact delivery opt-in never disables approval"
+        );
     }
 
     #[tokio::test]
@@ -805,6 +982,7 @@ mod tests {
             &attempt(Some(record.clone())),
             "terminal-1".into(),
             Ok(ResolvedJobResult::InlineJson { record }),
+            WorkerArtifactDelivery::MetadataOnly,
         );
         match out {
             ToolExecutionResult::Success { content, details } => {
@@ -857,6 +1035,7 @@ mod tests {
                     fence_epoch: 3,
                 },
             }),
+            WorkerArtifactDelivery::MetadataOnly,
         );
         match out {
             ToolExecutionResult::Success { content, details } => {
@@ -889,7 +1068,12 @@ mod tests {
             job_id: "engine-worker-job".into(),
             artifact_id: "missing".into(),
         };
-        let out = completed_tool_result(&attempt(None), "terminal-1".into(), Err(error));
+        let out = completed_tool_result(
+            &attempt(None),
+            "terminal-1".into(),
+            Err(error),
+            WorkerArtifactDelivery::Utf8Text { max_bytes: 1024 },
+        );
         match out {
             ToolExecutionResult::Unknown { message, details } => {
                 assert!(message.contains("could not be verified"));
@@ -897,6 +1081,183 @@ mod tests {
                 assert_eq!(details.unwrap()["terminal_id"], "terminal-1");
             }
             other => panic!("unverifiable result mapped to {other:?}"),
+        }
+        // Even an explicit text policy cannot turn an unverified Completed
+        // result into model content.
+    }
+
+    fn resolved_artifact(content_type: &str, bytes: &[u8]) -> ResolvedJobResult {
+        let record = JobResultRecord {
+            job_id: "engine-worker-job".into(),
+            attempt_id: "engine-worker-job#e7#a1".into(),
+            attempt_no: 1,
+            fence_epoch: 7,
+            target_worker_id: "worker-alpha".into(),
+            start_token: 9,
+            terminal_id: "terminal-1".into(),
+            payload: JobResultPayload::Artifact {
+                artifact_id: "artifact-text".into(),
+                size_bytes: bytes.len() as u64,
+                sha256_hex: "ab".repeat(32),
+            },
+        };
+        ResolvedJobResult::Artifact {
+            record,
+            content_type: content_type.into(),
+            bytes: bytes.to_vec(),
+            upload: ArtifactUploadProvenance {
+                upload_id: "upload-text".into(),
+                job_id: "engine-worker-job".into(),
+                attempt_id: "engine-worker-job#e7#a1".into(),
+                attempt_no: 1,
+                fence_epoch: 7,
+            },
+        }
+    }
+
+    fn artifact_output(
+        delivery: WorkerArtifactDelivery,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> (Vec<ContentBlock>, Value) {
+        match completed_tool_result(
+            &attempt(None),
+            "terminal-1".into(),
+            Ok(resolved_artifact(content_type, bytes)),
+            delivery,
+        ) {
+            ToolExecutionResult::Success { content, details } => {
+                (content, details.expect("artifact metadata"))
+            }
+            other => panic!("verified artifact mapped to {other:?}"),
+        }
+    }
+
+    fn delivered_text(content: &[ContentBlock], details: &Value) -> String {
+        assert_eq!(details["result_kind"], "artifact");
+        assert_eq!(details["content_delivered"], true);
+        assert_eq!(details["artifact_delivery"], "utf8_text");
+        assert!(details.get("artifact_delivery_reason").is_none());
+        match content {
+            [ContentBlock::Text { text }] => text.clone(),
+            other => panic!("delivered artifact must be exactly one text block: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explicit_utf8_policy_delivers_exact_verified_text_while_default_stays_metadata_only() {
+        let body = "SECRET_BODY_MARKER_π\n{\"ok\":true}\n";
+        let bytes = body.as_bytes();
+        for content_type in [
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "TEXT/CSV; charset=UTF-8",
+            "application/json",
+            "application/problem+json; charset=utf-8",
+            "application/xml",
+            "image/svg+xml",
+        ] {
+            let (content, details) = artifact_output(
+                WorkerArtifactDelivery::Utf8Text {
+                    max_bytes: bytes.len() as u64,
+                },
+                content_type,
+                bytes,
+            );
+            assert_eq!(
+                content,
+                vec![ContentBlock::Text { text: body.into() }],
+                "configured UTF-8 delivery is exact for {content_type}"
+            );
+            assert_eq!(delivered_text(&content, &details), body);
+            assert_eq!(details["artifact"]["content_type"], content_type);
+            assert_eq!(details["artifact"]["size_bytes"], bytes.len());
+            assert_eq!(details["artifact"]["upload"]["upload_id"], "upload-text");
+            assert_eq!(details["artifact"]["upload"]["job_id"], "engine-worker-job");
+            assert_eq!(details["artifact"]["upload"]["fence_epoch"], 7);
+            assert!(
+                !details.to_string().contains("SECRET_BODY_MARKER"),
+                "delivered bytes stay in model content, never in details"
+            );
+        }
+
+        // The default and pre-existing constructor meaning is metadata only,
+        // even when the verified artifact would be eligible for text delivery.
+        let (content, details) =
+            artifact_output(WorkerArtifactDelivery::MetadataOnly, "text/plain", bytes);
+        assert_eq!(details["content_delivered"], false);
+        assert_eq!(details["artifact_delivery"], "metadata_only");
+        assert!(details.get("artifact_delivery_reason").is_none());
+        match content.as_slice() {
+            [ContentBlock::Text { text }] => {
+                assert!(text.contains("not inlined"));
+                assert!(text.contains("artifact-text"));
+                assert!(!text.contains("SECRET_BODY_MARKER"));
+            }
+            other => panic!("default artifact output changed shape: {other:?}"),
+        }
+        assert!(
+            WorkerTool::requiring_approval(definition("echo"), "worker-alpha", 1, "policy")
+                .artifact_delivery
+                == WorkerArtifactDelivery::MetadataOnly
+        );
+    }
+
+    #[test]
+    fn text_policy_falls_back_without_truncating_nontext_oversize_or_invalid_utf8() {
+        let invalid_utf8 = [b'a', 0xff, b'b'];
+        let cases: [(&str, &[u8], u64, &str); 9] = [
+            ("text/plain", b"four", 3, "exceeds_configured_limit"),
+            (
+                "application/octet-stream",
+                b"SECRET_BODY_MARKER text-like but not textual",
+                1024,
+                "content_type_not_textual",
+            ),
+            (
+                "image/png",
+                b"SECRET_BODY_MARKER ascii is not an image text policy",
+                1024,
+                "content_type_not_textual",
+            ),
+            ("text/plain", &invalid_utf8, 1024, "invalid_utf8"),
+            ("application/json", &[0xff], 1024, "invalid_utf8"),
+            ("text/", b"text", 1024, "content_type_not_textual"),
+            ("+json", b"{}", 1024, "content_type_not_textual"),
+            (
+                "text/plain extra",
+                b"text",
+                1024,
+                "content_type_not_textual",
+            ),
+            ("image/foo+xml", b"<x/>", 1024, "content_type_not_textual"),
+        ];
+        for (content_type, bytes, max_bytes, reason) in cases {
+            let (content, details) = artifact_output(
+                WorkerArtifactDelivery::Utf8Text { max_bytes },
+                content_type,
+                bytes,
+            );
+            assert_eq!(
+                details["content_delivered"], false,
+                "{content_type}: {reason}"
+            );
+            assert_eq!(details["artifact_delivery"], "metadata_only_fallback");
+            assert_eq!(details["artifact_delivery_reason"], reason);
+            assert_eq!(details["artifact"]["size_bytes"], bytes.len());
+            match content.as_slice() {
+                [ContentBlock::Text { text }] => {
+                    assert!(text.contains(reason), "{text}");
+                    assert!(text.contains("not truncated or inlined"), "{text}");
+                    assert!(!text.contains("SECRET_BODY_MARKER"), "{text}");
+                    assert!(
+                        !text.contains('\u{fffd}'),
+                        "must never decode lossily: {text}"
+                    );
+                }
+                other => panic!("fallback artifact output changed shape: {other:?}"),
+            }
+            assert!(!details.to_string().contains("SECRET_BODY_MARKER"));
         }
     }
 }

@@ -31,8 +31,10 @@
 //!   Engine [`ToolBackend`] adapter over one Brain handle. It binds each tool
 //!   name to an explicit Worker and approval policy, awaits real Worker jobs
 //!   without retry, maps definitive inline success/failure/cancellation, and
-//!   reports unknown on unconfirmed timeouts or unverifiable results. It is not
-//!   wired automatically by run_from_env or any default deployment.
+//!   reports unknown on unconfirmed timeouts or unverifiable results. Verified
+//!   artifact bytes stay metadata-only by default; a tool may explicitly opt in
+//!   to exact bounded UTF-8 text delivery for recognized textual media types.
+//!   It is not wired automatically by run_from_env or any default deployment.
 //!
 //! [`ToolBackend`]: personal_agent_engine::ToolBackend
 //!
@@ -174,6 +176,6 @@ pub use service::{
     ENV_DATA_DIR, ENV_SYSTEM_PROMPT,
 };
 pub use worker_tools::{
-    WorkerTool, WorkerToolApproval, WorkerToolBackend, WorkerToolConfigError,
-    MAX_WORKER_TOOL_TIMEOUT_MS,
+    WorkerArtifactDelivery, WorkerTool, WorkerToolApproval, WorkerToolBackend,
+    WorkerToolConfigError, MAX_WORKER_TEXT_ARTIFACT_BYTES, MAX_WORKER_TOOL_TIMEOUT_MS,
 };

@@ -54,11 +54,11 @@ Lower-level pieces for tests/embedders:
 
 ### Optional Worker tool backend (injected library adapter)
 
-`WorkerToolBackend::new(BrainGrpcHandle, impl IntoIterator<Item = WorkerTool>) -> Result<Self, WorkerToolConfigError>` implements the Engine `ToolBackend`; inject `Arc::new(backend)` using `V2Service::with_tools` or `RunDriver::with_tools`. `new`/`from_config`/`run_from_env` do **not** construct it automatically: the caller must supply a live Brain handle and an explicit closed allowlist of tools. Each `WorkerTool` fixes the model-facing `ToolDefinition`, one explicit `target_worker_id`, `timeout_ms` in 1..=`MAX_WORKER_TOOL_TIMEOUT_MS` (24 h), `WorkerToolApproval::{Required,NotRequired}`, and a non-empty `policy_version` when approval is required. Duplicate/empty names, empty Worker ids, zero/unbounded timeouts and missing policy versions are rejected. Declarations are cloned in deterministic name order and never depend on model arguments.
+`WorkerToolBackend::new(BrainGrpcHandle, impl IntoIterator<Item = WorkerTool>) -> Result<Self, WorkerToolConfigError>` implements the Engine `ToolBackend`; inject `Arc::new(backend)` using `V2Service::with_tools` or `RunDriver::with_tools`. `new`/`from_config`/`run_from_env` do **not** construct it automatically: the caller must supply a live Brain handle and an explicit closed allowlist of tools. Each `WorkerTool` fixes the model-facing `ToolDefinition`, one explicit `target_worker_id`, `timeout_ms` in 1..=`MAX_WORKER_TOOL_TIMEOUT_MS` (24 h), `WorkerToolApproval::{Required,NotRequired}`, a non-empty `policy_version` when approval is required, and `artifact_delivery: WorkerArtifactDelivery` (default `MetadataOnly`). Duplicate/empty names, empty Worker ids, zero/unbounded timeouts, missing policy versions, and a zero or over-`MAX_WORKER_TEXT_ARTIFACT_BYTES` (1 MiB) UTF-8 text delivery budget are rejected. Declarations are cloned in deterministic name order and never depend on model arguments.
 
 `approval_requirement` returns `ApprovalRequirement::new(policy_version).with_worker(target_worker_id)` for required tools (the existing Engine binds exact run/tool/payload and re-vets after restart); `without_approval` is an explicit opt-out for a fixed trusted schema. This port is not its own authorization gate: `execute` trusts the Engine to have dispatched only after approval. Arguments must be a JSON object and are forwarded as the Worker job's `arguments_json`; the real V2 process runner interprets those as OS command coordinates. There is no fixed command template here, so keep approval required unless that target/schema is trusted. Model arguments cannot change the configured Worker/tool name/timeout/policy.
 
-`execute` allocates a fresh `engine-worker-<uuid>` job id, enqueues it once on the Brain, and polls for an authoritative terminal outcome. It never retries. Inline `Completed` content becomes one `ContentBlock::Text` containing the exact bounded JSON text, with metadata in `details`. Verified `Artifact` content becomes a `Success` text summary and `details.artifact` metadata (id/size/hash/content_type/original upload provenance) with `content_delivered=false`; the perhaps-binary bytes are **not** placed in model content and remain retrievable through the Brain job id. Completed-but-unverifiable results and local timeout expiry become `Unknown`. A running job is asked to cancel cooperatively; `Cancelled` is returned only for a confirmed terminal cancellation. Local malformed/undeclared calls fail and pre-cancelled calls cancel without enqueue. A queued offline job that cannot be cancelled stays nonterminal and reaches conservative `Unknown`, never fabricated cancellation. Backend timeouts call `cancel_job` best-effort but do not wait for confirmation or alter the Brain's terminal state.
+`execute` allocates a fresh `engine-worker-<uuid>` job id, enqueues it once on the Brain, and polls for an authoritative terminal outcome. It never retries. Inline `Completed` content becomes one `ContentBlock::Text` containing the exact bounded JSON text, with metadata in `details`. For a verified `Artifact`, the default `WorkerArtifactDelivery::MetadataOnly` returns a `Success` text summary and `details.artifact` metadata (id/size/hash/content_type/original upload provenance) with `content_delivered=false` and `artifact_delivery="metadata_only"`; bytes stay out of model content and details and remain retrievable through the Brain job id. `WorkerTool::with_utf8_text_artifacts(max_bytes)` is an explicit per-tool opt-in (it never disables approval): the verified bytes become exactly one `ContentBlock::Text` with `content_delivered=true`, `artifact_delivery="utf8_text"`, and unchanged provenance in `details` when the declared media type is a recognized textual type (`text/*`, `application/json`, `application/*+json`, `application/xml`, `application/*+xml`, or `image/svg+xml`), the bytes are strict UTF-8, and `len <= max_bytes <= MAX_WORKER_TEXT_ARTIFACT_BYTES`. This is an explicit bounded delivery decision, not an assertion that the UTF-8 payload is semantically safe or well-formed JSON/XML. Oversize, non-textual, or invalid UTF-8 artifacts are never truncated or lossily decoded: they return `Success` metadata with `content_delivered=false`, `artifact_delivery="metadata_only_fallback"`, `artifact_delivery_reason` (`exceeds_configured_limit`, `content_type_not_textual`, or `invalid_utf8`), and a summary naming the reason. Binary bytes are never guessed into text. Completed-but-unverifiable results and local timeout expiry become `Unknown`. A running job is asked to cancel cooperatively; `Cancelled` is returned only for a confirmed terminal cancellation. Local malformed/undeclared calls fail and pre-cancelled calls cancel without enqueue. A queued offline job that cannot be cancelled stays nonterminal and reaches conservative `Unknown`, never fabricated cancellation. Backend timeouts call `cancel_job` best-effort but do not wait for confirmation or alter the Brain's terminal state.
 
 ## Routes (JSON + SSE: committed state and ephemeral deltas)
 
@@ -538,16 +538,17 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **65 tests** in the current
-package run: 10 lib unit tests (2 `events` cursor/config + 8 `worker_tools`
-allowlist/approval/error/timeout/pure-mapping tests), 27 real-HTTP/SSE tests in
-`tests/api.rs`, 18 real-HTTP session-auth tests in `tests/auth.rs`, 7
-pagination tests in `tests/pagination.rs`, and 3 real Brain gRPC + real Worker
-process tests in `tests/worker_tools.rs`. The first uses the actual Worker runner
-and OS processes for inline success (zero exit), definitive failure (nonzero
-exit), and cancellation only after confirmed process exit; it also checks the
-`Arc<dyn ToolBackend>` injection type. The other two drive a real Engine
-`RunDriver` with a scripted `ModelClient` and the injected `WorkerToolBackend`:
+`cargo test --offline -p personal-agent-v2-api` — **68 tests** in the current
+package run: 12 lib unit tests (2 `events` cursor/config + 10 `worker_tools`
+allowlist/approval/error/timeout/extreme-boundary/artifact-delivery pure-mapping
+tests), 27 real-HTTP/SSE tests in `tests/api.rs`, 18 real-HTTP session-auth tests
+in `tests/auth.rs`, 7 pagination tests in `tests/pagination.rs`, and 4 real Brain
+gRPC integration tests in `tests/worker_tools.rs`. The direct-process test uses
+the actual Worker runner and OS processes for inline success (zero exit),
+definitive failure (nonzero exit), and cancellation only after confirmed process
+exit; it also checks the `Arc<dyn ToolBackend>` injection type. Two tests drive
+a real Engine `RunDriver` with a scripted `ModelClient` and the injected
+`WorkerToolBackend`:
 - `real_worker_tool_approval_survives_full_restart_and_executes_once` parks the
   tool at `WaitKind::Approval`, checks the durable policy/Worker/payload binding,
   and proves zero tool effects and zero Worker jobs before approval. After
@@ -561,8 +562,19 @@ exit), and cancellation only after confirmed process exit; it also checks the
   approval, lets the model finish after the error tool result, and checks no
   tool effect and a real Worker report with zero started jobs.
 
-These are direct RunDriver tests, not a claim that the HTTP binary configures
-Worker tools by default or that an HTTP submission exercises model->approval->Worker. The pagination tests cover bounded
+The fourth test, `real_grpc_verified_text_artifact_delivery_honors_policy_and_budget`,
+starts a real in-memory tonic Brain and uses a low-level protocol-conformant
+raw Worker peer (not an OS-process runner: the stock runner currently reports
+inline results only) to upload real artifact chunks and send Completed with
+the returned ArtifactRef. It exercises three real `execute` calls: valid UTF-8
+text exactly at the configured budget becomes exact model text; one byte over
+budget remains a stored, verified artifact but returns `metadata_only_fallback`
+with no truncation or body leakage; the default MetadataOnly policy returns
+the descriptor only. The pure tests additionally cover every textual media-type
+accepted, malformed types, invalid UTF-8, and ordinary non-text binary types.
+
+These are injected-backend tests, not a claim that the HTTP binary configures
+Worker tools by default or that an HTTP submission exercises model->approval->Worker. Only the opted-in strict UTF-8 textual subset is delivered; binary/image artifact bytes are not model-delivered. The pagination tests cover bounded
 `after_seq`/`limit` message pages (multi-page walk, non-contiguous and exact
 boundary cursors, empty/terminal pages, mid-walk append, trailing partial line,
 malformed middle line -> `500 integrity_error`, strict 400 validation), default
