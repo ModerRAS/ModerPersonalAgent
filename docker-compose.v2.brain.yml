@@ -1,0 +1,67 @@
+# Experimental V2 Brain ONLY (not production hardened).
+# Brain and Worker are independent deployments. Do NOT merge this file with
+# docker-compose.v2.worker.yml: there is no shared Compose project or network.
+#
+# Prepare:
+#   cp deploy/v2/brain.env.example deploy/v2/brain.env   # fill secrets, chmod 600
+#   mkdir -p deploy/v2/secrets                          # optional TLS PEM files
+#   docker compose -f docker-compose.v2.brain.yml up -d --build
+# See deploy/v2/README.md for TLS, backup, pairing and credential limits.
+name: personal-agent-v2-brain
+
+services:
+  brain:
+    build:
+      context: .
+      dockerfile: Dockerfile.v2.brain
+    image: personal-agent-v2-brain:local
+    restart: unless-stopped
+    # Root filesystem is read-only. Only the named /data volume (SQLite +
+    # artifacts) and a small /tmp tmpfs are writable.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    env_file:
+      - ./deploy/v2/brain.env
+    environment:
+      # Docker port publishing targets the container IP, so inside the
+      # container the listener is non-loopback. Host exposure stays loopback
+      # only (host_ip 127.0.0.1 below); for remote Workers use TLS/mTLS + firewall.
+      PA_V2_BRAIN_BIND: 0.0.0.0:50071
+      # Durable SQLite state on the named volume. Without this the Brain would
+      # be in-memory only. Keep it on /data; update paths if you remap the volume.
+      PA_V2_BRAIN_DB: /data/brain.sqlite3
+    ports:
+      - name: v2-grpc
+        target: 50071
+        host_ip: 127.0.0.1
+        published: "${PA_V2_BRAIN_HOST_PORT:-50071}"
+        protocol: tcp
+    volumes:
+      - type: volume
+        source: brain-data
+        target: /data
+      # Read-only TLS PEM directory. Empty by default; place PEM files here and
+      # reference them as /run/secrets/<name> from deploy/v2/brain.env.
+      - type: bind
+        source: ./deploy/v2/secrets
+        target: /run/secrets
+        read_only: true
+    # v2-node handles SIGINT as graceful shutdown (Tini forwards it).
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  brain-data:
+    # Fixed volume name so stopping/recreating the project keeps the Brain data.
+    name: personal-agent-v2-brain-data

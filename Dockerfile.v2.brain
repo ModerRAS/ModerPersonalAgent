@@ -1,0 +1,66 @@
+# syntax=docker/dockerfile:1
+# Experimental V2 Brain image (not production hardened). Build from the repo root:
+#   docker build -f Dockerfile.v2.brain -t personal-agent-v2-brain:local .
+#
+# Final runtime holds ONLY personal-agent-v2-brain plus Debian slim,
+# ca-certificates and tini. There is no Worker binary, no Chromium, no cargo.
+# BuildKit is required (cache mounts and the per-Dockerfile ignore file
+# Dockerfile.v2.brain.dockerignore).
+
+ARG RUST_IMAGE=rust:1-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
+ENV CARGO_TERM_COLOR=always \
+    CARGO_INCREMENTAL=0
+
+# worker-v2's build script runs tonic-build, which invokes protoc.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# rust-toolchain.toml requests channel = "stable"; drop it in the builder so
+# rustup uses the toolchain baked into RUST_IMAGE instead of installing another
+# floating stable. RUST_IMAGE is the official floating rust:1-bookworm tag
+# (same as the root Dockerfile), not a digest-pinned toolchain.
+RUN rm -f rust-toolchain.toml
+# Cargo.lock covers the whole workspace, so --locked requires every workspace
+# member's manifest to stay present. The per-Dockerfile ignore file allowlists
+# only the manifests and workspace crate sources (no tests, docs, web, deploy,
+# VCS data or other repository files). Only the selected V2 binary is compiled.
+COPY crates ./crates
+
+# --locked keeps Cargo.lock authoritative. Build only the Brain binary.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p personal-agent-v2-node --bin personal-agent-v2-brain \
+    && install -d /out \
+    && cp target/release/personal-agent-v2-brain /out/personal-agent-v2-brain
+
+FROM ${RUNTIME_IMAGE} AS runtime
+ARG PA_V2_BRAIN_UID=10001
+ARG PA_V2_BRAIN_GID=10001
+
+# Minimal runtime: CA roots for any outbound TLS, tini as PID 1. No shell tools
+# are added for jobs (this image has no jobs; it is the Brain).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid "${PA_V2_BRAIN_GID}" pa-v2-brain \
+    && useradd --uid "${PA_V2_BRAIN_UID}" --gid "${PA_V2_BRAIN_GID}" \
+        --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin pa-v2-brain \
+    && install -d -o "${PA_V2_BRAIN_UID}" -g "${PA_V2_BRAIN_GID}" -m 0700 /data
+
+# Exactly one binary: Brain. The Worker binary is neither built nor copied here.
+COPY --from=builder /out/personal-agent-v2-brain /usr/local/bin/personal-agent-v2-brain
+
+USER ${PA_V2_BRAIN_UID}:${PA_V2_BRAIN_GID}
+WORKDIR /data
+EXPOSE 50071
+# Docker stop / compose stop then sends SIGINT, which v2-node handles as its
+# graceful shutdown signal; tini forwards it and reaps child processes.
+STOPSIGNAL SIGINT
+# Exec-form entrypoint: no shell wrapper, tini is PID 1 and forwards signals.
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/personal-agent-v2-brain"]

@@ -1,0 +1,58 @@
+# Experimental V2 Worker ONLY (not production hardened).
+# Separate Compose project from docker-compose.v2.brain.yml; there is no Brain
+# service, no implicit service-name DNS and no shared network. The Worker URL is
+# never defaulted here: PA_V2_WORKER_BRAIN_URL must come from deploy/v2/worker.env.
+#
+# Prepare:
+#   cp deploy/v2/worker.env.example deploy/v2/worker.env   # set explicit URL + auth
+#   chmod 600 deploy/v2/worker.env
+#   docker compose -f docker-compose.v2.worker.yml up -d --build
+# See deploy/v2/README.md for host-network/TLS/cgroup limits.
+name: personal-agent-v2-worker
+
+services:
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.v2.worker
+    image: personal-agent-v2-worker:local
+    # A permanent config/auth rejection exits non-zero; check logs rather than
+    # letting an unbounded restart loop hide it.
+    restart: on-failure
+    # Linux host networking: the Worker has no inbound listener, and this lets it
+    # reach a same-host Brain published on 127.0.0.1 by docker-compose.v2.brain.yml.
+    # For a remote Brain set the explicit URL in worker.env. Docker Desktop does
+    # not enable host networking by default; use a native/systemd Worker there.
+    network_mode: host
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    # Ephemeral writable paths only; there is no persistent Worker volume and
+    # the Worker never writes a paired credential to disk. Jobs inherit cwd
+    # /workspace, so outputs disappear when the container stops. noexec on
+    # /workspace and /tmp blocks running binaries from them; mount an explicit
+    # volume or adjust options if jobs must execute artifacts there.
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /workspace:rw,noexec,nosuid,nodev,size=256m,mode=1777
+    env_file:
+      # Must define PA_V2_WORKER_BRAIN_URL explicitly plus one auth mode.
+      - ./deploy/v2/worker.env
+    volumes:
+      # Read-only TLS PEM directory for https:// and mutual TLS files referenced
+      # by worker.env (/run/secrets/<name>).
+      - type: bind
+        source: ./deploy/v2/secrets
+        target: /run/secrets
+        read_only: true
+    # v2-node handles SIGINT as graceful shutdown (Tini forwards it).
+    stop_signal: SIGINT
+    stop_grace_period: 45s
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

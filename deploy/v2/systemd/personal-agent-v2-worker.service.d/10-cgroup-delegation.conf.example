@@ -1,0 +1,22 @@
+# OPTIONAL, host-specific cgroup v2 delegation example. It is NOT installed or
+# enabled by the assets in this directory and was NOT executed in a real
+# systemd/cgroup environment during the static verification of this change.
+#
+# Copy only if you intentionally want per-job cgroup-v2 scopes on a Linux 5.14+
+# unified-cgroup host, to /etc/systemd/system/personal-agent-v2-worker.service.d/10-cgroup-delegation.conf
+# then run: systemctl daemon-reload && systemctl restart personal-agent-v2-worker
+# Verify: journalctl -u personal-agent-v2-worker | grep -i cgroup  (the fallback
+# warning must be absent) and inspect the job's /proc/<pid>/cgroup for pa-w-...
+# If the probe fails, worker-v2 falls back to process-group isolation and logs
+# a warning; remove this drop-in to return to the hardened default.
+#
+# Delegate=yes with User= makes systemd chown the unit's cgroup subtree to the
+# service user so it can create child cgroups. ProtectControlGroups must be
+# disabled in the same unit for that subtree to be writable; this weakens the
+# main unit's cgroup protection ONLY for this Worker service, not for Brain.
+[Service]
+Delegate=yes
+ProtectControlGroups=no
+# Default system unit path; confirm with:
+#   systemctl show -p ControlGroup personal-agent-v2-worker.service
+Environment=PA_WORKER_CGROUP_ROOT=/sys/fs/cgroup/system.slice/personal-agent-v2-worker.service

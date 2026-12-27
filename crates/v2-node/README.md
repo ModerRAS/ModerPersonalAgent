@@ -180,9 +180,12 @@ worker-v2 gRPC configuration when the process starts:
   Unreadable files are reported by variable name and OS error kind only.
 
 This crate does not generate, rotate or hot-reload certificates. Its automated
-tests cover configuration validation and missing-file errors; live TLS
-handshakes are covered by the underlying worker-v2 TLS tests, not by
-`crates/v2-node` tests.
+tests cover configuration validation and missing-file errors, and
+`tests/node_tls.rs` generates a throw-away PKI in a temporary directory to drive
+the real Brain and Worker binaries through TLS and mutual-TLS handshakes. That
+suite also checks rejection of missing/untrusted client certificates, a wrong
+domain or untrusted server CA, and that error output contains no secret or PEM
+material. The generated test keys are not production credentials.
 
 ## Enqueueing jobs (no admin API)
 
@@ -270,14 +273,32 @@ cargo clippy --offline -p personal-agent-v2-node --all-targets -- -D warnings
 5. Library CLI entry points return `Ok` on requested shutdown (Brain and
    Worker).
 
+`tests/node_tls.rs` adds four real-process TLS/mTLS tests (the full workspace
+run to date is 20 passed for this crate):
+
+1. Real Brain (server TLS) + real Worker pair over HTTPS, then the Worker keeps
+   its in-memory credential and completes a real marker job after the Brain is
+   restarted from the same durable database and PKI.
+2. Real mTLS Brain rejects both a Worker with no client certificate and one
+   signed by an untrusted client CA with bounded, secret-free failures;
+   a correctly provisioned Worker then succeeds and completes a real job.
+3. Wrong domain and untrusted server CA are rejected with bounded attempts;
+   an IP-SAN `https://127.0.0.1` Worker using the right CA then succeeds.
+4. Missing/malformed TLS configuration for both binaries fails non-zero without
+   echoing pairing codes, key paths or private-key material.
+
 Unit tests in `src/lib.rs` cover parsing/validation, default values, redacted
 `Debug` output, secret-free error messages and TLS file error handling.
 
 ## Limitations & non-goals
 
-* **Experimental, not production hardened.** No OS service manager units,
-  systemd/Windows service integration, Docker images, Helm charts, installers
-  or release packaging are provided. Run it from a shell in a test/lab setup.
+* **Experimental, not production hardened.** This crate does not ship or
+  publish Helm charts, installers, Windows services or release packages. Its
+  test/lab entry points remain plain executables. Experimental, statically
+  checked deployment skeletons live outside the crate in `deploy/v2/` (see
+  [V2 deployment assets](../../deploy/v2/README.md)); their images, Compose
+  projects and systemd units have not been built or run in this environment and
+  do not turn this crate into a supported production deployment.
 * **No admin API.** No HTTP endpoint, web UI, job submission API, metrics or
   health endpoint. Brain state is inspectable only through an embedding's
   `BrainGrpcHandle`; stdout events are the only standalone observability.
@@ -294,13 +315,17 @@ Unit tests in `src/lib.rs` cover parsing/validation, default values, redacted
   default; configure TLS/mTLS for untrusted networks and bind carefully when
   overriding `PA_V2_BRAIN_BIND`.
 * **Process supervision limits.** The Worker executes real OS commands through
-  the worker-v2 process supervisor (Windows Job Objects, Unix process-group
-  fallback). It is not a sandbox or container runtime; jobs run with the
-  Worker's OS user privileges. See worker-v2 documentation for cleanup
-  guarantees and gaps (no cgroup v2).
+  the worker-v2 process supervisor: Windows Job Objects, Linux cgroup v2 scopes
+  when a delegated writable cgroup root is detected, otherwise an explicit
+  process-group fallback with a warning. This is membership/kill confirmation,
+  not a sandbox, resource-limit controller or container runtime; jobs run with
+  the Worker's OS user privileges and can inherit its environment. See
+  worker-v2 documentation for cleanup guarantees and gaps.
 * **One Worker binary per process.** It runs the single runner loop and
   reconnects; there is no multi-worker daemon mode.
 * **Windows process tests use abrupt termination** for child processes (see
   Shutdown); a real console Ctrl-C is not automated in this crate.
-* **TLS tests are configuration-level** in this crate; live TLS/mTLS handshake
-  coverage lives in worker-v2 tests.
+* **TLS tests use a throw-away generated PKI.** Live TLS/mTLS and rejection
+  behavior are exercised against real binaries on Windows; the same Rust test
+  targets are configured for Unix CI, but production certificate lifecycle,
+  rotation, revocation and external-network exposure are not provided.

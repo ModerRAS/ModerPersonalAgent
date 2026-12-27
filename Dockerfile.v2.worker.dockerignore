@@ -1,0 +1,16 @@
+# BuildKit picks up <Dockerfile>.dockerignore automatically for
+#   docker build -f Dockerfile.v2.worker .
+# Allowlist: workspace manifests plus workspace crate sources. Every workspace
+# member manifest is kept because Cargo.lock/--locked covers the whole
+# workspace; tests, prose, VCS data, web, deploy and other repo files are not
+# sent. Keep the rules identical to the sibling V2 ignore file.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!crates/**
+# Tests and prose are not needed to compile the V2 binaries.
+crates/**/tests/
+crates/**/*.md
+crates/**/.gitignore

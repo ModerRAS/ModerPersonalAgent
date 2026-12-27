@@ -202,9 +202,18 @@ fn stderr_does_not_contain(child: &NodeChild, forbidden: &str) {
 }
 
 fn free_loopback_port() -> u16 {
-    let listener =
-        std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
-    listener.local_addr().expect("listener address").port()
+    // See node_tls.rs: reserve fixed-rebind test addresses from a private
+    // non-ephemeral range instead of releasing an OS ephemeral port to racers.
+    static NEXT_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for _ in 0..12_000 {
+        let slot = NEXT_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 12_000;
+        let port = 20_000 + slot as u16;
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            drop(listener);
+            return port;
+        }
+    }
+    panic!("no free loopback port in the private 20000..32000 test range");
 }
 
 fn worker_url(addr: SocketAddr) -> String {

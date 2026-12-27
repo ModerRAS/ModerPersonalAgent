@@ -1,0 +1,69 @@
+# syntax=docker/dockerfile:1
+# Experimental V2 Worker image (not production hardened). Build from repo root:
+#   docker build -f Dockerfile.v2.worker -t personal-agent-v2-worker:local .
+#
+# Final runtime holds ONLY personal-agent-v2-worker plus Debian slim,
+# ca-certificates and tini. There is no Brain binary, no Chromium, no cargo.
+# Jobs run as this fixed non-root UID/GID in an ephemeral /workspace tmpfs when
+# started with docker-compose.v2.worker.yml; no credential is persisted here.
+# BuildKit is required (cache mounts and the per-Dockerfile ignore file
+# Dockerfile.v2.worker.dockerignore).
+
+ARG RUST_IMAGE=rust:1-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
+ENV CARGO_TERM_COLOR=always \
+    CARGO_INCREMENTAL=0
+
+# worker-v2's build script runs tonic-build, which invokes protoc.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# rust-toolchain.toml requests channel = "stable"; drop it in the builder so
+# rustup uses the toolchain baked into RUST_IMAGE instead of installing another
+# floating stable. RUST_IMAGE is the official floating rust:1-bookworm tag
+# (same as the root Dockerfile), not a digest-pinned toolchain.
+RUN rm -f rust-toolchain.toml
+# Cargo.lock covers the whole workspace, so --locked requires every workspace
+# member's manifest to stay present. The per-Dockerfile ignore file allowlists
+# only the manifests and workspace crate sources (no tests, docs, web, deploy,
+# VCS data or other repository files). Only the selected V2 binary is compiled.
+COPY crates ./crates
+
+# --locked keeps Cargo.lock authoritative. Build only the Worker binary.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p personal-agent-v2-node --bin personal-agent-v2-worker \
+    && install -d /out \
+    && cp target/release/personal-agent-v2-worker /out/personal-agent-v2-worker
+
+FROM ${RUNTIME_IMAGE} AS runtime
+ARG PA_V2_WORKER_UID=10002
+ARG PA_V2_WORKER_GID=10002
+
+# Minimal runtime: CA roots for verifying an https:// Brain, tini as PID 1.
+# No Chromium, compilers or extra job tooling are installed. Debian slim still
+# provides /bin/sh and base utilities, so simple shell jobs work.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid "${PA_V2_WORKER_GID}" pa-v2-worker \
+    && useradd --uid "${PA_V2_WORKER_UID}" --gid "${PA_V2_WORKER_GID}" \
+        --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin pa-v2-worker \
+    && install -d -o "${PA_V2_WORKER_UID}" -g "${PA_V2_WORKER_GID}" -m 0700 /workspace
+
+# Exactly one binary: Worker. The Brain binary is neither built nor copied here.
+COPY --from=builder /out/personal-agent-v2-worker /usr/local/bin/personal-agent-v2-worker
+
+USER ${PA_V2_WORKER_UID}:${PA_V2_WORKER_GID}
+WORKDIR /workspace
+# Docker stop / compose stop sends SIGINT, which v2-node handles as graceful
+# shutdown. Worker jobs inherit this cwd; compose mounts an ephemeral tmpfs
+# over /workspace so a read-only root still leaves jobs a writable directory.
+STOPSIGNAL SIGINT
+# Exec-form entrypoint: no shell wrapper, tini is PID 1 and forwards signals.
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/personal-agent-v2-worker"]

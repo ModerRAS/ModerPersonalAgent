@@ -1,0 +1,65 @@
+# Experimental native systemd unit for the V2 Worker (Linux). This is an
+# alternative to the container, not something used inside it. Not production hardened.
+# Install to /etc/systemd/system/personal-agent-v2-worker.service.
+# Requires the real binary at /usr/local/bin/personal-agent-v2-worker, the
+# personal-agent-v2-worker user/group, and /etc/personal-agent-v2/worker.env
+# (root-owned 0600; copy deploy/v2/worker.env.example). PA_V2_WORKER_BRAIN_URL
+# is REQUIRED in that file and is never defaulted by this unit. See deploy/v2/README.md.
+[Unit]
+Description=Personal Agent V2 Worker (experimental gRPC node)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=personal-agent-v2-worker
+Group=personal-agent-v2-worker
+# v2-node accepts only --help; BRAIN_URL and credentials come from worker.env.
+ExecStart=/usr/local/bin/personal-agent-v2-worker
+EnvironmentFile=/etc/personal-agent-v2/worker.env
+# Disposable runtime directory (tmpfs /run): jobs inherit WORKDIR=/workspace in
+# the container; natively they inherit this directory unless the job specifies
+# its own cwd. Nothing here is durable and the Worker writes no credential to
+# disk. For a persistent job workspace add a drop-in with WorkingDirectory= and
+# ReadWritePaths= for the directory you prepared, owned by this service user.
+WorkingDirectory=/run/personal-agent-v2-worker
+RuntimeDirectory=personal-agent-v2-worker
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+# tokio's ctrl_c handler traps SIGINT; SIGTERM would not run the graceful path.
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=45
+
+# Hardening: no privilege gain, read-only OS, no capabilities, private /tmp.
+# No ReadWritePaths= and no StateDirectory=: only the runtime directory is
+# writable. Job cgroup containment is NOT enabled by default (see README and
+# the optional cgroup drop-in example); without delegation the Worker logs a
+# process-group fallback warning and does not claim cgroup isolation.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

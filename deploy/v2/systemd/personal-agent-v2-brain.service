@@ -1,0 +1,62 @@
+# Experimental native systemd unit for the V2 Brain (not a container replacement;
+# an alternative for Linux hosts). Not production hardened.
+# Install to /etc/systemd/system/personal-agent-v2-brain.service.
+# Requires the real binary at /usr/local/bin/personal-agent-v2-brain, the
+# personal-agent-v2-brain user/group, and /etc/personal-agent-v2/brain.env
+# (root-owned 0600; copy deploy/v2/brain.env.example). See deploy/v2/README.md.
+[Unit]
+Description=Personal Agent V2 Brain (experimental gRPC node)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=personal-agent-v2-brain
+Group=personal-agent-v2-brain
+# v2-node accepts only --help; all configuration is environment variables.
+ExecStart=/usr/local/bin/personal-agent-v2-brain
+# Must exist and contain pairing/provisioned/TLS variables as needed.
+EnvironmentFile=/etc/personal-agent-v2/brain.env
+# Fixed loopback bind by default; override via a drop-in to listen remotely
+# (only with TLS/mTLS + firewall). Durable SQLite lives only in StateDirectory.
+Environment=PA_V2_BRAIN_BIND=127.0.0.1:50071
+Environment=PA_V2_BRAIN_DB=/var/lib/personal-agent-v2-brain/brain.sqlite3
+StateDirectory=personal-agent-v2-brain
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/personal-agent-v2-brain
+# The ONLY persistent writable path of the Brain unit.
+ReadWritePaths=/var/lib/personal-agent-v2-brain
+Restart=on-failure
+RestartSec=5
+# tokio's ctrl_c handler traps SIGINT; SIGTERM would not run the graceful path.
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=30
+
+# Hardening: no privilege gain, read-only OS, no capabilities, private /tmp.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

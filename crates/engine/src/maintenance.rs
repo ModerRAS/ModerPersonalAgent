@@ -1,11 +1,17 @@
 //! Offline maintenance for a V2 data directory: consistent backups, strict
 //! restore validation and conservative object garbage collection.
 //!
-//! These routines assume the caller has quiesced all writers (stopped the Brain
-//! or acquired its exclusive maintenance gate). The engine does not yet expose
-//! such a cross-process gate; callers must not run them against a live writer.
-//! Backups are integrity-protected with SHA-256 and are not signatures: they
-//! do not prove who produced a manifest.
+//! These routines assume that all writers have been quiesced. For a live
+//! in-process [`Engine`], hold the [`crate::MaintenanceWriteGuard`] returned by
+//! [`Engine::begin_maintenance`] across the whole backup, restore or GC call:
+//! it drains admitted Engine writes and blocks new ones. These functions do
+//! not acquire that guard themselves, so callers may compose them under one
+//! guard. The guard is in-process only; for other processes or another
+//! `Engine::open` of the same directory, acquire an exclusive
+//! [`crate::MaintenanceLease`] before opening the Engine. Raw `Engine::db()`,
+//! `Engine::objects()` and `Engine::thread_path()` access bypasses the guard
+//! and must not run concurrently. Backups are integrity-protected with
+//! SHA-256 and are not signatures: they do not prove who produced a manifest.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};

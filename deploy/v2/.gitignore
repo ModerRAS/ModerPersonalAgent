@@ -1,0 +1,9 @@
+# Local secrets and generated env files for V2 deployment assets.
+# Patterns are relative to this directory (deploy/v2/).
+brain.env
+worker.env
+secrets/*
+!secrets/.gitkeep
+*.log
+*.out
+*.pid

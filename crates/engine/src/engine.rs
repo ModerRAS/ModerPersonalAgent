@@ -13,6 +13,7 @@ use sqlx::{FromRow, SqlitePool};
 use tokio::sync::Mutex;
 
 use crate::error::EngineError;
+use crate::gate::{MaintenanceWriteGuard, OperationAdmission, WriteGate};
 use crate::model::*;
 use crate::objects::ObjectStore;
 use crate::thread::{
@@ -47,6 +48,7 @@ struct EngineInner {
     db: SqlitePool,
     objects: ObjectStore,
     thread_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    gate: Arc<WriteGate>,
 }
 
 impl Engine {
@@ -90,6 +92,7 @@ impl Engine {
                 db,
                 objects,
                 thread_locks: Mutex::new(HashMap::new()),
+                gate: Arc::new(WriteGate::new()),
             }),
         };
         engine.recover_all_threads().await?;
@@ -108,6 +111,49 @@ impl Engine {
         &self.inner.db
     }
 
+    /// Enter an in-process maintenance window for this Engine instance and
+    /// all clones sharing its storage.
+    ///
+    /// Once this returns, no supported `Engine` write method is in flight and
+    /// new write calls wait. Each public persistence method acquires an
+    /// ordinary admission before touching SQLite, a thread JSONL log, staging,
+    /// or an object, so it is counted here until it returns or is cancelled.
+    /// Cold read methods are not gated and may run during maintenance.
+    ///
+    /// If another maintenance window is already claimed (including one still
+    /// draining), this returns [`EngineError::Conflict`] immediately. If this
+    /// future is cancelled while draining, the claim is released and waiting
+    /// writes are woken. Dropping the returned guard reopens the gate.
+    ///
+    /// Admission is per public Engine write call. Actor and driver cycles are
+    /// not wrapped as one admission: they pass through the gate on each
+    /// durable call, so maintenance may begin between their model/tool steps
+    /// or cold reads. Dropping an already-admitted write future releases its
+    /// admission, but is not a rollback: I/O already handed to SQLite or the
+    /// filesystem may still run. Cancel operations while they are waiting for
+    /// admission, not after they have started writing.
+    ///
+    /// The gate is in-process only. It does not replace
+    /// [`crate::MaintenanceLease`] for cross-process exclusion, and it does
+    /// not cover raw access through [`Engine::db`], [`Engine::objects`], or
+    /// [`Engine::thread_path`], nor another `Engine::open` of the same
+    /// directory. Hold this guard while calling `backup_engine` or
+    /// `collect_garbage` for a live Engine; those functions themselves keep
+    /// their existing offline contract and do not take this gate.
+    pub async fn begin_maintenance(&self) -> Result<MaintenanceWriteGuard, EngineError> {
+        self.inner.gate.begin_maintenance().await
+    }
+
+    /// Shared admission for one supported persistence operation. It must be
+    /// the first thing a public write method does, before taking a thread lock
+    /// or a database transaction, and no public write method may be called
+    /// while it is held (internal helpers are ungated and only call cold
+    /// reads). This keeps the gate free of self-deadlock and lets maintenance
+    /// drain in-flight work.
+    async fn begin_write(&self) -> OperationAdmission {
+        self.inner.gate.admit().await
+    }
+
     async fn thread_lock(&self, thread_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.inner.thread_locks.lock().await;
         locks
@@ -124,6 +170,7 @@ impl Engine {
     }
 
     pub async fn create_agent(&self, name: &str) -> Result<Agent, EngineError> {
+        let _write = self.begin_write().await;
         let name = name.trim();
         if name.is_empty() || name.len() > MAX_INLINE_NAME {
             return Err(EngineError::Conflict(
@@ -167,6 +214,7 @@ impl Engine {
         purpose: Option<&str>,
         metadata: &serde_json::Value,
     ) -> Result<ThreadInfo, EngineError> {
+        let _write = self.begin_write().await;
         let metadata_json = serde_json::to_string(metadata)?;
         if metadata_json.len() > MAX_METADATA_JSON {
             return Err(EngineError::Conflict(
@@ -370,6 +418,7 @@ impl Engine {
         thread_id: &str,
         draft: MessageDraft,
     ) -> Result<MessageEntry, EngineError> {
+        let _write = self.begin_write().await;
         let lock = self.thread_lock(thread_id).await;
         let _guard = lock.lock().await;
         let _ = self.recover_thread_locked(thread_id).await?;
@@ -396,6 +445,7 @@ impl Engine {
         thread_id: &str,
         text: impl Into<String>,
     ) -> Result<SubmittedMessage, EngineError> {
+        let _write = self.begin_write().await;
         let lock = self.thread_lock(thread_id).await;
         let _guard = lock.lock().await;
         let _ = self.recover_thread_locked(thread_id).await?;
@@ -565,6 +615,7 @@ impl Engine {
     }
 
     pub async fn recover_all_threads(&self) -> Result<Vec<(String, ThreadRecovery)>, EngineError> {
+        let _write = self.begin_write().await;
         let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM threads ORDER BY created_at, id")
             .fetch_all(&self.inner.db)
             .await?;
@@ -578,6 +629,7 @@ impl Engine {
     }
 
     pub async fn recover_thread(&self, thread_id: &str) -> Result<ThreadRecovery, EngineError> {
+        let _write = self.begin_write().await;
         let lock = self.thread_lock(thread_id).await;
         let _guard = lock.lock().await;
         self.recover_thread_locked(thread_id).await
@@ -702,6 +754,7 @@ impl Engine {
         lease_owner: &str,
         lease_ms: i64,
     ) -> Result<Option<Run>, EngineError> {
+        let _write = self.begin_write().await;
         if lease_owner.is_empty() || lease_ms <= 0 {
             return Err(EngineError::Conflict("invalid lease".into()));
         }
@@ -814,6 +867,7 @@ impl Engine {
         lease_owner: &str,
         lease_ms: i64,
     ) -> Result<Run, EngineError> {
+        let _write = self.begin_write().await;
         let now = now_ms();
         let changed = sqlx::query(
             "UPDATE runs SET lease_expires_at = ?, updated_at = ? WHERE id = ? AND status = 'running' AND lease_owner = ?"
@@ -841,6 +895,7 @@ impl Engine {
         wait_ref: Option<&str>,
         deadline_at: Option<i64>,
     ) -> Result<Run, EngineError> {
+        let _write = self.begin_write().await;
         let now = now_ms();
         let changed = sqlx::query(
             "UPDATE runs SET status = 'waiting', lease_owner = NULL, lease_expires_at = NULL, wait_kind = ?, wait_ref = ?, wait_deadline_at = ?, wait_generation = wait_generation + 1, updated_at = ? WHERE id = ? AND status = 'running' AND lease_owner = ? AND cancel_requested = 0"
@@ -873,6 +928,7 @@ impl Engine {
         wait_ref: Option<&str>,
         wait_deadline_at: Option<i64>,
     ) -> Result<Run, EngineError> {
+        let _write = self.begin_write().await;
         let now = now_ms();
         let changed = sqlx::query(
             "UPDATE runs SET status = 'waiting', wait_kind = 'approval', wait_ref = ?, wait_deadline_at = ?, lease_owner = NULL, lease_expires_at = NULL, wait_generation = wait_generation + 1, updated_at = ? WHERE id = ? AND status = 'running' AND wait_generation = ? AND cancel_requested = 0",
@@ -899,6 +955,7 @@ impl Engine {
         lease_owner: &str,
         lease_ms: i64,
     ) -> Result<Run, EngineError> {
+        let _write = self.begin_write().await;
         let now = now_ms();
         let changed = sqlx::query(
             "UPDATE runs SET status = 'running', wait_kind = NULL, wait_ref = NULL, wait_deadline_at = NULL, lease_owner = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND status = 'waiting' AND wait_generation = ? AND cancel_requested = 0"
@@ -938,6 +995,7 @@ impl Engine {
         target_key: Option<&str>,
         payload_hash: &str,
     ) -> Result<EffectAttempt, EngineError> {
+        let _write = self.begin_write().await;
         if idempotency_key.is_empty() || idempotency_key.len() > 256 {
             return Err(EngineError::Conflict("invalid idempotency key".into()));
         }
@@ -1025,6 +1083,7 @@ impl Engine {
         attempt_id: &str,
         fence_epoch: i64,
     ) -> Result<EffectAttempt, EngineError> {
+        let _write = self.begin_write().await;
         if fence_epoch < 0 {
             return Err(EngineError::Conflict("negative fence epoch".into()));
         }
@@ -1086,6 +1145,7 @@ impl Engine {
         result_hash: Option<&str>,
         error_code: Option<&str>,
     ) -> Result<EffectAttempt, EngineError> {
+        let _write = self.begin_write().await;
         if let Some(code) = error_code {
             if code.len() > 1024 {
                 return Err(EngineError::Conflict(
@@ -1144,6 +1204,7 @@ impl Engine {
         status: RunStatus,
         reason: Option<&str>,
     ) -> Result<Run, EngineError> {
+        let _write = self.begin_write().await;
         if !status.is_terminal() || status == RunStatus::Pending {
             return Err(EngineError::InvalidTransition(
                 "finish_run requires a terminal status".into(),
@@ -1226,6 +1287,7 @@ impl Engine {
         policy_version: &str,
         expires_at: Option<i64>,
     ) -> Result<Approval, EngineError> {
+        let _write = self.begin_write().await;
         if tool_call_id.is_empty() || tool_call_id.len() > 256 {
             return Err(EngineError::Conflict(
                 "invalid tool_call_id for approval".into(),
@@ -1382,6 +1444,7 @@ impl Engine {
         approve: bool,
         decided_by: &str,
     ) -> Result<Approval, EngineError> {
+        let _write = self.begin_write().await;
         let decided_by = decided_by.trim();
         if decided_by.is_empty() || decided_by.len() > 128 {
             return Err(EngineError::Conflict(
@@ -1446,6 +1509,7 @@ impl Engine {
     /// Expire pending approvals whose deadline passed. Idempotent; callers can
     /// re-run after restart to wake waiting work through durable state.
     pub async fn expire_due_approvals(&self, now: i64) -> Result<Vec<Approval>, EngineError> {
+        let _write = self.begin_write().await;
         let mut tx = self.inner.db.begin().await?;
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM approvals WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at, id",
@@ -1474,6 +1538,7 @@ impl Engine {
     /// effect reaches a real terminal outcome; cancellation never proves that
     /// an external process or model request stopped.
     pub async fn request_cancel(&self, run_id: &str) -> Result<Run, EngineError> {
+        let _write = self.begin_write().await;
         let mut tx = self.inner.db.begin().await?;
         let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?");
         let run = sqlx::query_as::<_, RunRow>(&sql)
@@ -1551,6 +1616,7 @@ impl Engine {
         reserved_micros: i64,
         budget_limit_micros: i64,
     ) -> Result<BudgetReservation, EngineError> {
+        let _write = self.begin_write().await;
         if reserved_micros < 0 || budget_limit_micros < 0 {
             return Err(EngineError::Conflict(
                 "budget amounts must be non-negative".into(),
@@ -1629,6 +1695,7 @@ impl Engine {
         reservation_id: &str,
         actual_micros: i64,
     ) -> Result<BudgetReservation, EngineError> {
+        let _write = self.begin_write().await;
         if actual_micros < 0 {
             return Err(EngineError::Conflict(
                 "actual cost must be non-negative".into(),
@@ -1669,6 +1736,7 @@ impl Engine {
         &self,
         reservation_id: &str,
     ) -> Result<BudgetReservation, EngineError> {
+        let _write = self.begin_write().await;
         let current = self.get_budget_reservation(reservation_id).await?;
         if current.state == BudgetState::Released {
             return Ok(current);
