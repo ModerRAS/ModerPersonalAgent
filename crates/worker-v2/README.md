@@ -93,7 +93,12 @@ heartbeat interval/offline timeout/config version, `fence_epoch`), `Heartbeat` /
   token and returns the frame exactly once, setting `start_sent`. Before commit (or on a second
   call) this fails and no frame is produced.
 * `on_job_started(&pb::JobStarted)` -> `Running`; `on_job_result(&pb::JobResult)` validates identity,
-  token, `terminal_id`, inline byte cap / artifact ref, then archives `Completed`;
+  token, `terminal_id`, inline byte cap / artifact ref, and only then archives `Completed` and
+  retains the validated payload in `AttemptRecord.result = Some(JobResultRecord { job_id, attempt_id,
+  attempt_no, fence_epoch, target_worker_id, start_token, terminal_id, payload })` with
+  `JobResultPayload::InlineJson { inline_json }` or `JobResultPayload::Artifact { artifact_id,
+  size_bytes, sha256_hex }`. Invalid frames save nothing; duplicate/late results and other late
+  frames for an already-terminal attempt are rejected and never overwrite the first result;
   `on_job_failed(&pb::JobFailed)` is valid while `Running` or after a sent-but-not-yet-started
   `StartCommitted` (e.g. spawn failure).
 * `request_cancel(worker_id, job_id, attempt_id, fence_epoch, reason) -> Result<pb::JobCancel, _>` —
@@ -107,6 +112,14 @@ heartbeat interval/offline timeout/config version, `fence_epoch`), `Heartbeat` /
   redispatched automatically. Other Workers are untouched.
 * `advance_fence_epoch() -> Result<u64, _>` — simulates a Brain restart: increments the epoch, makes
   every non-terminal attempt terminal `Unknown(BrainEpochSuperseded)` and clears volatile queues.
+* `AttemptRecord.result: Option<JobResultRecord>` is `Some` only for a natural `Completed` attempt
+  whose `JobResult` was accepted by this build; `Failed`, `Cancelled`, `Unknown` and legacy restored
+  attempts carry `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`).
+  `export_snapshot` writes format 2; `from_snapshot` still accepts legacy format 1 snapshots (which
+  have no results) and validates every restored result against its owning attempt (`job_id`,
+  `attempt_id`, `attempt_no`, `fence_epoch`, `target_worker_id`, `start_token`), the `Completed`
+  `terminal_id`, and the same inline-size / artifact-ref bounds as `on_job_result`. A format-1
+  snapshot carrying results, or a result on a non-`Completed` attempt, is rejected.
 
 States: `Queued / Dispatched / Accepted / StartCommitted / Running / Terminal` with
 `TerminalOutcome::{Completed, Failed, Cancelled, Unknown}`. Terminal attempts release the Worker's
@@ -379,7 +392,9 @@ let terminal = brain.wait_for_terminal("job-1", Duration::from_secs(20)).await?;
 * `BrainGrpcHandle`: `enqueue_job(JobSpec)` (enqueue; dispatch immediately if the target is live and
   idle, otherwise on its next registration), `cancel_job(job_id, reason) -> Result<bool, _>`
   (`request_cancel` + `JobCancel`; only `Running`; stays non-terminal until `JobCancelled` with
-  `exit_confirmed: true`), `attempt(job_id)`, `worker_snapshot(worker_id)`, `stored_artifact(id)`,
+  `exit_confirmed: true`), `attempt(job_id)`, `job_result(job_id) -> Option<JobResultRecord>`
+  (cloned, read-only retained result of an accepted `Completed`; payload is never logged),
+  `worker_snapshot(worker_id)`, `stored_artifact(id)`,
   `online_workers()`, `worker_presence(worker_id)` (instance, connection generation, confirmed/pending
   heartbeat config, last_seen, heartbeat/config-ACK counters), `wait_until_online(worker, timeout)`,
   `wait_for_state(job, AttemptState, timeout)`, `wait_for_terminal(job, timeout)`, `fence_epoch()`.
@@ -394,7 +409,8 @@ let terminal = brain.wait_for_terminal("job-1", Duration::from_secs(20)).await?;
   `JobAccepted` -> `accept_dispatch` + `commit_start` + `take_job_start` -> `JobStart`;
   `JobStarted`/`JobResult`/`JobFailed`/`JobCancelled` -> the matching `BrainState` handler, after which
   the next queued job of that worker is dispatched. A `JobResult` carrying an `ArtifactRef` is accepted
-  only if the store holds that artifact for the same worker with identical size and SHA-256.
+  only if the store holds that artifact for the same worker with identical size and SHA-256; the
+  accepted result is retained for `handle.job_result(job_id)`.
 * Artifact frames: `Begin` -> `ArtifactUploadAck(0)`; `Chunk` -> ACK; `End` ->
   `ArtifactUploadComplete`; `Abort` -> `ArtifactUploadAborted`; errors -> `ArtifactUploadError` with
   codes (`CHUNK_GAP`, `INCOMPLETE`, `DIGEST_MISMATCH`, ...). Chunk errors leave the upload active
@@ -431,7 +447,7 @@ let brain = server.handle();
   rejects a path-carrying config with `WorkerGrpcError::InvalidConfig` instead of dropping durability.
   `WorkerGrpcError::Persistence(String)` reports every storage/schema/corruption error.
 * `enqueue_job` returns `Result<AttemptRecord, WorkerGrpcError>` (`Routing` or `Persistence`); all
-  other handle queries and commands (`attempt`, `worker_snapshot`, `stored_artifact`, `online_workers`,
+  other handle queries and commands (`attempt`, `job_result`, `worker_snapshot`, `stored_artifact`, `online_workers`,
   `worker_presence`, `wait_until_online`, `wait_for_state`, `wait_for_terminal`, `fence_epoch`,
   `cancel_job`) work unchanged and operate on persisted records after a reopen. Workers are offline
   until they really reconnect.
@@ -440,7 +456,8 @@ let brain = server.handle();
   * `meta` - `fence_epoch`, `next_auto_worker_id`;
   * `brain_state(id = 1)` - one JSON snapshot per committed mutation: fence epoch, every
     `AttemptRecord` (job spec, lifecycle state, start token/sent flag, cancel flag, deadline,
-    terminal outcome), worker FIFO queues and in-flight slots;
+    terminal outcome and, for accepted `Completed` attempts, the retained `JobResultRecord`
+    payload/provenance), worker FIFO queues and in-flight slots;
   * `credentials` - domain-separated SHA-256 verifier -> owning worker id, never the plaintext
     credential; authentication hashes the presented credential and compares every verifier in
     constant time;
@@ -465,8 +482,9 @@ let brain = server.handle();
   with its persisted credential. Every attempt persisted as `Dispatched`, `Accepted`,
   `StartCommitted` or `Running` is restored as terminal `Unknown { reason: BrainEpochSuperseded }`:
   the crash may have happened after `JobStart` was committed/handed to the transport, so the side
-  effect is uncertain and the job is **never auto-dispatched again**. Terminal attempts and artifacts
-  keep their recorded outcome. Old-epoch frames cannot mutate the new state (`STALE_EPOCH` /
+  effect is uncertain and the job is **never auto-dispatched again**. Terminal attempts, their
+  recorded outcome and retained results, and artifacts persist across reopens. Old-epoch frames
+  cannot mutate the new state (`STALE_EPOCH` /
   attempt / routing rejection).
 * **Credentials across restart.** Persisted credential verifiers authenticate the original worker
   after reopen even when the new config omits that pairing code or credential; a config credential

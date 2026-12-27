@@ -20,7 +20,7 @@ use personal_agent_worker_v2::grpc::{
 use personal_agent_worker_v2::heartbeat::HeartbeatConfig;
 use personal_agent_worker_v2::pb;
 use personal_agent_worker_v2::routing::{
-    AttemptState, BrainState, JobSpec, TerminalOutcome, UnknownReason,
+    AttemptState, BrainState, JobResultPayload, JobSpec, TerminalOutcome, UnknownReason,
 };
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
@@ -528,6 +528,11 @@ async fn completed_job_and_artifact_survive_server_drop_and_reopen() {
         &data,
     )
     .await;
+    let expected_payload = JobResultPayload::Artifact {
+        artifact_id: artifact.artifact_id.clone(),
+        size_bytes: artifact.size_bytes,
+        sha256_hex: artifact.sha256_hex.clone(),
+    };
     tx.send(worker_msg(WorkerBody::JobResult(pb::JobResult {
         job_id: start.job_id.clone(),
         attempt_id: start.attempt_id.clone(),
@@ -560,6 +565,19 @@ async fn completed_job_and_artifact_survive_server_drop_and_reopen() {
             .bytes,
         data
     );
+    let live_result = brain
+        .handle()
+        .job_result("job-complete-a")
+        .await
+        .expect("accepted artifact result must be readable before restart");
+    assert_eq!(live_result.job_id, "job-complete-a");
+    assert_eq!(live_result.attempt_id, start.attempt_id);
+    assert_eq!(live_result.attempt_no, start.attempt_no);
+    assert_eq!(live_result.fence_epoch, start.fence_epoch);
+    assert_eq!(live_result.target_worker_id, "worker-a");
+    assert_eq!(live_result.start_token, start.start_token);
+    assert_eq!(live_result.terminal_id, "terminal-a");
+    assert_eq!(live_result.payload, expected_payload);
 
     drop(tx);
     drop(stream);
@@ -594,6 +612,15 @@ async fn completed_job_and_artifact_survive_server_drop_and_reopen() {
             terminal_id: "terminal-a".to_owned()
         })
     );
+    let recovered_result = reopened
+        .handle()
+        .job_result("job-complete-a")
+        .await
+        .expect("retained artifact result must survive durable reopen");
+    assert_eq!(recovered_result, live_result);
+    assert_eq!(recovered_result.attempt_id, recovered.attempt_id);
+    assert_eq!(Some(recovered_result.start_token), recovered.start_token);
+    assert_eq!(recovered.result, Some(recovered_result));
     let stored = reopened
         .handle()
         .stored_artifact("artifact-a")
@@ -780,6 +807,29 @@ async fn queued_jobs_survive_restart_and_execute_exactly_once_after_reconnect() 
         t2.terminal,
         Some(TerminalOutcome::Completed { .. })
     ));
+    for (job_id, attempt) in [("job-once-1", &t1), ("job-once-2", &t2)] {
+        let Some(TerminalOutcome::Completed { terminal_id }) = &attempt.terminal else {
+            panic!("{job_id} must have completed naturally");
+        };
+        let retained = second
+            .handle()
+            .job_result(job_id)
+            .await
+            .expect("a real Worker completion must retain its result");
+        assert_eq!(retained.job_id, job_id);
+        assert_eq!(retained.attempt_id, attempt.attempt_id);
+        assert_eq!(retained.attempt_no, attempt.attempt_no);
+        assert_eq!(retained.fence_epoch, attempt.fence_epoch);
+        assert_eq!(retained.target_worker_id, "worker-b");
+        assert_eq!(Some(retained.start_token), attempt.start_token);
+        assert_eq!(retained.terminal_id, *terminal_id);
+        assert_eq!(
+            retained.payload,
+            JobResultPayload::InlineJson {
+                inline_json: "{\"exit_code\":0,\"success\":true}".to_owned()
+            }
+        );
+    }
     let report2 = worker2.stop().await;
     assert_eq!(report2.exit, WorkerRunExit::Shutdown);
     assert_eq!(report2.worker_id, "worker-b");
@@ -804,6 +854,50 @@ async fn queued_jobs_survive_restart_and_execute_exactly_once_after_reconnect() 
     assert!(snapshot.queued_jobs.is_empty());
     wait_until_offline(second.handle(), "worker-b").await;
     second.stop().await;
+
+    // Reopen the same DB once more after the real Worker completions: the
+    // retained inline results and their original terminal provenance persist.
+    let mut third = start_durable(
+        &db,
+        BrainGrpcConfig::new().with_heartbeat_config(fast_heartbeat()),
+    )
+    .await;
+    let third_epoch = third.handle().fence_epoch().await;
+    assert_eq!(third_epoch, second_epoch + 1);
+    for (job_id, attempt) in [("job-once-1", &t1), ("job-once-2", &t2)] {
+        let Some(TerminalOutcome::Completed { terminal_id }) = &attempt.terminal else {
+            panic!("{job_id} must have completed naturally");
+        };
+        let retained = third
+            .handle()
+            .job_result(job_id)
+            .await
+            .unwrap_or_else(|| panic!("{job_id} result must survive durable reopen"));
+        assert_eq!(retained.job_id, job_id);
+        assert_eq!(retained.attempt_id, attempt.attempt_id);
+        assert_eq!(retained.attempt_no, attempt.attempt_no);
+        assert_eq!(
+            retained.fence_epoch, attempt.fence_epoch,
+            "terminal attempts keep their original epoch"
+        );
+        assert_eq!(retained.target_worker_id, "worker-b");
+        assert_eq!(Some(retained.start_token), attempt.start_token);
+        assert_eq!(retained.terminal_id, *terminal_id);
+        assert_eq!(
+            retained.payload,
+            JobResultPayload::InlineJson {
+                inline_json: "{\"exit_code\":0,\"success\":true}".to_owned()
+            }
+        );
+        let recovered = third
+            .handle()
+            .attempt(job_id)
+            .await
+            .expect("persisted attempt after second reopen");
+        assert_eq!(recovered.terminal, attempt.terminal);
+        assert_eq!(recovered.result, Some(retained));
+    }
+    third.stop().await;
 }
 
 // ---------------------------------------------------------------------------

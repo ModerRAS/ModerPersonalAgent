@@ -154,6 +154,48 @@ pub struct AttemptRecord {
     pub deadline_unix_ms: Option<u64>,
     /// Present exactly when `state == Terminal`.
     pub terminal: Option<TerminalOutcome>,
+    /// Retained payload of the first accepted natural completion.
+    ///
+    /// `Some` only for a `Completed` attempt whose `JobResult` was accepted by
+    /// this build. `Failed`, `Cancelled`, `Unknown`, still-running and
+    /// legacy-snapshot attempts carry `None`. The record can never be changed
+    /// by a duplicate or late frame: terminal attempts reject all further
+    /// results before this field is touched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<JobResultRecord>,
+}
+
+/// Retained payload of an accepted `JobResult`. Mirrors the wire `oneof`
+/// exactly: either bounded inline UTF-8 JSON or a verified artifact reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JobResultPayload {
+    /// Bounded inline JSON text. Non-empty and at most
+    /// `max_inline_result_bytes` at the time the result was accepted.
+    InlineJson { inline_json: String },
+    /// Reference to an artifact stored by the Brain for the same Worker.
+    Artifact {
+        artifact_id: String,
+        size_bytes: u64,
+        sha256_hex: String,
+    },
+}
+
+/// Durable, read-only record of the result that completed a job.
+///
+/// Every locating field is copied from the accepted frame and cross-checked
+/// against the owning `AttemptRecord` when a snapshot is restored. The body
+/// is never written to logs by this crate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobResultRecord {
+    pub job_id: String,
+    pub attempt_id: String,
+    pub attempt_no: u32,
+    pub fence_epoch: u64,
+    pub target_worker_id: String,
+    pub start_token: u64,
+    pub terminal_id: String,
+    pub payload: JobResultPayload,
 }
 
 impl AttemptRecord {
@@ -303,9 +345,13 @@ pub enum RoutingError {
     AttemptCounterExhausted,
 }
 
-/// Format version of [`BrainStateSnapshot`]. A snapshot with any other
-/// version is rejected instead of being partially interpreted.
-pub(crate) const BRAIN_STATE_SNAPSHOT_VERSION: u32 = 1;
+/// Format version of [`BrainStateSnapshot`] written by this build. Version 2
+/// adds the optional retained `JobResultRecord` on `AttemptRecord`. A snapshot
+/// with any other version is rejected instead of being partially interpreted.
+pub(crate) const BRAIN_STATE_SNAPSHOT_VERSION: u32 = 2;
+/// Previous snapshot format without retained job results. Still accepted on
+/// restore (its attempts simply have `result == None`); never written.
+pub(crate) const LEGACY_BRAIN_STATE_SNAPSHOT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct WorkerSlot {
@@ -422,6 +468,7 @@ impl BrainState {
             cancel_requested: false,
             deadline_unix_ms: None,
             terminal: None,
+            result: None,
         };
         self.attempts.insert(spec.job_id.clone(), record.clone());
         self.workers
@@ -730,12 +777,39 @@ impl BrainState {
         }
         validate_result_payload(result, self.max_inline_result_bytes)?;
 
+        let payload = match &result.payload {
+            Some(pb::job_result::Payload::InlineJson(inline_json)) => {
+                JobResultPayload::InlineJson {
+                    inline_json: inline_json.clone(),
+                }
+            }
+            Some(pb::job_result::Payload::Artifact(artifact)) => JobResultPayload::Artifact {
+                artifact_id: artifact.artifact_id.clone(),
+                size_bytes: artifact.size_bytes,
+                sha256_hex: artifact.sha256_hex.clone(),
+            },
+            // `validate_result_payload` rejects a missing payload above.
+            None => return Err(RoutingError::MissingResultPayload),
+        };
+        let retained = JobResultRecord {
+            job_id: result.job_id.clone(),
+            attempt_id: result.attempt_id.clone(),
+            attempt_no: result.attempt_no,
+            fence_epoch: result.fence_epoch,
+            target_worker_id: attempt.target_worker_id.clone(),
+            start_token: result.start_token,
+            terminal_id: result.terminal_id.clone(),
+            payload,
+        };
         self.finish_attempt(
             &result.job_id,
             TerminalOutcome::Completed {
                 terminal_id: result.terminal_id.clone(),
             },
         );
+        if let Some(record) = self.attempts.get_mut(&result.job_id) {
+            record.result = Some(retained);
+        }
         Ok(())
     }
 
@@ -996,6 +1070,7 @@ impl BrainState {
                 record.terminal = Some(TerminalOutcome::Unknown {
                     reason: UnknownReason::BrainEpochSuperseded,
                 });
+                record.result = None;
             }
         }
         for slot in self.workers.values_mut() {
@@ -1014,6 +1089,9 @@ impl BrainState {
         if let Some(record) = self.attempts.get_mut(job_id) {
             record.state = AttemptState::Terminal;
             record.terminal = Some(outcome);
+            // Only `on_job_result` installs a retained result, after this call.
+            // Failure, cancellation, disconnect and epoch recovery never do.
+            record.result = None;
         }
         if let Some(worker_id) = worker_id {
             if let Some(slot) = self.workers.get_mut(&worker_id) {
@@ -1025,8 +1103,10 @@ impl BrainState {
     }
 
     /// Export the complete routing state for a durable store (SQLite snapshot).
-    /// The export contains job specs, attempt lifecycle data and FIFO order, but
-    /// no credentials, pairing codes or network/connection state.
+    /// The export contains job specs, attempt lifecycle data, retained accepted
+    /// job results (bounded by `max_inline_result_bytes` or artifact references)
+    /// and FIFO order, but no credentials, pairing codes or network/connection
+    /// state. It is written as snapshot format 2.
     pub(crate) fn export_snapshot(&self) -> BrainStateSnapshot {
         BrainStateSnapshot {
             format_version: BRAIN_STATE_SNAPSHOT_VERSION,
@@ -1039,13 +1119,20 @@ impl BrainState {
     }
 
     /// Rebuild a routing state from an exported snapshot, validating the
-    /// structural invariants a persisted state must satisfy. A state that was
-    /// not produced by this version is rejected instead of being guessed at.
+    /// structural invariants a persisted state must satisfy, including every
+    /// retained result's provenance, Completed terminal id and payload bounds.
+    /// Legacy format 1 (no retained results) is accepted; any other format, a
+    /// format-1 snapshot carrying results, or a result on a non-Completed
+    /// attempt is rejected instead of being guessed at.
     pub(crate) fn from_snapshot(snapshot: BrainStateSnapshot) -> Result<Self, String> {
-        if snapshot.format_version != BRAIN_STATE_SNAPSHOT_VERSION {
+        if snapshot.format_version != BRAIN_STATE_SNAPSHOT_VERSION
+            && snapshot.format_version != LEGACY_BRAIN_STATE_SNAPSHOT_VERSION
+        {
             return Err(format!(
-                "unsupported brain-state snapshot format {}; this build supports {}",
-                snapshot.format_version, BRAIN_STATE_SNAPSHOT_VERSION
+                "unsupported brain-state snapshot format {}; this build supports {} and {}",
+                snapshot.format_version,
+                LEGACY_BRAIN_STATE_SNAPSHOT_VERSION,
+                BRAIN_STATE_SNAPSHOT_VERSION
             ));
         }
         for (worker_id, slot) in &snapshot.workers {
@@ -1094,6 +1181,19 @@ impl BrainState {
                 ));
             }
         }
+        for (job_id, attempt) in &snapshot.attempts {
+            if let Some(record) = &attempt.result {
+                if snapshot.format_version == LEGACY_BRAIN_STATE_SNAPSHOT_VERSION {
+                    return Err(format!(
+                        "brain-state snapshot format 1 must not carry a retained result for job {job_id:?}"
+                    ));
+                }
+                validate_retained_result(job_id, attempt, record, snapshot.max_inline_result_bytes)
+                    .map_err(|error| {
+                        format!("invalid retained result for job {job_id:?}: {error}")
+                    })?;
+            }
+        }
         Ok(Self {
             fence_epoch: snapshot.fence_epoch,
             max_inline_result_bytes: snapshot.max_inline_result_bytes,
@@ -1134,12 +1234,14 @@ impl BrainState {
                 record.cancel_requested = false;
                 record.deadline_unix_ms = None;
                 record.terminal = None;
+                record.result = None;
                 continue;
             }
             record.state = AttemptState::Terminal;
             record.terminal = Some(TerminalOutcome::Unknown {
                 reason: UnknownReason::BrainEpochSuperseded,
             });
+            record.result = None;
         }
         let attempts = &self.attempts;
         for slot in self.workers.values_mut() {
@@ -1193,6 +1295,71 @@ fn validate_result_payload(result: &pb::JobResult, limit: usize) -> Result<(), R
             Ok(())
         }
     }
+}
+
+/// Validate a retained result restored from a snapshot against its owning
+/// attempt. Only a Terminal `Completed` attempt may carry one, every locating
+/// field must match exactly, and the payload must satisfy the same bounds as a
+/// live `JobResult`.
+fn validate_retained_result(
+    job_id: &str,
+    attempt: &AttemptRecord,
+    record: &JobResultRecord,
+    limit: usize,
+) -> Result<(), String> {
+    if attempt.state != AttemptState::Terminal {
+        return Err(format!("attempt is {:?}, not Terminal", attempt.state));
+    }
+    let Some(TerminalOutcome::Completed { terminal_id }) = &attempt.terminal else {
+        return Err("a retained result requires a Completed terminal outcome".to_owned());
+    };
+    if record.job_id != job_id || record.job_id != attempt.job_id {
+        return Err("result job_id does not match the owning attempt".to_owned());
+    }
+    if record.attempt_id != attempt.attempt_id {
+        return Err("result attempt_id does not match the owning attempt".to_owned());
+    }
+    if record.attempt_no != attempt.attempt_no {
+        return Err("result attempt_no does not match the owning attempt".to_owned());
+    }
+    if record.fence_epoch != attempt.fence_epoch {
+        return Err("result fence_epoch does not match the owning attempt".to_owned());
+    }
+    if record.target_worker_id != attempt.target_worker_id {
+        return Err("result target_worker_id does not match the owning attempt".to_owned());
+    }
+    if attempt.start_token != Some(record.start_token) {
+        return Err("result start_token does not match the owning attempt".to_owned());
+    }
+    if record.terminal_id != *terminal_id {
+        return Err("result terminal_id does not match the Completed terminal outcome".to_owned());
+    }
+    match &record.payload {
+        JobResultPayload::InlineJson { inline_json } => {
+            if inline_json.is_empty() {
+                return Err("inline result must not be empty".to_owned());
+            }
+            if inline_json.len() > limit {
+                return Err(format!(
+                    "inline result of {} bytes exceeds the limit {limit}",
+                    inline_json.len()
+                ));
+            }
+        }
+        JobResultPayload::Artifact {
+            artifact_id,
+            sha256_hex,
+            ..
+        } => {
+            if artifact_id.trim().is_empty() {
+                return Err("artifact_id must be non-empty".to_owned());
+            }
+            if sha256_hex.len() != 64 || !sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("sha256_hex must be 64 hex characters".to_owned());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

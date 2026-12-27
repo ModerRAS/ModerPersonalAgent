@@ -16,7 +16,9 @@ use personal_agent_worker_v2::grpc::{
 };
 use personal_agent_worker_v2::heartbeat::HeartbeatConfig;
 use personal_agent_worker_v2::pb;
-use personal_agent_worker_v2::routing::{AttemptState, BrainState, JobSpec, TerminalOutcome};
+use personal_agent_worker_v2::routing::{
+    AttemptState, BrainState, JobResultPayload, JobSpec, TerminalOutcome,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -366,10 +368,38 @@ async fn pairing_register_dispatch_executes_real_process_and_reports_result() {
         .expect("terminal result");
     assert_eq!(terminal.state, AttemptState::Terminal);
     assert_eq!(terminal.target_worker_id, "worker-alpha");
-    match terminal.terminal {
-        Some(TerminalOutcome::Completed { terminal_id }) => assert!(!terminal_id.is_empty()),
+    let terminal_id = match &terminal.terminal {
+        Some(TerminalOutcome::Completed { terminal_id }) => {
+            assert!(!terminal_id.is_empty());
+            terminal_id.clone()
+        }
         other => panic!("expected Completed, got {other:?}"),
-    }
+    };
+    // The real Worker's ExitStatusHandler result is readable from the handle
+    // and carries provenance matching the terminal attempt.
+    let retained = brain
+        .handle
+        .job_result("job-echo-1")
+        .await
+        .expect("completed real Worker job must retain its result");
+    assert_eq!(retained.job_id, "job-echo-1");
+    assert_eq!(retained.attempt_id, terminal.attempt_id);
+    assert_eq!(retained.attempt_no, terminal.attempt_no);
+    assert_eq!(retained.fence_epoch, terminal.fence_epoch);
+    assert_eq!(retained.target_worker_id, "worker-alpha");
+    assert_eq!(Some(retained.start_token), terminal.start_token);
+    assert_eq!(retained.terminal_id, terminal_id);
+    assert_eq!(
+        retained.payload,
+        JobResultPayload::InlineJson {
+            inline_json: "{\"exit_code\":0,\"success\":true}".to_owned()
+        }
+    );
+    assert!(brain
+        .handle
+        .job_result("job-that-does-not-exist")
+        .await
+        .is_none());
     let report = worker.stop().await;
     assert_eq!(report.exit, WorkerRunExit::Shutdown);
     assert_eq!(report.worker_id, "worker-alpha");
@@ -1134,6 +1164,26 @@ async fn artifact_frames_are_acknowledged_verified_and_can_back_a_job_result() {
             terminal_id: "terminal-art-1".to_owned()
         })
     );
+    let retained_art = brain
+        .handle
+        .job_result("job-art-1")
+        .await
+        .expect("accepted artifact JobResult must be retained");
+    assert_eq!(retained_art.job_id, "job-art-1");
+    assert_eq!(retained_art.attempt_id, dispatch.attempt_id);
+    assert_eq!(retained_art.attempt_no, dispatch.attempt_no);
+    assert_eq!(retained_art.fence_epoch, dispatch.fence_epoch);
+    assert_eq!(retained_art.target_worker_id, "worker-art");
+    assert_eq!(Some(retained_art.start_token), terminal.start_token);
+    assert_eq!(retained_art.terminal_id, "terminal-art-1");
+    assert_eq!(
+        retained_art.payload,
+        JobResultPayload::Artifact {
+            artifact_id: "artifact-1".to_owned(),
+            size_bytes: 32,
+            sha256_hex: sha256_hex.clone(),
+        }
+    );
     // ---- second job: an unknown artifact ref is rejected, then inline works --
     brain
         .handle
@@ -1176,6 +1226,10 @@ async fn artifact_frames_are_acknowledged_verified_and_can_back_a_job_result() {
         BrainBody::Error(error) => assert_eq!(error.code, "ARTIFACT_REF_REJECTED"),
         _ => panic!("expected Error ARTIFACT_REF_REJECTED"),
     }
+    assert!(
+        brain.handle.job_result("job-art-2").await.is_none(),
+        "a rejected artifact reference must not retain a result"
+    );
     // Still Running and the stream still works: finish with an inline result.
     tx.send(worker_msg(WorkerBody::JobResult(pb::JobResult {
         job_id: start2.job_id.clone(),
@@ -1200,6 +1254,24 @@ async fn artifact_frames_are_acknowledged_verified_and_can_back_a_job_result() {
         terminal2.terminal,
         Some(TerminalOutcome::Completed { .. })
     ));
+    let retained_inline = brain
+        .handle
+        .job_result("job-art-2")
+        .await
+        .expect("inline JobResult after the rejection must be retained");
+    assert_eq!(retained_inline.job_id, "job-art-2");
+    assert_eq!(retained_inline.attempt_id, dispatch2.attempt_id);
+    assert_eq!(retained_inline.attempt_no, dispatch2.attempt_no);
+    assert_eq!(retained_inline.fence_epoch, dispatch2.fence_epoch);
+    assert_eq!(retained_inline.target_worker_id, "worker-art");
+    assert_eq!(Some(retained_inline.start_token), terminal2.start_token);
+    assert_eq!(retained_inline.terminal_id, "terminal-art-2");
+    assert_eq!(
+        retained_inline.payload,
+        JobResultPayload::InlineJson {
+            inline_json: "{\"ok\":true}".to_owned(),
+        }
+    );
     drop(tx);
     brain.stop().await;
 }

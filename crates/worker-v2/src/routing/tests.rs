@@ -1628,3 +1628,476 @@ fn unknown_jobs_frames_are_rejected_and_terminal_job_ids_cannot_be_reused() {
         vec!["b".to_owned()]
     );
 }
+
+#[test]
+fn accepted_results_are_retained_with_provenance_and_never_overwritten() {
+    let mut state = BrainState::new(5);
+    for job in ["inline", "artifact", "failed", "cancelled", "disconnected"] {
+        state.enqueue(spec(job, "w1")).unwrap();
+    }
+    let (dispatch_inline, start_inline) = run_queued_job(&mut state, "w1", "inline", 1_000);
+    assert_eq!(state.attempt("inline").unwrap().result, None);
+    let inline_json = "{\"text\":\"héllo\",\"n\":1}";
+    let good = result_from(&start_inline, "w1", "term-inline", inline_json);
+
+    // Every rejected frame leaves both the lifecycle and the retained result
+    // untouched: the attempt stays Running with no stored payload.
+    let mut wrong_token = good.clone();
+    wrong_token.start_token += 1;
+    assert!(matches!(
+        state.on_job_result(&wrong_token),
+        Err(RoutingError::StartTokenMismatch { .. })
+    ));
+    let mut wrong_epoch = good.clone();
+    wrong_epoch.fence_epoch += 1;
+    assert!(matches!(
+        state.on_job_result(&wrong_epoch),
+        Err(RoutingError::EpochMismatch { .. })
+    ));
+    let mut wrong_attempt = good.clone();
+    wrong_attempt.attempt_id.push_str("-x");
+    assert!(matches!(
+        state.on_job_result(&wrong_attempt),
+        Err(RoutingError::AttemptMismatch { .. })
+    ));
+    let mut wrong_attempt_no = good.clone();
+    wrong_attempt_no.attempt_no += 1;
+    assert!(matches!(
+        state.on_job_result(&wrong_attempt_no),
+        Err(RoutingError::AttemptNoMismatch { .. })
+    ));
+    let mut wrong_worker = good.clone();
+    wrong_worker.worker_id = "w2".into();
+    assert!(matches!(
+        state.on_job_result(&wrong_worker),
+        Err(RoutingError::WrongWorker { .. })
+    ));
+    let mut empty_terminal = good.clone();
+    empty_terminal.terminal_id = "  ".into();
+    assert_eq!(
+        state.on_job_result(&empty_terminal),
+        Err(RoutingError::InvalidTerminalId)
+    );
+    let bad_payloads = [
+        None,
+        Some(pb::job_result::Payload::InlineJson(String::new())),
+        Some(pb::job_result::Payload::InlineJson(
+            "x".repeat(state.max_inline_result_bytes() + 1),
+        )),
+        Some(pb::job_result::Payload::Artifact(pb::ArtifactRef {
+            artifact_id: " ".into(),
+            size_bytes: 1,
+            sha256_hex: "0".repeat(64),
+        })),
+        Some(pb::job_result::Payload::Artifact(pb::ArtifactRef {
+            artifact_id: "artifact-x".into(),
+            size_bytes: 1,
+            sha256_hex: "zz".into(),
+        })),
+    ];
+    for payload in bad_payloads {
+        let mut bad = good.clone();
+        bad.payload = payload;
+        assert!(state.on_job_result(&bad).is_err());
+    }
+    assert_eq!(
+        state.attempt("inline").unwrap().state,
+        AttemptState::Running
+    );
+    assert_eq!(state.attempt("inline").unwrap().result, None);
+    assert_eq!(state.attempt("inline").unwrap().terminal, None);
+
+    state.on_job_result(&good).unwrap();
+    let retained = state.attempt("inline").unwrap().clone();
+    let expected = JobResultRecord {
+        job_id: "inline".into(),
+        attempt_id: start_inline.attempt_id.clone(),
+        attempt_no: start_inline.attempt_no,
+        fence_epoch: 5,
+        target_worker_id: "w1".into(),
+        start_token: start_inline.start_token,
+        terminal_id: "term-inline".into(),
+        payload: JobResultPayload::InlineJson {
+            inline_json: inline_json.into(),
+        },
+    };
+    assert_eq!(retained.result, Some(expected.clone()));
+    assert_eq!(retained.start_token, Some(expected.start_token));
+    assert_eq!(
+        retained.terminal,
+        Some(TerminalOutcome::Completed {
+            terminal_id: "term-inline".into()
+        })
+    );
+
+    // A byte-identical replay is rejected as AlreadyTerminal and changes nothing.
+    assert_eq!(
+        state.on_job_result(&good),
+        Err(RoutingError::AlreadyTerminal {
+            job_id: "inline".into(),
+            outcome: TerminalOutcome::Completed {
+                terminal_id: "term-inline".into()
+            }
+        })
+    );
+    assert_eq!(
+        state.attempt("inline").unwrap().result,
+        Some(expected.clone())
+    );
+    // A conflicting late result (different terminal_id and payload) cannot
+    // overwrite the first accepted outcome or its retained result.
+    let mut conflicting = good.clone();
+    conflicting.terminal_id = "term-other".into();
+    conflicting.payload = Some(pb::job_result::Payload::InlineJson(
+        "{\"other\":true}".into(),
+    ));
+    assert!(matches!(
+        state.on_job_result(&conflicting),
+        Err(RoutingError::AlreadyTerminal { .. })
+    ));
+    assert_eq!(
+        state.attempt("inline").unwrap().result,
+        Some(expected.clone())
+    );
+    // Late failure and late cancel requests also leave Completed intact.
+    assert!(matches!(
+        state.on_job_failed(&failed_from(&start_inline, "w1", "LATE")),
+        Err(RoutingError::AlreadyTerminal { .. })
+    ));
+    assert!(matches!(
+        state.request_cancel("w1", "inline", &dispatch_inline.attempt_id, 5, "late"),
+        Err(RoutingError::AlreadyTerminal { .. })
+    ));
+    assert_eq!(state.attempt("inline").unwrap().result, Some(expected));
+
+    // Artifact-backed completion keeps every ArtifactRef field.
+    let (_dispatch_art, start_art) = run_queued_job(&mut state, "w1", "artifact", 2_000);
+    let sha256_hex = "0123456789abcdef".repeat(4);
+    let mut art_result = result_from(&start_art, "w1", "term-art", "{}");
+    art_result.payload = Some(pb::job_result::Payload::Artifact(pb::ArtifactRef {
+        artifact_id: "artifact-42".into(),
+        size_bytes: 4_096,
+        sha256_hex: sha256_hex.clone(),
+    }));
+    state.on_job_result(&art_result).unwrap();
+    let artifact_record = state.attempt("artifact").unwrap().result.clone().unwrap();
+    assert_eq!(
+        artifact_record.payload,
+        JobResultPayload::Artifact {
+            artifact_id: "artifact-42".into(),
+            size_bytes: 4_096,
+            sha256_hex,
+        }
+    );
+    assert_eq!(artifact_record.terminal_id, "term-art");
+    assert_eq!(artifact_record.target_worker_id, "w1");
+    assert_eq!(artifact_record.start_token, start_art.start_token);
+    assert_eq!(artifact_record.attempt_id, start_art.attempt_id);
+    assert_eq!(artifact_record.attempt_no, start_art.attempt_no);
+    // The same rules apply to a duplicate artifact result.
+    assert!(matches!(
+        state.on_job_result(&art_result),
+        Err(RoutingError::AlreadyTerminal { .. })
+    ));
+    assert_eq!(
+        state.attempt("artifact").unwrap().result,
+        Some(artifact_record)
+    );
+
+    // Failed, cancelled and unknown attempts never retain a result.
+    let (_d_fail, start_fail) = run_queued_job(&mut state, "w1", "failed", 3_000);
+    state
+        .on_job_failed(&failed_from(&start_fail, "w1", "E"))
+        .unwrap();
+    let failed = state.attempt("failed").unwrap();
+    assert!(matches!(
+        failed.terminal,
+        Some(TerminalOutcome::Failed { .. })
+    ));
+    assert_eq!(failed.result, None);
+
+    let (dispatch_cancel, start_cancel) = run_queued_job(&mut state, "w1", "cancelled", 4_000);
+    assert!(state
+        .request_cancel("w1", "cancelled", &dispatch_cancel.attempt_id, 5, "stop")
+        .is_ok());
+    let cancel = cancel_from(&dispatch_cancel, "stop");
+    state
+        .on_job_cancelled(&cancelled_from(
+            &cancel,
+            "w1",
+            start_cancel.start_token,
+            true,
+        ))
+        .unwrap();
+    let cancelled = state.attempt("cancelled").unwrap();
+    assert_eq!(cancelled.terminal, Some(TerminalOutcome::Cancelled));
+    assert_eq!(cancelled.result, None);
+
+    let (_d_disconnect, _start_disconnect) =
+        run_queued_job(&mut state, "w1", "disconnected", 5_000);
+    let report = state.on_worker_disconnect("w1").unwrap();
+    assert!(matches!(report.action, DisconnectAction::Unknown { .. }));
+    let disconnected = state.attempt("disconnected").unwrap();
+    assert!(matches!(
+        disconnected.terminal,
+        Some(TerminalOutcome::Unknown { .. })
+    ));
+    assert_eq!(disconnected.result, None);
+}
+
+fn snapshot_error(snapshot: BrainStateSnapshot) -> String {
+    match BrainState::from_snapshot(snapshot) {
+        Ok(_) => panic!("snapshot must be rejected"),
+        Err(error) => error,
+    }
+}
+
+fn snapshot_with_completed_inline_result() -> BrainStateSnapshot {
+    let mut state = BrainState::new(4);
+    state.enqueue(spec("done", "w1")).unwrap();
+    let (_dispatch, start) = run_queued_job(&mut state, "w1", "done", 1_000);
+    state
+        .on_job_result(&result_from(&start, "w1", "term-done", "{\"ok\":true}"))
+        .unwrap();
+    state.export_snapshot()
+}
+
+#[test]
+fn snapshot_roundtrip_preserves_results_and_accepts_legacy_snapshots() {
+    let mut state = BrainState::new(9);
+    state.enqueue(spec("inline", "w1")).unwrap();
+    let (_d1, start1) = run_queued_job(&mut state, "w1", "inline", 1_000);
+    state
+        .on_job_result(&result_from(&start1, "w1", "term-inline", "{\"ok\":true}"))
+        .unwrap();
+    state.enqueue(spec("art", "w1")).unwrap();
+    let (_d2, start2) = run_queued_job(&mut state, "w1", "art", 2_000);
+    let mut art = result_from(&start2, "w1", "term-art", "{}");
+    art.payload = Some(pb::job_result::Payload::Artifact(pb::ArtifactRef {
+        artifact_id: "artifact-9".into(),
+        size_bytes: 77,
+        sha256_hex: "ab".repeat(32),
+    }));
+    state.on_job_result(&art).unwrap();
+    state.enqueue(spec("queued", "w1")).unwrap();
+
+    let before = state.export_snapshot();
+    assert_eq!(before.format_version, BRAIN_STATE_SNAPSHOT_VERSION);
+    assert_eq!(before.format_version, 2);
+    assert!(serde_json::to_value(&before).unwrap()["attempts"]["queued"]
+        .get("result")
+        .is_none());
+    let encoded = serde_json::to_string(&before).unwrap();
+    let decoded: BrainStateSnapshot = serde_json::from_str(&encoded).unwrap();
+    let restored = BrainState::from_snapshot(decoded).unwrap();
+    assert_eq!(
+        restored.attempt("inline").unwrap().result,
+        state.attempt("inline").unwrap().result
+    );
+    assert_eq!(
+        restored.attempt("art").unwrap().result,
+        state.attempt("art").unwrap().result
+    );
+    assert_eq!(restored.attempt("queued").unwrap().result, None);
+    let restored_inline = restored.attempt("inline").unwrap().result.clone().unwrap();
+    assert_eq!(
+        restored_inline.payload,
+        JobResultPayload::InlineJson {
+            inline_json: "{\"ok\":true}".into()
+        }
+    );
+    let restored_art = restored.attempt("art").unwrap().result.clone().unwrap();
+    assert_eq!(
+        restored_art.payload,
+        JobResultPayload::Artifact {
+            artifact_id: "artifact-9".into(),
+            size_bytes: 77,
+            sha256_hex: "ab".repeat(32),
+        }
+    );
+    // A restored state re-exports the identical snapshot, so a durable
+    // commit after restore cannot lose the retained results.
+    let after = restored.export_snapshot();
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+
+    // A real legacy snapshot has format_version 1 and no `result` keys at all.
+    let mut legacy_value = serde_json::to_value(&before).unwrap();
+    legacy_value["format_version"] = serde_json::json!(LEGACY_BRAIN_STATE_SNAPSHOT_VERSION);
+    for (job_id, attempt) in legacy_value["attempts"].as_object_mut().unwrap().iter_mut() {
+        let removed = attempt.as_object_mut().unwrap().remove("result");
+        if job_id == "inline" || job_id == "art" {
+            assert!(
+                removed.is_some(),
+                "completed attempt must serialize its result"
+            );
+        } else {
+            assert!(
+                removed.is_none(),
+                "no-result attempt omits the optional field"
+            );
+        }
+    }
+    let legacy: BrainStateSnapshot = serde_json::from_value(legacy_value.clone()).unwrap();
+    let legacy_state = BrainState::from_snapshot(legacy).unwrap();
+    for job in ["inline", "art"] {
+        let attempt = legacy_state.attempt(job).unwrap();
+        assert_eq!(attempt.state, AttemptState::Terminal);
+        assert_eq!(attempt.result, None);
+        assert!(matches!(
+            attempt.terminal,
+            Some(TerminalOutcome::Completed { .. })
+        ));
+    }
+    // A version-1 snapshot is never allowed to smuggle in retained results.
+    let mut forged_legacy = serde_json::to_value(&before).unwrap();
+    forged_legacy["format_version"] = serde_json::json!(1);
+    let error = snapshot_error(serde_json::from_value(forged_legacy).unwrap());
+    assert!(error.contains("format 1 must not carry"), "{error}");
+    // A version-2 completed attempt without a result is still valid (a legacy
+    // outcome survives one durable commit before any new completion).
+    let mut upgraded_value = serde_json::to_value(&before).unwrap();
+    upgraded_value["attempts"]["inline"]
+        .as_object_mut()
+        .unwrap()
+        .remove("result");
+    let upgraded: BrainStateSnapshot = serde_json::from_value(upgraded_value).unwrap();
+    let upgraded_state = BrainState::from_snapshot(upgraded).unwrap();
+    assert_eq!(upgraded_state.attempt("inline").unwrap().result, None);
+    assert!(upgraded_state.attempt("art").unwrap().result.is_some());
+}
+
+fn retained_record_mut(snapshot: &mut BrainStateSnapshot) -> &mut JobResultRecord {
+    snapshot
+        .attempts
+        .get_mut("done")
+        .unwrap()
+        .result
+        .as_mut()
+        .unwrap()
+}
+
+#[test]
+fn snapshot_restore_rejects_forged_or_inconsistent_retained_results() {
+    // The untouched snapshot is valid.
+    assert!(BrainState::from_snapshot(snapshot_with_completed_inline_result()).is_ok());
+
+    let base = || snapshot_with_completed_inline_result();
+
+    let mut s = base();
+    retained_record_mut(&mut s).job_id = "other".into();
+    assert!(snapshot_error(s).contains("job_id"));
+
+    let mut s = base();
+    retained_record_mut(&mut s).attempt_id = "done#e4#a2".into();
+    assert!(snapshot_error(s).contains("attempt_id"));
+
+    let mut s = base();
+    retained_record_mut(&mut s).attempt_no = 2;
+    assert!(snapshot_error(s).contains("attempt_no"));
+
+    let mut s = base();
+    retained_record_mut(&mut s).fence_epoch += 1;
+    assert!(snapshot_error(s).contains("fence_epoch"));
+
+    let mut s = base();
+    retained_record_mut(&mut s).target_worker_id = "w2".into();
+    assert!(snapshot_error(s).contains("target_worker_id"));
+
+    let mut s = base();
+    retained_record_mut(&mut s).start_token += 1;
+    assert!(snapshot_error(s).contains("start_token"));
+
+    let mut s = base();
+    retained_record_mut(&mut s).terminal_id = "term-forged".into();
+    assert!(snapshot_error(s).contains("terminal_id"));
+
+    let mut s = base();
+    s.attempts.get_mut("done").unwrap().terminal = Some(TerminalOutcome::Completed {
+        terminal_id: "term-forged".into(),
+    });
+    assert!(snapshot_error(s).contains("terminal_id"));
+
+    // A result cannot be attached to a Failed/Cancelled/Unknown or non-terminal try.
+    let mut s = base();
+    s.attempts.get_mut("done").unwrap().terminal = Some(TerminalOutcome::Failed {
+        code: "E".into(),
+        message: "failed".into(),
+        retryable: false,
+    });
+    assert!(snapshot_error(s).contains("Completed terminal outcome"));
+
+    let mut s = base();
+    {
+        // Keep the lifecycle structurally consistent (Running is the Worker's
+        // in-flight job) so only the retained-result invariant can reject it.
+        let attempt = s.attempts.get_mut("done").unwrap();
+        attempt.state = AttemptState::Running;
+        attempt.terminal = None;
+        s.workers.get_mut("w1").unwrap().in_flight = Some("done".into());
+    }
+    let error = snapshot_error(s);
+    assert!(error.contains("not Terminal"), "{error}");
+
+    // Payload bounds from on_job_result still apply on restore.
+    let mut s = base();
+    retained_record_mut(&mut s).payload = JobResultPayload::InlineJson {
+        inline_json: String::new(),
+    };
+    assert!(snapshot_error(s).contains("must not be empty"));
+
+    let mut s = base();
+    retained_record_mut(&mut s).payload = JobResultPayload::InlineJson {
+        inline_json: "123456".into(),
+    };
+    s.max_inline_result_bytes = 5;
+    assert!(snapshot_error(s).contains("exceeds the limit"));
+
+    let mut s = base();
+    retained_record_mut(&mut s).payload = JobResultPayload::Artifact {
+        artifact_id: "artifact-1".into(),
+        size_bytes: 10,
+        sha256_hex: "zz".into(),
+    };
+    assert!(snapshot_error(s).contains("sha256_hex"));
+
+    let mut s = base();
+    retained_record_mut(&mut s).payload = JobResultPayload::Artifact {
+        artifact_id: "   ".into(),
+        size_bytes: 10,
+        sha256_hex: "ab".repeat(32),
+    };
+    assert!(snapshot_error(s).contains("artifact_id must be non-empty"));
+
+    // A matching, well-formed artifact reference is accepted after restore.
+    let mut s = base();
+    retained_record_mut(&mut s).payload = JobResultPayload::Artifact {
+        artifact_id: "artifact-1".into(),
+        size_bytes: 10,
+        sha256_hex: "ab".repeat(32),
+    };
+    let restored = BrainState::from_snapshot(s).unwrap();
+    assert_eq!(
+        restored
+            .attempt("done")
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .payload,
+        JobResultPayload::Artifact {
+            artifact_id: "artifact-1".into(),
+            size_bytes: 10,
+            sha256_hex: "ab".repeat(32),
+        }
+    );
+
+    // Dropping the optional result from a valid Completed attempt stays legal.
+    let mut s = base();
+    let removed = s.attempts.get_mut("done").unwrap().result.take();
+    assert!(removed.is_some());
+    let restored = BrainState::from_snapshot(s).unwrap();
+    assert_eq!(restored.attempt("done").unwrap().result, None);
+}

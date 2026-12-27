@@ -13,9 +13,12 @@
 //! * brain_state(id = 1, snapshot, updated_at_ms) - one JSON
 //!   BrainStateSnapshot per committed mutation: fence epoch, every
 //!   AttemptRecord (JobSpec, attempt lifecycle state, start token/sent flag,
-//!   cancellation flag, deadline, terminal outcome) and every Worker FIFO
-//!   queue / in-flight slot. The snapshot is written in the same transaction as
-//!   the transition it records, before any frame is handed to a Worker.
+//!   cancellation flag, deadline, terminal outcome and, for accepted natural
+//!   completions, the retained JobResultRecord with its bounded payload) and
+//!   every Worker FIFO queue / in-flight slot. The snapshot is written in the
+//!   same transaction as the transition it records, before any frame is handed
+//!   to a Worker. Snapshot format 2 adds the optional retained result; legacy
+//!   format-1 snapshots still load (with no retained results).
 //! * credentials(credential_hash PRIMARY KEY, worker_id, created_at_ms) -
 //!   only a domain-separated SHA-256 verifier of the long-lived credential is
 //!   stored; the plaintext credential is never written to disk.

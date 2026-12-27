@@ -32,7 +32,7 @@ use crate::pb;
 use crate::pb::worker_v2_server::{WorkerV2, WorkerV2Server};
 use crate::persistence::{constant_time_eq, credential_digest, pairing_code_digest, DurableStore};
 use crate::routing::{
-    AttemptRecord, AttemptState, BrainState, JobSpec, RoutingError, WorkerSnapshot,
+    AttemptRecord, AttemptState, BrainState, JobResultRecord, JobSpec, RoutingError, WorkerSnapshot,
 };
 
 type OutboundTx = mpsc::Sender<Result<pb::BrainMessage, Status>>;
@@ -820,6 +820,22 @@ impl BrainGrpcHandle {
     /// Current attempt record for `job_id` (latest attempt after requeues).
     pub async fn attempt(&self, job_id: &str) -> Option<AttemptRecord> {
         self.shared.state.lock().await.attempt(job_id).cloned()
+    }
+
+    /// Retained result of `job_id`, cloned out of the live or restored state.
+    ///
+    /// Returns `Some` only when this Brain accepted a natural completion and
+    /// stored its `JobResult` payload. Unknown jobs, failed/cancelled/unknown
+    /// attempts and legacy snapshots completed before results were retained
+    /// return `None`. The result body is never logged here. Read-only: a
+    /// duplicate or late worker frame can never alter the stored record.
+    pub async fn job_result(&self, job_id: &str) -> Option<JobResultRecord> {
+        self.shared
+            .state
+            .lock()
+            .await
+            .attempt(job_id)
+            .and_then(|attempt| attempt.result.clone())
     }
 
     /// FIFO and in-flight snapshot for one worker.
