@@ -886,47 +886,6 @@ fn paths_overlap_case_insensitive(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overlap_detection_handles_unix_and_windows_separators_at_component_boundaries() {
-        assert!(paths_overlap_case_insensitive(
-            Path::new("/tmp/data"),
-            Path::new("/tmp/data/backup-inside")
-        ));
-        assert!(paths_overlap_case_insensitive(
-            Path::new("/tmp/data/backup-inside"),
-            Path::new("/tmp/data")
-        ));
-        assert!(paths_overlap_case_insensitive(
-            Path::new(r"C:\Data"),
-            Path::new(r"c:\data\Backup")
-        ));
-        assert!(paths_overlap_case_insensitive(
-            Path::new(r"\\?\C:\Data"),
-            Path::new(r"\\?\c:\data")
-        ));
-        assert!(paths_overlap_case_insensitive(
-            Path::new("/"),
-            Path::new("/tmp/data")
-        ));
-        assert!(!paths_overlap_case_insensitive(
-            Path::new("/tmp/data"),
-            Path::new("/tmp/data-backup")
-        ));
-        assert!(!paths_overlap_case_insensitive(
-            Path::new(r"C:\Data"),
-            Path::new(r"C:\Data2\Backup")
-        ));
-        assert!(!paths_overlap_case_insensitive(
-            Path::new("/tmp/data"),
-            Path::new("/var/backups/data")
-        ));
-    }
-}
-
 fn ensure_plain_dir(path: &Path) -> Result<(), EngineError> {
     let meta = fs::symlink_metadata(path)?;
     if !is_plain_dir(&meta) {
@@ -1179,5 +1138,46 @@ fn sync_parent_best_effort(path: &Path) {
     #[cfg(not(unix))]
     {
         let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_detection_handles_unix_and_windows_separators_at_component_boundaries() {
+        assert!(paths_overlap_case_insensitive(
+            Path::new("/tmp/data"),
+            Path::new("/tmp/data/backup-inside")
+        ));
+        assert!(paths_overlap_case_insensitive(
+            Path::new("/tmp/data/backup-inside"),
+            Path::new("/tmp/data")
+        ));
+        assert!(paths_overlap_case_insensitive(
+            Path::new(r"C:\Data"),
+            Path::new(r"c:\data\Backup")
+        ));
+        assert!(paths_overlap_case_insensitive(
+            Path::new(r"\\?\C:\Data"),
+            Path::new(r"\\?\c:\data")
+        ));
+        assert!(paths_overlap_case_insensitive(
+            Path::new("/"),
+            Path::new("/tmp/data")
+        ));
+        assert!(!paths_overlap_case_insensitive(
+            Path::new("/tmp/data"),
+            Path::new("/tmp/data-backup")
+        ));
+        assert!(!paths_overlap_case_insensitive(
+            Path::new(r"C:\Data"),
+            Path::new(r"C:\Data2\Backup")
+        ));
+        assert!(!paths_overlap_case_insensitive(
+            Path::new("/tmp/data"),
+            Path::new("/var/backups/data")
+        ));
     }
 }
