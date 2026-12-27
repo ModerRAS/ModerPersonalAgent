@@ -1,8 +1,8 @@
 //! 16 个 Agent Run、最多 8 个同时模型请求，并且进程驻留内存低于 1 GiB。
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use personal_agent_common::{RunStatus, SystemClock, Uuid};
 use personal_agent_database::repo::{
@@ -87,11 +87,19 @@ async fn sixteen_runs_stay_within_eight_model_requests_and_one_gibibyte() {
     }
     let in_flight = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
+    // Fixed 300 ms sleeps made the peak depend on how quickly a busy Windows
+    // runner managed to schedule all eight admitted requests. Keep those first
+    // eight in flight until the cap is actually reached (or fail-safe after a
+    // generous deadline), so CI scheduling jitter cannot lower the observed
+    // peak and an over-admission bug is caught while the gate is open.
+    let gate_open = Arc::new(AtomicBool::new(false));
     let in_flight_handler = Arc::clone(&in_flight);
     let peak_handler = Arc::clone(&peak);
+    let gate_open_handler = Arc::clone(&gate_open);
     let provider = Arc::new(MockProvider::from_fn(move |request| {
         let in_flight_handler = Arc::clone(&in_flight_handler);
         let peak_handler = Arc::clone(&peak_handler);
+        let gate_open_handler = Arc::clone(&gate_open_handler);
         let text = request
             .messages
             .iter()
@@ -102,7 +110,16 @@ async fn sixteen_runs_stay_within_eight_model_requests_and_one_gibibyte() {
         Box::pin(async move {
             let current = in_flight_handler.fetch_add(1, Ordering::SeqCst) + 1;
             peak_handler.fetch_max(current, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            if current >= 8 {
+                gate_open_handler.store(true, Ordering::SeqCst);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !gate_open_handler.load(Ordering::SeqCst) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Let all admitted requests overlap long enough for an erroneous
+            // ninth admission to show up in the peak before slots are freed.
+            tokio::time::sleep(Duration::from_millis(150)).await;
             in_flight_handler.fetch_sub(1, Ordering::SeqCst);
             Ok(ModelResponse {
                 output: ModelOutput::Text(text),
