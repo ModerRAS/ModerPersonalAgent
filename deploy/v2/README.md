@@ -3,7 +3,7 @@
 > **状态：实验性，不是生产硬化部署。** 本目录及根目录的 `Dockerfile.v2.*`、
 > `docker-compose.v2.*.yml` 只提供可审查的独立部署骨架。本地交付环境（Windows）没有可用的 Docker CLI/daemon，
 > 所以本地只做了静态校验和 Cargo 清单/编译检查，**本地未实际构建镜像、未实际启动容器、未执行 `docker compose up`，也没有启动任何 systemd unit**。
-> 仓库 `.github/workflows/ci.yml` 新增的独立 `v2-container-smoke` job 已由真实 GitHub Actions run `52119849673`（提交 `83972bf`，2026-12-27）**执行成功**：在 `ubuntu-latest` 的 Docker 29.4.2/overlayfs 上真实构建 Brain 与 Worker 两个镜像，并通过元数据/内容/`--help`/只读 Brain 容器 ready→SIGINT→exit 0 冒烟（详见第 8 节）。这只验证镜像构建与最小运行，不是完整部署验收；Compose、systemd、GHCR 与多架构发布仍未实跑。
+> 仓库 `.github/workflows/ci.yml` 的独立 `v2-container-smoke` job 已在真实 GitHub Actions run `52126436502`（提交 `ae9235a`，2026-12-27）**执行成功**（2m16s）：在 `ubuntu-latest` 的 Docker 29.4.2/overlayfs 上真实构建 Brain/Worker 镜像并完成元数据/内容/`--help`/只读 Brain 冒烟；随后用两个独立 Compose 项目真实 `config --quiet`、`up --no-build`、CPU 限额/只读/named volume/仅 loopback 发布检查，Worker 经 host loopback 注册 `worker_online`，SIGINT 后两容器 exit 0，去掉 Brain provisioning 配置并用同一卷重启后仍接受持久化 Worker 凭据（详见第 8 节）。本地未运行 Docker；Compose 只验证了这条内存/预置凭据注册与重启路径，**systemd、容器 TLS/mTLS、Worker 容器实际执行 Job、GHCR 多架构与完整部署验收仍未完成**。
 > 详见[实际验证与未执行项](#8-实际验证与未执行项)。
 
 对应节点实现与精确行为以 `crates/v2-node/README.md`、`crates/worker-v2/README.md` 和源码为准。
@@ -27,6 +27,7 @@
 | `deploy/v2/secrets/.gitkeep`、`deploy/v2/.gitignore` | TLS PEM 目录占位；忽略生成的环境文件和密钥文件 |
 | `scripts/verify_v2_deploy_assets.py` | Python 标准库静态校验脚本（不装依赖、不联网、不构建） |
 | `scripts/smoke_v2_images.sh` | CI 构建后的镜像元数据/内容/`--help`/Brain 只读容器冒烟脚本；本地无 Docker 只做静态/模拟演练，已在真实 run `52119849673` 执行通过 |
+| `scripts/smoke_v2_compose.sh` | CI 中复用已构建镜像，真实执行两份独立 Compose、持久卷重启和 Worker 注册的冒烟脚本；本地无 Docker 只做 `bash -n`/fake-docker 演练，已在真实 run `52126436502` 通过 |
 
 ### 能做什么
 
@@ -194,19 +195,19 @@ sudo systemctl enable --now personal-agent-v2-brain.service personal-agent-v2-wo
 
 * `.github/workflows/ci.yml` 新增独立的 `v2-container-smoke` job（`ubuntu-latest`，`actions/checkout@v7.0.1`）。它先输出 `docker version`/`docker buildx version` 诊断，再真实执行 `docker build -f Dockerfile.v2.brain -t personal-agent-v2-brain:ci .` 与 `docker build -f Dockerfile.v2.worker -t personal-agent-v2-worker:ci .`，最后运行 `scripts/smoke_v2_images.sh`。
 * `scripts/smoke_v2_images.sh`：inspect `Config.User`/`Config.Entrypoint`/`Config.StopSignal`；在镜像内以 `/bin/sh` 检查只存在对应节点二进制且无 Chromium/ChromeDriver；调用真实入口执行 `--help`（退出码 0，且不回显植入的哑环境变量值，不传真实密钥）；启动 in-memory、只读根文件系统、`--tmpfs /tmp`、`--cap-drop ALL`、`no-new-privileges`、loopback 随机端口发布的 Brain 容器，有界等待真实 `ready addr=...` 日志，再用 `docker stop -t 10`（镜像 `STOPSIGNAL SIGINT`）验证退出码 0 与 `stopped addr=...` 日志。失败时打印 Docker 诊断，并由 trap 强制删除冒烟容器。
-* `smoke_v2_images.sh` 阶段 Worker 仅做元数据、镜像内容与 `--help` 检查；Compose 阶段另由 `scripts/smoke_v2_compose.sh`（已添加、待真实 CI）以预置凭据启动 Worker，并验证 Brain `worker_online` 与 SIGINT 优雅退出。**真实结果（2026-12-27，引入 Compose 冒烟之前的 run `52119849673`）：** `v2-container-smoke` 在 run `52119849673`（提交 `83972bf`）completed/success，耗时 2m09s（14:04:12–14:06:21 UTC）。日志确认 Docker server 29.4.2 / overlayfs，两次 `docker build` 实际产出 `personal-agent-v2-brain:ci` 与 `personal-agent-v2-worker:ci`；inspect 校验 UID/GID、tini Entrypoint、SIGINT；两镜像实际 `--help` 退出 0 且不回显哑 sentinel；Brain 以只读根、tmpfs、cap-drop ALL、no-new-privileges 启动到 `ready addr=0.0.0.0:50071 mode=memory tls=none ...`，`docker stop -t 10` 后 inspect 为 `exited|0|false|`，日志包含 `stopped addr=...`，容器成功删除。此前的 YAML 解析、`bash -n`、fake-docker 演练只是本地静态准备，不代替上述真实结果。
+* `smoke_v2_images.sh` 阶段 Worker 仅做元数据、镜像内容与 `--help` 检查；后续 Compose 阶段由 `scripts/smoke_v2_compose.sh` 以预置凭据启动 Worker，并验证 Brain `worker_online` 与 SIGINT 优雅退出（真实结果见下节 Round 10）。**真实结果（2026-12-27，引入 Compose 冒烟之前的 run `52119849673`）：** `v2-container-smoke` 在 run `52119849673`（提交 `83972bf`）completed/success，耗时 2m09s（14:04:12–14:06:21 UTC）。日志确认 Docker server 29.4.2 / overlayfs，两次 `docker build` 实际产出 `personal-agent-v2-brain:ci` 与 `personal-agent-v2-worker:ci`；inspect 校验 UID/GID、tini Entrypoint、SIGINT；两镜像实际 `--help` 退出 0 且不回显哑 sentinel；Brain 以只读根、tmpfs、cap-drop ALL、no-new-privileges 启动到 `ready addr=0.0.0.0:50071 mode=memory tls=none ...`，`docker stop -t 10` 后 inspect 为 `exited|0|false|`，日志包含 `stopped addr=...`，容器成功删除。此前的 YAML 解析、`bash -n`、fake-docker 演练只是本地静态准备，不代替上述真实结果。
 
-### Round 10 Compose 冒烟（已添加 job，待真实 CI 验证）
+### Round 10 Compose 冒烟（已由真实 run `52126436502` 验证成功）
 
 * 已新增 `scripts/smoke_v2_compose.sh`，并在 `v2-container-smoke` 既有镜像构建与 `smoke_v2_images.sh` 成功路径之后新增调用；只把已构建的 `:ci` 镜像 tag 成 Compose 期望的 `:local`，不重复编译。job 的 `timeout-minutes: 70` 保持不变。
 * 脚本生成 gitignored 的一次性 `deploy/v2/brain.env` 与 `worker.env`（独占创建、mode 0600；已有文件则拒绝运行，trap 删除自己创建的文件）。它运行两个独立 Compose 项目，检查 Brain 只读根/cap-drop ALL/named volume/仅 `127.0.0.1` 发布与 durable ready（首启 `pairing=false provisioned_credential=true`），确认 Worker 由 host 网络经宿主 loopback 注册（Brain 记录 `worker_online`），并用 `compose stop -t` 按 `stop_signal: SIGINT` 验证 exit 0 与 stopped 日志。
 * 持久化证明：把 `brain.env` 改写为只含注释（没有任何 provisioning/pairing 键，空值会被二进制拒绝），对同一 Compose 项目/同一 named volume 用 `up -d --no-build --force-recreate` 重启 Brain，要求 ready 为 `mode=durable pairing=false provisioned_credential=false`；重启的 Worker 进程读取未变的 `worker.env` 后，Brain 必须记录新的 `worker_online`。成功与失败都由 trap 执行 `down --volumes --remove-orphans`、清理临时 env 并恢复原 `:local` tag（如有）。
-* **截至本次提交，尚未在真实 CI run 中执行上述 Compose 冒烟。** 本地交付环境无 Docker，只完成了 `bash -n`、workflow YAML 解析、`verify_v2_deploy_assets.py` 静态校验和 fake docker 控制流演练（含 happy path、ready/online 超时、重启凭据未持久、stop 非零退出、清理与不回显凭据）；这些不能代替真实 `docker compose` 结果，真实结果以 Lead push 后的 GitHub Actions run 为准。
+* **真实结果（2026-12-27）：** 上述 `scripts/smoke_v2_compose.sh` 已由 run `52126436502`（提交 `ae9235a`）的 `v2-container-smoke` job 实际执行成功，job 14:58:08–15:00:24 UTC 共 2m16s。真实日志确认：两独立 Compose 项目 `config --quiet` 与 `up -d --no-build`（复用 `:ci` 重标 `:local`，不重复构建）通过；Brain 为只读根、`CapDrop=["ALL"]`、`/data` 挂 named volume `personal-agent-v2-brain-data`、仅发布 `127.0.0.1:56837->50071`，日志 `mode=durable ... pairing=false provisioned_credential=true` 且 `/data/brain.sqlite3` 非空；另一项目的 Worker `NetworkMode=host`、只读根、`CapDrop=["ALL"]`，以 `auth=credential requested_worker_id=ci-worker-1` 启动后 Brain 日志出现 `event=worker_online worker_id="ci-worker-1"`。`docker compose stop -t 20` 按 `stop_signal: SIGINT` 使两容器均 `Status=exited ExitCode=0 OOMKilled=false Error=""`，Worker 输出 `cleanup_unconfirmed=false` 与 stopped，Brain 输出 stopped，named volume 保留。随后 `brain.env` 改为仅注释并 `--force-recreate` 同一项目/卷，Brain ready 为 `mode=durable pairing=false provisioned_credential=false`；用未变的 worker.env 启动全新 Worker 后 Brain 记录了新的 `worker_online`，证明 Worker 凭据保存在 named volume 的 SQLite 中跨 Brain 去 provisioning 重启仍有效。最后再次优雅停止并 `down --volumes --remove-orphans`，真实日志确认两项目容器/卷、临时 env 与临时 `:local` tag 全部清理。此前的本地 `bash -n`、YAML 解析、静态校验和 fake-docker 演练只是准备，不代替上述真实 Docker 结果。
 
 ### 未执行（诚实标注）
 
-* **本地交付环境（Windows）未构建任何 Docker 镜像，未运行任何容器，未执行 `docker compose config/up/down`**：PATH 上没有 `docker`（`Get-Command docker` 缺失）。真实镜像构建与最小容器运行冒烟已在上述 CI Ubuntu job 成功；但本地没有重跑，Compose 解析/启动、named volume 持久化重启、TLS/mTLS 容器和 Worker 容器连接 Brain 执行 Job 仍未实跑。
+* **本地交付环境（Windows）未构建任何 Docker 镜像，未运行任何容器，未执行 `docker compose config/up/down`**：PATH 上没有 `docker`（`Get-Command docker` 缺失）。真实镜像构建、最小容器冒烟、Compose 解析/启动/停止/清理、named volume 持久化重启与 Worker host-loopback 注册已在上述 CI Ubuntu job 成功；本地没有重跑，不应把本地静态/fake 演练当作真实 Docker 结果。
 * CI 成功实际验证了本次 `rust:1-bookworm` / `debian:bookworm-slim` 浮动 tag 当时的解析组合能够完成 `cargo build --release --locked` 并运行；仍未记录具体 rustc 版本、未做 digest 锁定，未来 tag 漂移需重新跑 CI；`Cargo.lock` 未被本资产修改。
 * **未启动/测试 systemd unit 或 cgroup 委派**：环境为 Windows，且可选 drop-in 本身标注为 host-specific 未实测。
-* **仍未执行：** `docker compose config/up/down`、named volume 的持久化/重启验证、Worker 容器实际连接并跑 Job、systemd unit 与可选 cgroup 委派 drop-in、GHCR amd64/arm64 发布、健康/回滚演练。真实 run 只覆盖两镜像构建、元数据/内容和 `--help`，以及 Brain 内存模式只读容器 ready→SIGINT→exit 0；静态校验只检查文件结构/allowlist/配置引用与源码头，不能替代上述未执行验收。
-* `crates/v2-node/README.md` 已同步注明：crate 自身不发布服务单元或镜像；根目录与 `deploy/v2/` 是实验性适配资产，虽然镜像已由 CI 真实构建并做过最小冒烟，仍不等于生产硬化或完整部署，也不改变该 crate 的非生产支持声明。
+* **仍未执行：** Worker 容器实际连接并执行真实 Job（独立 Brain 无 admin/enqueue，Compose 冒烟只验证认证注册与在线）、容器内 TLS/mTLS 或真实密钥轮换、systemd unit 与可选 cgroup 委派 drop-in、容器内 cgroup 委派/资源限额、GHCR amd64/arm64 发布、Compose 健康检查/升级回滚演练、生产高可用。真实 run 覆盖两镜像构建、元数据/内容/`--help`、Brain 内存模式只读容器 ready→SIGINT→exit 0，以及上述 Compose/卷/注册路径；静态校验只检查文件结构/allowlist/配置引用与源码头，不能替代这些未执行验收。
+* `crates/v2-node/README.md` 已同步注明：crate 自身不发布服务单元或镜像；根目录与 `deploy/v2/` 是实验性适配资产，虽然镜像与 Compose 注册/持久卷路径已由 CI 真实跑通，仍不等于生产硬化或完整部署，也不改变该 crate 的非生产支持声明。

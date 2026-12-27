@@ -299,8 +299,13 @@ Unit tests in `src/lib.rs` cover parsing/validation, default values, redacted
   [V2 deployment assets](../../deploy/v2/README.md)). GitHub Actions run
   `52119849673` (2026-12-27) really built both images and passed the metadata,
   content, `--help` and read-only Brain ready/SIGINT smoke checks on Linux.
-  Compose, systemd, GHCR publishing and production hardening have not been
-  exercised and do not turn this crate into a supported production deployment.
+  Run `52126436502` then exercised two separate Compose projects: a durable
+  named-volume Brain and a host-loopback Worker registered with pre-provisioned
+  credentials, both exited cleanly on SIGINT, and after Brain was recreated
+  without any provisioning keys the restarted Worker was still accepted from
+  the persisted SQLite state. Jobs running inside the Worker container,
+  container TLS/mTLS, systemd, GHCR publishing and production hardening were
+  not exercised and do not turn this crate into a supported production deployment.
 * **No admin API.** No HTTP endpoint, web UI, job submission API, metrics or
   health endpoint. Brain state is inspectable only through an embedding's
   `BrainGrpcHandle`; stdout events are the only standalone observability.

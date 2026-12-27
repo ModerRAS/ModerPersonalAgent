@@ -620,4 +620,4 @@ if FAILURES:
         print(f"  - {name}" + (f" :: {detail}" if detail else ""))
     sys.exit(1)
 print(f"RESULT: PASS — {PASSED} static checks passed, 0 failed")
-print("NOTE: static checks only; this script did not build or run Docker images or start systemd units. Real CI results are recorded in deploy/v2/README.md.")
+print("NOTE: static checks only; this script did not build or run Docker images or start systemd units. Real CI build/Compose results are recorded in deploy/v2/README.md.")
