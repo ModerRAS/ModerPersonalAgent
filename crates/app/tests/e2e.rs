@@ -2609,6 +2609,60 @@ fn spawn_worker(args: &[&str], log_path: &Path) -> StopProcess {
     StopProcess(child)
 }
 
+/// 轮询公开的 Worker 状态，直到数据库中的状态与 `last_seen_at` 达到预期。
+/// 不使用固定启动/重连睡眠：慢 runner 上进程尚未登记或心跳前，任何固定等待都可能误判。
+async fn wait_for_single_worker(
+    server: &Server,
+    expected_status: &str,
+    min_last_seen_at: Option<i64>,
+    description: &str,
+    worker_log: &Path,
+) -> Value {
+    let client = http_client();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let response = client
+            .get(format!("{}/workers", server.base))
+            .send()
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "等待 Worker {description} 时查询状态失败：{err}\n{}",
+                    server.logs()
+                )
+            });
+        let http_status = response.status();
+        let payload = response.json::<Value>().await.unwrap_or(Value::Null);
+        if http_status != StatusCode::OK {
+            panic!(
+                "等待 Worker {description} 时状态接口返回 {http_status}：{payload}\n{}",
+                server.logs()
+            );
+        }
+        let matched = payload["workers"].as_array().and_then(|workers| {
+            workers.iter().find(|worker| {
+                worker["status"].as_str() == Some(expected_status)
+                    && match (worker["last_seen_at"].as_i64(), min_last_seen_at) {
+                        (Some(seen), Some(min)) => seen >= min,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    }
+            })
+        });
+        if let Some(worker) = matched {
+            return worker.clone();
+        }
+        if Instant::now() >= deadline {
+            let log = fs::read_to_string(worker_log).unwrap_or_default();
+            panic!(
+                "等待 Worker {description} 超时（status={expected_status}, min_last_seen_at={min_last_seen_at:?}）\nworkers:{payload}\nworker log:\n{log}\n{}",
+                server.logs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn wait_for_message(server: &Server, thread_id: &str, needle: &str) -> Value {
     wait_for_message_detail(server, thread_id, needle, None, Duration::from_secs(20)).await
 }
@@ -2824,6 +2878,7 @@ async fn worker_heartbeat_keeps_short_timeout_online_and_saved_credential_reconn
     let credential_file = root.join("state").join("credential.json");
     let credential_arg = credential_file.to_str().unwrap();
     let root_arg = root.to_str().unwrap();
+    let first_log = root.join("first.log");
     let first = spawn_worker(
         &[
             "--brain",
@@ -2837,7 +2892,7 @@ async fn worker_heartbeat_keeps_short_timeout_online_and_saved_credential_reconn
             "--heartbeat-interval-ms",
             "200",
         ],
-        &root.join("first.log"),
+        &first_log,
     );
     let agent = client
         .post(format!("{}/agents", server.base))
@@ -2858,8 +2913,26 @@ async fn worker_heartbeat_keeps_short_timeout_online_and_saved_credential_reconn
         .await
         .unwrap();
     let thread_id = thread["id"].as_str().unwrap().to_string();
-    // 服务端离线阈值只有 1 秒；sleep 到 2.2 秒后仍能执行，说明心跳确实在发送。
-    tokio::time::sleep(Duration::from_millis(2200)).await;
+    // 服务端离线阈值只有 1 秒。先等真实 Hello 把 Worker 登记为 online，
+    // 再等数据库中的 last_seen_at 被实际心跳推进到登记观测值 2.2 秒之后且状态仍为 online。
+    // 若没有发送心跳，后台离线扫描会在 1 秒后把它标成 offline，且 last_seen_at 不会前进。
+    let initially_online =
+        wait_for_single_worker(&server, "online", None, "首次配对上线", &first_log).await;
+    let registered_seen = initially_online["last_seen_at"]
+        .as_i64()
+        .expect("在线的 Worker 应有 last_seen_at");
+    let first_live = wait_for_single_worker(
+        &server,
+        "online",
+        Some(registered_seen + 2_200),
+        "首次配对后跨过离线阈值仍持续心跳",
+        &first_log,
+    )
+    .await;
+    assert!(
+        first_live["last_seen_at"].as_i64().unwrap() >= registered_seen + 2_200,
+        "心跳必须实际推进 last_seen_at：{first_live}"
+    );
     let sent = client
         .post(format!("{}/threads/{thread_id}/messages", server.base))
         .json(&json!({"content": "/tool local_echo still-online"}))
@@ -2867,15 +2940,45 @@ async fn worker_heartbeat_keeps_short_timeout_online_and_saved_credential_reconn
         .await
         .unwrap();
     assert_eq!(sent.status(), StatusCode::OK, "{}", server.logs());
-    let messages = wait_for_message(&server, &thread_id, "still-online").await;
+    let messages = wait_for_message_detail(
+        &server,
+        &thread_id,
+        "still-online",
+        Some(&first_log),
+        Duration::from_secs(20),
+    )
+    .await;
     assert!(messages.to_string().contains("still-online"));
     assert!(
         credential_file.is_file(),
         "首次配对后应写入 Worker 凭据文件\n{}",
         server.logs()
     );
+    let online_before_drop = wait_for_single_worker(
+        &server,
+        "online",
+        None,
+        "首个 Worker 完成工具后仍在线",
+        &first_log,
+    )
+    .await;
+    let last_seen_before_drop = online_before_drop["last_seen_at"]
+        .as_i64()
+        .expect("断线前 Worker 应有 last_seen_at");
     drop(first);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // kill+wait 只保证本地进程退出；由服务端断线收口后的 offline 状态确认旧会话已经结束。
+    let offline = wait_for_single_worker(
+        &server,
+        "offline",
+        Some(last_seen_before_drop),
+        "首个 Worker 终止后的离线收口",
+        &first_log,
+    )
+    .await;
+    let offline_seen = offline["last_seen_at"]
+        .as_i64()
+        .expect("离线 Worker 应保留 last_seen_at");
+    let second_log = root.join("second.log");
     let _second = spawn_worker(
         &[
             "--brain",
@@ -2887,9 +2990,32 @@ async fn worker_heartbeat_keeps_short_timeout_online_and_saved_credential_reconn
             "--heartbeat-interval-ms",
             "200",
         ],
-        &root.join("second.log"),
+        &second_log,
     );
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // 先等离线记录被新 Hello 改回 online，再等 last_seen_at 继续前进：后者只能来自重连后的新心跳。
+    let reconnected = wait_for_single_worker(
+        &server,
+        "online",
+        Some(offline_seen),
+        "凭据重连后重新上线",
+        &second_log,
+    )
+    .await;
+    let reconnect_seen = reconnected["last_seen_at"]
+        .as_i64()
+        .expect("重连 Worker 应有 last_seen_at");
+    let reconnected_live = wait_for_single_worker(
+        &server,
+        "online",
+        Some(reconnect_seen + 1),
+        "凭据重连后收到新的心跳",
+        &second_log,
+    )
+    .await;
+    assert!(
+        reconnected_live["last_seen_at"].as_i64().unwrap() > reconnect_seen,
+        "重连后的 last_seen_at 应实际推进：{reconnected_live}"
+    );
     let sent = client
         .post(format!("{}/threads/{thread_id}/messages", server.base))
         .json(&json!({"content": "/tool local_echo reconnected-ok"}))
@@ -2897,7 +3023,14 @@ async fn worker_heartbeat_keeps_short_timeout_online_and_saved_credential_reconn
         .await
         .unwrap();
     assert_eq!(sent.status(), StatusCode::OK, "{}", server.logs());
-    let messages = wait_for_message(&server, &thread_id, "reconnected-ok").await;
+    let messages = wait_for_message_detail(
+        &server,
+        &thread_id,
+        "reconnected-ok",
+        Some(&second_log),
+        Duration::from_secs(20),
+    )
+    .await;
     assert!(messages.to_string().contains("reconnected-ok"));
 }
 
