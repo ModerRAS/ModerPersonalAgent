@@ -26,8 +26,11 @@
 //! durable effect key. `job_id_for_effect` derives a stable, domain-separated
 //! `engine-worker-<sha256>` id from that key, so an operator can correlate a
 //! persisted Engine effect with its Brain job even before any ToolResult or
-//! details exist. This read-only derivation never queries, cancels, retries or
-//! cleans up a job; direct calls to `execute` keep fresh random ids.
+//! details exist. [`WorkerToolBackend::probe_effect`] is the accompanying
+//! read-only observation: `None` for an invalid key, otherwise `NotEnqueued`,
+//! `NonTerminal` or `Settled` (reusing the same verification and configured
+//! artifact policy). Neither operation queries automatically, cancels, retries
+//! or cleans up a job; direct calls to `execute` keep fresh random ids.
 //!
 //! Security boundary: this adapter is an execution port, not an authorization
 //! decision point of its own. The Engine calls approval_requirement before
@@ -53,7 +56,7 @@ use personal_agent_worker_v2::job_result_resolution::{
     JobResultResolutionError, ResolvedJobResult,
 };
 use personal_agent_worker_v2::routing::{
-    AttemptRecord, JobResultPayload, JobSpec, TerminalOutcome,
+    AttemptRecord, AttemptState, JobResultPayload, JobSpec, TerminalOutcome,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -93,6 +96,31 @@ pub enum WorkerArtifactDelivery {
     /// length is at most `max_bytes` (configured in `1..=MAX_WORKER_TEXT_ARTIFACT_BYTES`).
     /// Otherwise return the same metadata-only success with a stable reason.
     Utf8Text { max_bytes: u64 },
+}
+
+/// Read-only observation of a Worker job mapped from a durable Engine effect.
+///
+/// Returned by [`WorkerToolBackend::probe_effect`]. None of these variants
+/// enqueue, cancel, retry or settle an Engine effect. `Settled.outcome` uses the
+/// same conservative classification as execution, so an unverified Completed
+/// result is still `Unknown`; callers must not blindly turn it into a replay.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkerToolEffectProbe {
+    /// The derived job id does not exist in this Brain state. Absence is not a
+    /// failure or proof that dispatch never happened: the handle may be a
+    /// different/reopened state, and this probe deliberately creates nothing.
+    NotEnqueued { job_id: String },
+    /// The Brain still tracks a nonterminal attempt with no observed result.
+    /// No cancellation is requested and no deadline is created by probing.
+    NonTerminal { job_id: String, state: AttemptState },
+    /// The attempt reached a Brain terminal outcome. The outcome text/content
+    /// and details are verification evidence only; the Engine/remote job is
+    /// not modified. Artifact bytes follow the configured tool's delivery
+    /// policy (MetadataOnly when that tool is no longer configured here).
+    Settled {
+        job_id: String,
+        outcome: ToolExecutionResult,
+    },
 }
 
 /// One model-facing tool bound to exactly one Worker.
@@ -276,6 +304,34 @@ impl WorkerToolBackend {
         hasher.update(WORKER_JOB_EFFECT_DOMAIN);
         hasher.update(effect_key.as_bytes());
         Some(format!("engine-worker-{}", hex::encode(hasher.finalize())))
+    }
+
+    /// Read-only reconciliation of a Brain job derived from a durable Engine
+    /// effect key. Returns `None` only for an empty/whitespace effect key.
+    ///
+    /// This performs no `enqueue_job`, `cancel_job`, Engine write or retry. It
+    /// reads the Brain attempt, and only for a terminal attempt runs the same
+    /// verification/classification used by `execute` (including configured
+    /// artifact delivery policy). A missing job is reported as `NotEnqueued`
+    /// without creating it; absence can also mean a different Brain state.
+    pub async fn probe_effect(&self, effect_key: &str) -> Option<WorkerToolEffectProbe> {
+        let job_id = Self::job_id_for_effect(effect_key)?;
+        let Some(attempt) = self.handle.attempt(&job_id).await else {
+            return Some(WorkerToolEffectProbe::NotEnqueued { job_id });
+        };
+        let Some(terminal) = attempt.terminal.clone() else {
+            return Some(WorkerToolEffectProbe::NonTerminal {
+                job_id,
+                state: attempt.state,
+            });
+        };
+        let delivery = self
+            .tools
+            .get(&attempt.tool_name)
+            .map(|tool| tool.artifact_delivery)
+            .unwrap_or(WorkerArtifactDelivery::MetadataOnly);
+        let outcome = self.classify_terminal(attempt, terminal, delivery).await;
+        Some(WorkerToolEffectProbe::Settled { job_id, outcome })
     }
 
     async fn await_terminal(

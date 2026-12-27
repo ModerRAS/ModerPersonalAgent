@@ -34,7 +34,11 @@
 //!   reports unknown on unconfirmed timeouts or unverifiable results. Verified
 //!   artifact bytes stay metadata-only by default; a tool may explicitly opt in
 //!   to exact bounded UTF-8 text delivery for recognized textual media types.
-//!   It is not wired automatically by run_from_env or any default deployment.
+//!   Engine-dispatched jobs use deterministic ids derived from the durable
+//!   effect key, and [`WorkerToolBackend::probe_effect`] reads the corresponding
+//!   Brain state/result without enqueueing, cancelling, retrying or modifying
+//!   Engine state. It is not wired automatically by run_from_env or any default
+//!   deployment.
 //!
 //! [`ToolBackend`]: personal_agent_engine::ToolBackend
 //!
@@ -177,5 +181,6 @@ pub use service::{
 };
 pub use worker_tools::{
     WorkerArtifactDelivery, WorkerTool, WorkerToolApproval, WorkerToolBackend,
-    WorkerToolConfigError, MAX_WORKER_TEXT_ARTIFACT_BYTES, MAX_WORKER_TOOL_TIMEOUT_MS,
+    WorkerToolConfigError, WorkerToolEffectProbe, MAX_WORKER_TEXT_ARTIFACT_BYTES,
+    MAX_WORKER_TOOL_TIMEOUT_MS,
 };

@@ -13,13 +13,14 @@ use personal_agent_agent_loop::{
 };
 use personal_agent_engine::{
     sha256_json, ApprovalStatus, ContentPart, EffectAttempt, EffectKind, EffectStatus, Engine,
-    EngineOptions, RunDriver, RunStatus, ToolBackend, ToolExecutionResult, WaitKind,
+    EngineOptions, RunDriver, RunStatus, ToolBackend, ToolExecutionContext, ToolExecutionResult,
+    WaitKind,
 };
 use personal_agent_pi_ai::{
     now_millis, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ContentBlock,
     DoneReason, StopReason, ToolDefinition, Usage,
 };
-use personal_agent_v2_api::{WorkerTool, WorkerToolBackend};
+use personal_agent_v2_api::{WorkerTool, WorkerToolBackend, WorkerToolEffectProbe};
 use personal_agent_worker_v2::grpc::{
     BrainGrpcConfig, BrainGrpcServer, ExitStatusHandler, WorkerGrpcError, WorkerGrpcRunner,
     WorkerGrpcRunnerConfig, WorkerRunExit, WorkerRunReport,
@@ -810,6 +811,39 @@ async fn real_worker_tool_approval_survives_full_restart_and_executes_once() {
         "the Brain job id is reconstructible from the durable Engine effect alone"
     );
 
+    assert!(
+        matches!(
+            backend.probe_effect(&tool_effect.idempotency_key).await,
+            Some(WorkerToolEffectProbe::Settled { job_id, outcome })
+                if job_id == derived_from_durable_effect
+                    && outcome == ToolExecutionResult::Success {
+                        content: vec![ContentBlock::Text {
+                            text: r#"{"exit_code":0,"success":true}"#.into(),
+                        }],
+                        details: Some(durable_details.clone()),
+                    }
+        ),
+        "read-only probe returns the same verified Completed inline evidence after restart"
+    );
+    // Probing is observational: the Brain terminal/result, model calls and
+    // real Worker job count remain as before (one completed OS job at report).
+    let probed_attempt = brain
+        .handle
+        .attempt(&derived_from_durable_effect)
+        .await
+        .expect("probed terminal attempt");
+    assert_eq!(probed_attempt.state, AttemptState::Terminal);
+    assert!(matches!(
+        probed_attempt.terminal,
+        Some(TerminalOutcome::Completed { .. })
+    ));
+    assert!(brain
+        .handle
+        .job_result(&derived_from_durable_effect)
+        .await
+        .is_some());
+    assert_eq!(model.call_count(), 2);
+
     // A completed persisted Run is inert, even when asked again after restart.
     assert!(resumed_driver
         .resume_waiting(&run_id)
@@ -1154,14 +1188,23 @@ async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
         )
         .expect("valid explicit UTF-8 artifact backend"),
     );
-    let invoke = |backend: Arc<WorkerToolBackend>| async move {
+    let invoke = |backend: Arc<WorkerToolBackend>, key: &'static str| async move {
+        let context = ToolExecutionContext {
+            run_id: "run-raw-artifact",
+            turn: 1,
+            tool_call_id: key,
+            effect_key: key,
+        };
         backend
-            .execute(&call("echo", exit_args(0)), &CancelToken::new())
+            .execute_for_effect(&context, &call("echo", exit_args(0)), &CancelToken::new())
             .await
     };
 
     // 1. Exact bytes at the configured budget boundary reach model content.
-    let task = tokio::spawn(invoke(backend.clone()));
+    let task = tokio::spawn(invoke(
+        backend.clone(),
+        "tool:run-raw-artifact:1:call-text-delivered",
+    ));
     let first = raw_serve_one_artifact_job(
         &raw_tx,
         &mut raw_stream,
@@ -1176,6 +1219,12 @@ async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
         .await
         .expect("backend artifact-delivery task bounded")
         .expect("backend artifact-delivery task joined");
+    let first_delivery_key = "tool:run-raw-artifact:1:call-text-delivered";
+    assert_eq!(
+        first.job_id,
+        WorkerToolBackend::job_id_for_effect(first_delivery_key).unwrap()
+    );
+    let first_expected_probe = executed.clone();
     match executed {
         ToolExecutionResult::Success { content, details } => {
             let details = details.expect("delivered metadata");
@@ -1203,6 +1252,16 @@ async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
         }
         other => panic!("real gRPC verified text artifact mapped to {other:?}"),
     }
+    // The public read-only probe re-verifies and applies this tool's explicit
+    // UTF-8 policy to the retained artifact, producing exactly the same text
+    // evidence without dispatching another job or changing Brain state.
+    assert_eq!(
+        backend.probe_effect(first_delivery_key).await,
+        Some(WorkerToolEffectProbe::Settled {
+            job_id: first.job_id.clone(),
+            outcome: first_expected_probe,
+        })
+    );
     let retained = brain
         .handle
         .job_result(&first.job_id)
@@ -1222,7 +1281,10 @@ async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
     // 2. The same configured backend must not truncate or deliver one byte over
     //    the budget. A real uploaded, verified artifact remains metadata-only.
     let oversized = format!("{eligible_text}!");
-    let task = tokio::spawn(invoke(backend.clone()));
+    let task = tokio::spawn(invoke(
+        backend.clone(),
+        "tool:run-raw-artifact:1:call-text-oversize",
+    ));
     let second = raw_serve_one_artifact_job(
         &raw_tx,
         &mut raw_stream,
@@ -1237,6 +1299,8 @@ async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
         .await
         .expect("oversize artifact task bounded")
         .expect("oversize artifact task joined");
+    let second_delivery_key = "tool:run-raw-artifact:1:call-text-oversize";
+    let second_expected_probe = executed.clone();
     match executed {
         ToolExecutionResult::Success { content, details } => {
             let details = details.expect("fallback metadata");
@@ -1259,6 +1323,14 @@ async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
         }
         other => panic!("real gRPC oversized verified artifact mapped to {other:?}"),
     }
+    assert_eq!(
+        backend.probe_effect(second_delivery_key).await,
+        Some(WorkerToolEffectProbe::Settled {
+            job_id: second.job_id.clone(),
+            outcome: second_expected_probe,
+        }),
+        "probe honors the same no-truncation/fallback policy without a second job"
+    );
     let stored = brain
         .handle
         .stored_artifact(&second.artifact_id)
@@ -1280,7 +1352,10 @@ async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
         )
         .expect("valid default metadata-only backend"),
     );
-    let task = tokio::spawn(invoke(default_backend.clone()));
+    let task = tokio::spawn(invoke(
+        default_backend.clone(),
+        "tool:run-raw-artifact:1:call-text-default",
+    ));
     let third = raw_serve_one_artifact_job(
         &raw_tx,
         &mut raw_stream,
@@ -1295,6 +1370,8 @@ async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
         .await
         .expect("default metadata artifact task bounded")
         .expect("default metadata artifact task joined");
+    let third_delivery_key = "tool:run-raw-artifact:1:call-text-default";
+    let third_expected_probe = executed.clone();
     match executed {
         ToolExecutionResult::Success { content, details } => {
             let details = details.expect("default artifact metadata");
@@ -1312,6 +1389,14 @@ async fn real_grpc_verified_text_artifact_delivery_honors_policy_and_budget() {
         }
         other => panic!("real gRPC default metadata artifact mapped to {other:?}"),
     }
+    assert_eq!(
+        default_backend.probe_effect(third_delivery_key).await,
+        Some(WorkerToolEffectProbe::Settled {
+            job_id: third.job_id.clone(),
+            outcome: third_expected_probe,
+        }),
+        "probe uses MetadataOnly for a default backend and never returns bytes"
+    );
 
     drop(raw_tx);
     drop(default_backend);
@@ -1409,6 +1494,30 @@ async fn durable_engine_effect_alone_identifies_the_real_brain_job_before_timeou
         tool_results(&during).is_empty(),
         "the job id is discoverable before any ToolResult or details are committed"
     );
+    // Public read-only probe surfaces the same live mapping without touching
+    // the Engine, Brain queue, or backend timeout.
+    assert!(backend.probe_effect(" \t").await.is_none());
+    let missing_key = "tool:never-enqueued-run:1:call-1";
+    let missing_id = WorkerToolBackend::job_id_for_effect(missing_key).unwrap();
+    assert_eq!(
+        backend.probe_effect(missing_key).await,
+        Some(WorkerToolEffectProbe::NotEnqueued {
+            job_id: missing_id.clone()
+        })
+    );
+    assert!(brain.handle.attempt(&missing_id).await.is_none());
+    assert_eq!(
+        backend.probe_effect(&effect_key).await,
+        Some(WorkerToolEffectProbe::NonTerminal {
+            job_id: derived_job_id.clone(),
+            state: AttemptState::Queued,
+        })
+    );
+    assert_eq!(
+        brain.handle.worker_snapshot(worker_id).await.queued_jobs,
+        vec![derived_job_id.clone()],
+        "probing missing/current effects enqueues or cancels nothing"
+    );
 
     let finished = timeout(WAIT, drive)
         .await
@@ -1432,6 +1541,14 @@ async fn durable_engine_effect_alone_identifies_the_real_brain_job_before_timeou
         brain.handle.attempt(&derived_job_id).await.unwrap().state,
         AttemptState::Queued,
         "backend timeout does not rewrite the remote nonterminal job"
+    );
+    assert_eq!(
+        backend.probe_effect(&effect_key).await,
+        Some(WorkerToolEffectProbe::NonTerminal {
+            job_id: derived_job_id.clone(),
+            state: AttemptState::Queued,
+        }),
+        "probe reports the real remote nonterminal state, not the Engine's Unknown"
     );
     let after = engine.read_thread_messages(&thread_id).await.unwrap();
     let error_results = tool_results(&after);
@@ -1481,6 +1598,14 @@ async fn durable_engine_effect_alone_identifies_the_real_brain_job_before_timeou
     assert_eq!(attempt.state, AttemptState::Queued);
     assert!(attempt.terminal.is_none());
     assert!(brain.handle.job_result(&derived_job_id).await.is_none());
+    assert_eq!(
+        backend.probe_effect(&persisted_tool.idempotency_key).await,
+        Some(WorkerToolEffectProbe::NonTerminal {
+            job_id: derived_job_id.clone(),
+            state: AttemptState::Queued,
+        }),
+        "after Engine restart the old worker backend still only reads the same queued job"
+    );
     drop(backend);
     drop(reopened);
     brain.stop().await;
