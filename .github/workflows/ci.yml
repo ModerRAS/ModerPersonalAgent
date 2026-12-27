@@ -153,6 +153,17 @@ jobs:
         shell: bash
         run: bash scripts/smoke_v2_images.sh
 
+      # 复用同一 job 已构建的两个 :ci 镜像（脚本只 docker tag 成 :local，不重新编译）。
+      # 脚本独占生成 gitignored 的 deploy/v2/{brain,worker}.env（mode 600），真实执行：
+      # 两个独立 Compose 项目 config --quiet / up --no-build；Brain 只读+cap-drop ALL+
+      # named volume+仅 loopback 发布；Worker host 网络经宿主 loopback 注册；compose stop
+      # 走 SIGINT 并验 exit 0；把 brain.env 改成无任何 provisioning/pairing 键后用同一卷
+      # --force-recreate 重启 Brain，再用同一 worker.env 启动新 Worker 进程，要求 Brain
+      # 再次记录 worker_online（证明凭据在 SQLite 卷上持久）。trap 清理/恢复，不回显凭据。
+      - name: 真实 Compose 分离部署、持久卷与 Worker 凭据重启冒烟
+        shell: bash
+        run: bash scripts/smoke_v2_compose.sh
+
       - name: 失败诊断（镜像、容器与日志）
         if: failure()
         shell: bash
@@ -167,5 +178,14 @@ jobs:
             docker inspect --format '{{.Name}} status={{.State.Status}} running={{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$cid" || true
             docker logs "$cid" 2>&1 || true
           done
+          echo '===== compose smoke containers (safe fields and safe log tail only) ====='
+          for project in personal-agent-v2-brain personal-agent-v2-worker; do
+            for cid in $(docker ps -aq --filter "label=com.docker.compose.project=$project" || true); do
+              docker inspect --format "project=$project name={{.Name}} status={{.State.Status}} running={{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}} restarts={{.RestartCount}}" "$cid" || true
+              docker logs --tail 200 "$cid" 2>&1 | grep -E 'personal-agent-v2-(brain|worker|node): ' | tail -n 30 || true
+            done
+          done
+          echo '===== compose smoke volumes ====='
+          docker volume ls --format '{{.Name}}' | grep -E '^personal-agent-v2-(brain|worker)' || true
           echo '===== docker system df ====='
           docker system df || true
