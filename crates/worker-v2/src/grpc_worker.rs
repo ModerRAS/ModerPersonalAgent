@@ -10,7 +10,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Endpoint;
 use tonic::Streaming;
 
-use crate::grpc::{unix_ms_now, WorkerGrpcError, WORKER_V2_PROTOCOL_VERSION};
+use crate::grpc::{tls, unix_ms_now, WorkerGrpcError, WORKER_V2_PROTOCOL_VERSION};
 use crate::heartbeat::{HeartbeatAgent, HeartbeatConfig};
 use crate::pb;
 use crate::pb::worker_v2_client::WorkerV2Client;
@@ -23,8 +23,8 @@ use crate::worker_session::{
     DEFAULT_MAX_TERMINAL_HISTORY,
 };
 
-/// Upper bound for establishing the plaintext TCP/HTTP2 channel in
-/// [`WorkerGrpcRunner::connect`].
+/// Upper bound for establishing the TCP/HTTP2 channel in
+/// [`WorkerGrpcRunner::connect`] (plaintext or TLS).
 pub const WORKER_GRPC_CONNECT_TIMEOUT_MS: u64 = 10_000;
 /// Upper bound for waiting for `RegisterAck` after sending `Hello`.
 pub const WORKER_GRPC_REGISTER_TIMEOUT_MS: u64 = 10_000;
@@ -45,7 +45,25 @@ pub enum WorkerAuth {
 }
 
 /// Configuration for [`WorkerGrpcRunner::connect`]. Build with the chained
-/// methods. `brain_url` must be a plaintext `http://` endpoint in this slice.
+/// methods. `brain_url` is a plaintext `http://` endpoint by default, or an
+/// `https://` endpoint when TLS is explicitly configured with
+/// [`Self::with_tls_ca_pem`]. See "TLS" below.
+///
+/// # TLS
+///
+/// * [`Self::with_tls_ca_pem`] supplies the single PEM CA (or CA bundle) the
+///   Worker trusts for the Brain certificate. With it, `brain_url` must be
+///   `https://...`; without it, `https://` is rejected (never silently plaintext
+///   and never system roots) and only `http://` is accepted.
+/// * [`Self::with_tls_domain`] overrides the name checked against the server
+///   certificate SAN. Without it, tonic checks the host in `brain_url`.
+/// * [`Self::with_tls_client_identity`] adds a client certificate chain and
+///   private key (PEM) for a Brain started with
+///   [`crate::grpc::BrainGrpcConfig::with_mtls`].
+/// * Empty or malformed PEM and empty/whitespace domain names are rejected as
+///   [`WorkerGrpcError::InvalidConfig`] by [`WorkerGrpcRunner::connect`] before
+///   any connection attempt. Certificate and hostname verification uses
+///   rustls' standard verifier and is never disabled.
 #[derive(Debug, Clone)]
 pub struct WorkerGrpcRunnerConfig {
     brain_url: String,
@@ -60,6 +78,27 @@ pub struct WorkerGrpcRunnerConfig {
     cancel_confirm_timeout_ms: u64,
     cleanup_timeout_ms: u64,
     max_terminal_history: usize,
+    tls_ca_pem: Option<Vec<u8>>,
+    tls_domain: Option<String>,
+    tls_client_identity: Option<WorkerTlsIdentity>,
+}
+
+/// Client certificate chain and private key for mutual TLS. The manual
+/// `Debug` implementation redacts the private key so `{:?}` on a
+/// [`WorkerGrpcRunnerConfig`] never prints key material.
+#[derive(Clone)]
+struct WorkerTlsIdentity {
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+}
+
+impl std::fmt::Debug for WorkerTlsIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerTlsIdentity")
+            .field("cert_pem_bytes", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .finish()
+    }
 }
 
 impl WorkerGrpcRunnerConfig {
@@ -81,6 +120,9 @@ impl WorkerGrpcRunnerConfig {
             cancel_confirm_timeout_ms: DEFAULT_CANCEL_CONFIRM_TIMEOUT_MS,
             cleanup_timeout_ms: DEFAULT_CLEANUP_TIMEOUT_MS,
             max_terminal_history: DEFAULT_MAX_TERMINAL_HISTORY,
+            tls_ca_pem: None,
+            tls_domain: None,
+            tls_client_identity: None,
         }
     }
 
@@ -148,6 +190,52 @@ impl WorkerGrpcRunnerConfig {
         self
     }
 
+    /// Enable TLS by trusting exactly this PEM CA (or CA bundle) for the Brain
+    /// certificate. Requires an `https://` `brain_url`. The CA must be
+    /// non-empty PEM containing at least one certificate; invalid material is
+    /// rejected by [`WorkerGrpcRunner::connect`] before connecting.
+    ///
+    /// Example:
+    /// ```no_run
+    /// # use personal_agent_worker_v2::grpc::WorkerGrpcRunnerConfig;
+    /// # fn example(ca_pem: String) {
+    /// let config = WorkerGrpcRunnerConfig::new("https://localhost:50051", "instance-1")
+    ///     .with_tls_ca_pem(ca_pem)
+    ///     .with_tls_domain("localhost")
+    ///     .with_pairing_code("pair-code");
+    /// # let _ = config;
+    /// # }
+    /// ```
+    pub fn with_tls_ca_pem(mut self, ca_pem: impl AsRef<[u8]>) -> Self {
+        self.tls_ca_pem = Some(ca_pem.as_ref().to_vec());
+        self
+    }
+
+    /// Override the hostname (DNS name or IP literal) verified against the
+    /// Brain certificate SAN. Requires [`Self::with_tls_ca_pem`]; empty or
+    /// whitespace-only names are rejected before connecting. When omitted with
+    /// TLS enabled, the host part of `brain_url` is verified.
+    pub fn with_tls_domain(mut self, domain: impl Into<String>) -> Self {
+        self.tls_domain = Some(domain.into());
+        self
+    }
+
+    /// Present this client certificate chain and matching private key (both PEM,
+    /// in memory) to a Brain requiring mutual TLS. Requires
+    /// [`Self::with_tls_ca_pem`]; empty or malformed PEM is rejected before
+    /// connecting.
+    pub fn with_tls_client_identity(
+        mut self,
+        cert_pem: impl AsRef<[u8]>,
+        key_pem: impl AsRef<[u8]>,
+    ) -> Self {
+        self.tls_client_identity = Some(WorkerTlsIdentity {
+            cert_pem: cert_pem.as_ref().to_vec(),
+            key_pem: key_pem.as_ref().to_vec(),
+        });
+        self
+    }
+
     fn validate(&self) -> Result<(), WorkerGrpcError> {
         if self.brain_url.trim().is_empty() {
             return Err(WorkerGrpcError::InvalidConfig(
@@ -158,6 +246,48 @@ impl WorkerGrpcRunnerConfig {
             return Err(WorkerGrpcError::InvalidConfig(
                 "instance_id must be non-empty".to_owned(),
             ));
+        }
+        let url = self.brain_url.trim();
+        let https = url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+        let http = url
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+        match &self.tls_ca_pem {
+            Some(ca_pem) => {
+                if !https {
+                    return Err(WorkerGrpcError::InvalidConfig(
+                        "with_tls_ca_pem requires an https:// brain_url".to_owned(),
+                    ));
+                }
+                tls::validate_cert_pem(ca_pem, "TLS CA certificate")?;
+                if let Some(domain) = &self.tls_domain {
+                    tls::validate_domain_name(domain)?;
+                }
+                if let Some(identity) = &self.tls_client_identity {
+                    tls::validate_cert_pem(&identity.cert_pem, "TLS client certificate chain")?;
+                    tls::validate_key_pem(&identity.key_pem, "TLS client private key")?;
+                }
+            }
+            None => {
+                if https {
+                    return Err(WorkerGrpcError::InvalidConfig(
+                        "an https:// brain_url requires with_tls_ca_pem(...)".to_owned(),
+                    ));
+                }
+                if !http {
+                    return Err(WorkerGrpcError::InvalidConfig(
+                        "brain_url must use http:// (plaintext) or https:// (TLS)".to_owned(),
+                    ));
+                }
+                if self.tls_domain.is_some() || self.tls_client_identity.is_some() {
+                    return Err(WorkerGrpcError::InvalidConfig(
+                        "with_tls_domain and with_tls_client_identity require with_tls_ca_pem(...)"
+                            .to_owned(),
+                    ));
+                }
+            }
         }
         let auth = self.auth.as_ref().ok_or_else(|| {
             WorkerGrpcError::InvalidConfig(
@@ -394,7 +524,11 @@ impl WorkerGrpcRunner {
     /// Hello -> RegisterAck, adopting the heartbeat config from `RegisterAck`
     /// through [`HeartbeatAgent`] (and sending the resulting
     /// `HeartbeatConfigAck`). Returns a connected runner ready for
-    /// [`Self::run`]. Plaintext `http://` only; no TLS is configured.
+    /// [`Self::run`]. Uses TLS when the config has [`WorkerGrpcRunnerConfig::with_tls_ca_pem`]
+    /// and an `https://` `brain_url`; otherwise the connection is plaintext
+    /// `http://`. TLS configuration (CA, domain, client identity) is validated
+    /// before any network I/O, and certificate/hostname verification is always
+    /// performed by rustls during the handshake.
     pub async fn connect(config: WorkerGrpcRunnerConfig) -> Result<Self, WorkerGrpcError> {
         config.validate()?;
         let endpoint = Endpoint::from_shared(config.brain_url.clone()).map_err(|error| {
@@ -403,6 +537,21 @@ impl WorkerGrpcRunner {
                 config.brain_url
             ))
         })?;
+        let endpoint = if let Some(ca_pem) = config.tls_ca_pem.as_deref() {
+            let client_tls = tls::client_tls_config(
+                ca_pem,
+                config.tls_domain.as_deref(),
+                config
+                    .tls_client_identity
+                    .as_ref()
+                    .map(|identity| (identity.cert_pem.as_slice(), identity.key_pem.as_slice())),
+            )?;
+            endpoint.tls_config(client_tls).map_err(|error| {
+                WorkerGrpcError::InvalidConfig(format!("invalid TLS configuration: {error}"))
+            })?
+        } else {
+            endpoint
+        };
         let channel = tokio::time::timeout(
             Duration::from_millis(WORKER_GRPC_CONNECT_TIMEOUT_MS),
             endpoint.connect(),

@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -130,6 +131,7 @@ pub struct V2Service {
     engine: Engine,
     manager: ActorManager,
     api_token: Option<Arc<str>>,
+    active_event_streams: Arc<AtomicUsize>,
 }
 
 /// Alias kept for callers that prefer the `V2App` name.
@@ -178,6 +180,7 @@ impl V2Service {
             engine,
             manager,
             api_token: None,
+            active_event_streams: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -258,6 +261,19 @@ impl V2Service {
     /// The auto-driving actor manager used by HTTP submissions and decisions.
     pub fn manager(&self) -> &ActorManager {
         &self.manager
+    }
+
+    /// Number of SSE event streams currently polling for this service.
+    /// Handlers increment it before returning `text/event-stream`; the count
+    /// returns to zero as soon as a stream's producer task exits (including
+    /// when the client disconnects and its response body is dropped).
+    pub fn active_event_streams(&self) -> usize {
+        self.active_event_streams.load(Ordering::SeqCst)
+    }
+
+    /// Shared counter handle for the SSE module's RAII stream guard.
+    pub(crate) fn event_stream_counter(&self) -> Arc<AtomicUsize> {
+        self.active_event_streams.clone()
     }
 }
 

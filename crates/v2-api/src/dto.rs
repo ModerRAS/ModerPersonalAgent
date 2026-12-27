@@ -105,7 +105,7 @@ pub struct ThreadListDto {
     pub threads: Vec<ThreadDto>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunDto {
     pub id: String,
     pub thread_id: String,

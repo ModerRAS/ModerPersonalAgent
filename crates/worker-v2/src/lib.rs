@@ -5,7 +5,7 @@
 //! worker implementation. It contains:
 //!
 //! * [`pb`] — generated wire types for `proto/worker_v2.proto` (messages and
-//!   gRPC stubs only; **no transport is wired in this crate yet**).
+//!   gRPC stubs); the [`grpc`] module wires them to a real tonic runtime.
 //! * [`routing`] — Brain-side, database-free routing and the two-phase start
 //!   commit state machine.
 //! * [`worker_session`] — Worker-side session state machine with an injectable
@@ -23,18 +23,20 @@
 //!   `WorkerV2` service (bidi `Attach` stream, plus the three unary RPCs) on top of
 //!   a shared `BrainState` and `ArtifactUploadStore`; [`grpc::WorkerGrpcRunner`]
 //!   connects with the generated client stub and drives a `WorkerSession` plus a
-//!   real `OsProcessSupervisor`. Loopback tests use plaintext TCP.
+//!   real `OsProcessSupervisor`. Optional server TLS/mTLS and client CA/hostname
+//!   verification are configured explicitly; plaintext remains the loopback
+//!   default, and certificate PEMs are not loaded/rotated from files by this crate.
 //!
 //! ## Explicitly out of scope for this round
 //!
 //! Linux cgroup v2 isolation (the Unix path is only a process-group fallback that
 //! `setsid`/double-fork can escape), restricted job tokens/OS accounts, orphan
-//! recovery after a supervisor crash, TLS, authentication/pairing persistence,
-//! durable queues/attempt logs, retry timers, worker-side artifact upload and
-//! automatic reconnects are **not implemented**. The gRPC runtime keeps its
-//! routing/registration/artifact state in memory only (lost on restart), accepts
-//! plaintext `http://` endpoints only and does not enforce liveness deadlines or
-//! job timeouts. The protocol state machines themselves remain deterministic,
+//! recovery after a supervisor crash, authentication/pairing persistence,
+//! durable queues/attempt logs, retry timers, worker-side artifact upload,
+//! certificate rotation/revocation and automatic reconnects are **not implemented**.
+//! The gRPC runtime keeps its routing/registration/artifact state in memory only
+//! (lost on restart), accepts plaintext `http://` or explicitly configured
+//! TLS/`https://` endpoints and does not enforce liveness deadlines or job timeouts. The protocol state machines themselves remain deterministic,
 //! in-memory and clock-injected. Unsafe code is confined to the tightly scoped
 //! OS FFI in [`process_supervisor`] and one `Send` marker in [`grpc`] for the
 //! Win32 handle owner (each carries a `SAFETY:` comment).

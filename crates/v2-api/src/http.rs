@@ -1,11 +1,13 @@
 //! Axum router and JSON handlers for the V2 HTTP API.
 //!
-//! This round is poll-based: there is no SSE or token streaming. A submission
-//! returns `202 Accepted` as soon as the user entry and its pending Run are
-//! durable; the detached driver then executes model and tool turns. Clients
-//! poll messages, runs and approvals. Cancellation is cooperative (the driver
-//! stops at its next durable boundary / when the in-flight model call observes
-//! the cancel token).
+//! JSON routes are request/response; `GET /v2/threads/{id}/events` is a
+//! committed-state Server-Sent Events stream (see [`crate::events`]). It is
+//! not token-delta streaming and never exposes staging/partial model output.
+//! A submission returns `202 Accepted` as soon as the user entry and its
+//! pending Run are durable; the detached driver then executes model and tool
+//! turns, and the event stream observes the committed results. Cancellation is
+//! cooperative (the driver stops at its next durable boundary / when the
+//! in-flight model call observes the cancel token).
 
 use std::sync::Arc;
 
@@ -16,6 +18,7 @@ use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::Extension;
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 
@@ -25,6 +28,7 @@ use crate::dto::{
     SubmitMessageRequest, SubmitMessageResponse, ThreadDto, ThreadListDto,
 };
 use crate::error::ApiError;
+use crate::events::{stream_thread_events, SseConfig};
 use crate::service::V2Service;
 
 /// Upper bound accepted for one user message body (bytes of UTF-8 text).
@@ -124,8 +128,15 @@ struct AuthState {
 
 /// Build the V2 HTTP router. Every `/v2/*` route is protected by the service's
 /// static bearer token when one is configured; `GET /healthz` stays open.
-/// All routes share the same `V2Service` state.
+/// All routes share the same `V2Service` state. SSE streams use the default
+/// [`SseConfig`]; use [`router_with_sse_config`] to override the poll or
+/// keepalive intervals.
 pub fn router(service: V2Service) -> Router {
+    router_with_sse_config(service, SseConfig::default())
+}
+
+/// Build the V2 HTTP router with a custom [`SseConfig`] for event streams.
+pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
     let auth = AuthState {
         token: service.api_token().map(Arc::<str>::from),
     };
@@ -138,12 +149,14 @@ pub fn router(service: V2Service) -> Router {
             post(submit_message).get(get_messages),
         )
         .route("/threads/:id/runs", get(list_runs))
+        .route("/threads/:id/events", get(stream_thread_events))
         .route("/runs/:id", get(get_run))
         .route("/runs/:id/cancel", post(cancel_run))
         .route("/runs/:id/approvals", get(list_run_approvals))
         .route("/approvals/:id", get(get_approval))
         .route("/approvals/:id/decide", post(decide_approval))
-        .route_layer(middleware::from_fn_with_state(auth, require_bearer));
+        .route_layer(middleware::from_fn_with_state(auth, require_bearer))
+        .layer(Extension(sse));
 
     Router::new()
         .route("/healthz", get(healthz))

@@ -70,3 +70,94 @@ fn v2_runtime_rejects_v1_only_operational_subcommands() {
     );
     assert!(text.contains("PA_RUNTIME=v2 暂不支持"), "{text}");
 }
+
+/// Guard that always kills and reaps the child process on panic/early return.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn main_binary_serves_real_v2_http_when_pa_runtime_is_v2() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let mut command = binary();
+    let child = command
+        .env("PA_RUNTIME", "v2")
+        .env("PA_V2_DATA_DIR", data.path())
+        .env("PA_V2_BIND", addr.to_string())
+        .env("PA_V2_MODEL", "main-entry-test-model")
+        .env("PA_V2_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("PA_V2_API", "openai-completions")
+        .env("PA_V2_API_KEY_ENV", "PA_V2_MAIN_TEST_KEY")
+        .env("PA_V2_MAIN_TEST_KEY", "test-only-key")
+        .env_remove("PA_V2_API_TOKEN")
+        .env_remove("PA_CONFIG")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn personal-agent");
+    let mut guard = ChildGuard(child);
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+    let mut healthy = false;
+    for _ in 0..200 {
+        if let Ok(Some(_)) = guard.0.try_wait() {
+            break;
+        }
+        if let Ok(response) = client.get(format!("{base}/healthz")).send().await {
+            if response.status().is_success() {
+                let body: serde_json::Value = response.json().await.expect("health JSON");
+                assert_eq!(body["runtime"], "v2");
+                healthy = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    if !healthy {
+        let _ = guard.0.kill();
+        let _ = guard.0.wait();
+        let mut stderr = String::new();
+        if let Some(mut pipe) = guard.0.stderr.take() {
+            use std::io::Read;
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        panic!("V2 service did not become healthy on {base}: {stderr}");
+    }
+    let agent: serde_json::Value = client
+        .post(format!("{base}/v2/agents"))
+        .json(&serde_json::json!({"name": "main-entry-agent"}))
+        .send()
+        .await
+        .expect("create agent")
+        .error_for_status()
+        .expect("agent 201")
+        .json()
+        .await
+        .expect("agent JSON");
+    let agent_id = agent["id"].as_str().expect("agent id");
+    let thread = client
+        .post(format!("{base}/v2/threads"))
+        .json(&serde_json::json!({"owner_agent_id": agent_id}))
+        .send()
+        .await
+        .expect("create thread");
+    assert_eq!(thread.status().as_u16(), 201);
+    let thread: serde_json::Value = thread.json().await.expect("thread JSON");
+    let thread_id = thread["id"].as_str().expect("thread id");
+    let fetched = client
+        .get(format!("{base}/v2/threads/{thread_id}"))
+        .send()
+        .await
+        .expect("get thread");
+    assert_eq!(fetched.status().as_u16(), 200);
+    // The child stays alive until the guard drops it; without PA_RUNTIME the
+    // same main binary keeps running frozen V1 as covered by the other tests.
+}

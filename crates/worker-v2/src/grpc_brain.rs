@@ -64,6 +64,8 @@ pub struct WorkerPresence {
 /// Configuration of the in-memory Brain gRPC service.
 ///
 /// Build it with the chained methods; [`BrainGrpcServer::new`] validates it.
+/// The default transport is plaintext; [`Self::with_tls`] enables TLS and
+/// [`Self::with_mtls`] enables mutual TLS.
 #[derive(Debug, Clone)]
 pub struct BrainGrpcConfig {
     brain_version: String,
@@ -74,6 +76,53 @@ pub struct BrainGrpcConfig {
     pairing_codes: HashMap<String, Option<String>>,
     /// long-lived credential -> worker id.
     credentials: HashMap<String, String>,
+    tls: Option<BrainTlsConfig>,
+}
+
+/// In-memory server TLS material for a [`BrainGrpcServer`].
+///
+/// Holds the server certificate chain and private key, plus an optional client
+/// CA for mutual TLS. Material stays in this process's memory and is never
+/// logged: the `Debug` implementation redacts the private key. Use
+/// [`BrainGrpcConfig::with_tls`], [`BrainGrpcConfig::with_mtls`] or
+/// [`BrainGrpcConfig::with_tls_config`] to install one.
+#[derive(Clone)]
+pub struct BrainTlsConfig {
+    identity_cert_pem: Vec<u8>,
+    identity_key_pem: Vec<u8>,
+    client_ca_pem: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for BrainTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrainTlsConfig")
+            .field("identity_cert_pem_bytes", &self.identity_cert_pem.len())
+            .field("identity_key_pem", &"<redacted>")
+            .field(
+                "client_ca_pem_bytes",
+                &self.client_ca_pem.as_ref().map(Vec::len),
+            )
+            .finish()
+    }
+}
+
+impl BrainTlsConfig {
+    /// Server certificate chain (leaf first) and matching private key, both
+    /// PEM in memory.
+    pub fn new(identity_cert_pem: impl AsRef<[u8]>, identity_key_pem: impl AsRef<[u8]>) -> Self {
+        Self {
+            identity_cert_pem: identity_cert_pem.as_ref().to_vec(),
+            identity_key_pem: identity_key_pem.as_ref().to_vec(),
+            client_ca_pem: None,
+        }
+    }
+
+    /// Require every Worker to present a certificate chain signed by this CA
+    /// (PEM, one or more certificates). Client certificates become mandatory.
+    pub fn with_client_ca_pem(mut self, client_ca_pem: impl AsRef<[u8]>) -> Self {
+        self.client_ca_pem = Some(client_ca_pem.as_ref().to_vec());
+        self
+    }
 }
 
 impl Default for BrainGrpcConfig {
@@ -85,6 +134,7 @@ impl Default for BrainGrpcConfig {
             artifact_limits: ArtifactLimits::default(),
             pairing_codes: HashMap::new(),
             credentials: HashMap::new(),
+            tls: None,
         }
     }
 }
@@ -157,6 +207,55 @@ impl BrainGrpcConfig {
         self
     }
 
+    /// Enable TLS with an in-memory server certificate chain and matching
+    /// private key (both PEM). `identity_cert_pem` should contain the leaf
+    /// certificate first, followed by any intermediates. Clients are not asked
+    /// for a certificate; use [`Self::with_mtls`] to require one. Empty or
+    /// malformed PEM is rejected by [`BrainGrpcServer::new`] before serving.
+    ///
+    /// Example:
+    /// ```no_run
+    /// # use personal_agent_worker_v2::grpc::BrainGrpcConfig;
+    /// # fn example(cert_pem: &str, key_pem: &str) {
+    /// let config = BrainGrpcConfig::new().with_tls(cert_pem, key_pem);
+    /// # let _ = config;
+    /// # }
+    /// ```
+    pub fn with_tls(
+        mut self,
+        identity_cert_pem: impl AsRef<[u8]>,
+        identity_key_pem: impl AsRef<[u8]>,
+    ) -> Self {
+        self.tls = Some(BrainTlsConfig::new(identity_cert_pem, identity_key_pem));
+        self
+    }
+
+    /// Enable mutual TLS: like [`Self::with_tls`], and additionally require
+    /// every Worker to present a certificate chain signed by `client_ca_pem`
+    /// (PEM). Tonic's rustls acceptor verifies the client certificate; clients
+    /// without one (or signed by another CA) fail the TLS handshake before any
+    /// gRPC frame is exchanged. Empty or malformed PEM is rejected by
+    /// [`BrainGrpcServer::new`].
+    pub fn with_mtls(
+        mut self,
+        identity_cert_pem: impl AsRef<[u8]>,
+        identity_key_pem: impl AsRef<[u8]>,
+        client_ca_pem: impl AsRef<[u8]>,
+    ) -> Self {
+        self.tls = Some(
+            BrainTlsConfig::new(identity_cert_pem, identity_key_pem)
+                .with_client_ca_pem(client_ca_pem),
+        );
+        self
+    }
+
+    /// Install a prebuilt [`BrainTlsConfig`] (also useful to combine a server
+    /// identity with an optional client CA).
+    pub fn with_tls_config(mut self, tls: BrainTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
     fn validate(&self) -> Result<(), WorkerGrpcError> {
         if self.protocol_version != WORKER_V2_PROTOCOL_VERSION {
             return Err(WorkerGrpcError::InvalidConfig(format!(
@@ -201,6 +300,16 @@ impl BrainGrpcConfig {
                 return Err(WorkerGrpcError::InvalidConfig(
                     "credentials and their worker_ids must be non-empty".to_owned(),
                 ));
+            }
+        }
+        if let Some(tls) = &self.tls {
+            crate::grpc::tls::validate_cert_pem(
+                &tls.identity_cert_pem,
+                "server TLS certificate chain",
+            )?;
+            crate::grpc::tls::validate_key_pem(&tls.identity_key_pem, "server TLS private key")?;
+            if let Some(client_ca_pem) = &tls.client_ca_pem {
+                crate::grpc::tls::validate_cert_pem(client_ca_pem, "client CA certificate")?;
             }
         }
         Ok(())
@@ -372,9 +481,15 @@ impl BrainGrpcServer {
         self.shared.artifacts.clone()
     }
 
-    /// Serve on an already-bound listener until `shutdown` resolves. On
-    /// shutdown, connected workers receive a `SERVER_SHUTTING_DOWN` error frame
-    /// and their streams are closed; the future returns after tonic has drained.
+    /// Serve on an already-bound listener until `shutdown` resolves. With a TLS
+    /// config from [`BrainGrpcConfig::with_tls`] / [`Self::with_mtls`] the
+    /// listener speaks TLS (HTTP/2 over TLS, ALPN `h2`); otherwise it is
+    /// plaintext HTTP/2. On shutdown, connected workers receive a
+    /// `SERVER_SHUTTING_DOWN` error frame and their streams are closed; the
+    /// future returns after tonic has drained. TLS material was already
+    /// validated by [`BrainGrpcServer::new`]; a builder error that still occurs
+    /// is returned as [`WorkerGrpcError::InvalidConfig`] before accepting any
+    /// connection.
     pub async fn serve_listener<F>(
         self,
         listener: TcpListener,
@@ -384,7 +499,18 @@ impl BrainGrpcServer {
         F: Future<Output = ()> + Send + 'static,
     {
         let shared = self.shared.clone();
-        Server::builder()
+        let mut builder = Server::builder();
+        if let Some(tls) = shared.config.tls.as_ref() {
+            let server_tls = crate::grpc::tls::server_tls_config(
+                &tls.identity_cert_pem,
+                &tls.identity_key_pem,
+                tls.client_ca_pem.as_deref(),
+            )?;
+            builder = builder.tls_config(server_tls).map_err(|error| {
+                WorkerGrpcError::InvalidConfig(format!("invalid TLS configuration: {error}"))
+            })?;
+        }
+        builder
             .add_service(WorkerV2Server::new(self))
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                 shutdown.await;

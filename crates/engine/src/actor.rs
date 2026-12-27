@@ -5,12 +5,37 @@
 //! awaits model or Worker work itself: durable state lives in the engine, while
 //! an optional `RunDriver` performs model/tool work in a separate task and sends
 //! only a completion envelope back to the actor. A decision on a pending approval
-//! wakes the driver to resume that waiting Run. Idle-actor unloading is not yet
-//! implemented.
+//! wakes the driver to resume that waiting Run.
+//!
+//! # Idle unloading
+//!
+//! An actor is a lazy working set, not a permanent task. Once it has no detached
+//! driver cycle in flight or queued and its mailbox has no pending command, it
+//! arms an idle timer (default [`ActorManager::DEFAULT_IDLE_TIMEOUT`], disabled
+//! with [`Duration::ZERO`]). Any command received before the timer fires resets
+//! the wait, so a busy actor never unloads. On expiry the actor removes only its
+//! own registry entry (matched by generation) and exits; the durable Thread log
+//! and SQLite control state remain the source of truth. The next
+//! [`ActorManager::actor`] call lazily rebuilds it and its driver drains any
+//! pending or resumable Run.
+//!
+//! A Run waiting on approval, worker output or any other durable wait does not
+//! keep the actor loaded: scheduler idle means no detached driver task and no
+//! queued drive request. Approving later through a rebuilt actor enqueues
+//! `Resume(run_id)` and completes the Run exactly as before.
+//!
+//! Unloading races with callers safely: a command sent to an actor that has just
+//! unloaded fails with a retryable [`EngineError::Conflict`] rather than hanging,
+//! and the [`ActorManager`] convenience methods transparently fetch the fresh
+//! actor and retry. A [`ThreadActor`] handle obtained before an unload is stale
+//! and fails promptly; callers holding raw handles should obtain a new one from
+//! the manager on that error.
 
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt;
 
@@ -23,6 +48,26 @@ use crate::runtime::{DriveOutcome, RunDriver};
 use crate::thread::MessageEntry;
 
 type Reply<T> = oneshot::Sender<Result<T, EngineError>>;
+
+/// Marker embedded in stale-actor conflicts so the manager can tell them apart
+/// from ordinary durable-state conflicts.
+const STALE_ACTOR_MARKER: &str = "is no longer loaded";
+/// Upper bound on transparent stale-actor retries in manager convenience calls.
+const MAX_STALE_ACTOR_ATTEMPTS: usize = 64;
+
+fn stale_actor_error(thread_id: &str, detail: &str) -> EngineError {
+    EngineError::Conflict(format!(
+        "thread actor {thread_id} {STALE_ACTOR_MARKER} ({detail}); retry via ActorManager"
+    ))
+}
+
+fn is_stale_actor_error(error: &EngineError) -> bool {
+    matches!(error, EngineError::Conflict(message) if message.contains(STALE_ACTOR_MARKER))
+}
+
+fn duration_to_nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
 
 enum ActorCommand {
     SubmitUser {
@@ -81,11 +126,19 @@ enum DriveRequest {
     Resume(String),
 }
 
-/// Cloneable handle for one lazily started thread actor.
+/// Cloneable handle for one lazily loaded thread actor generation.
+///
+/// Once an idle actor unloads, this handle becomes stale: later commands fail
+/// promptly with a retryable [`EngineError::Conflict`] instead of hanging.
+/// Obtain a fresh handle from [`ActorManager::actor`], or use the manager's
+/// convenience methods, which recreate the actor and retry transparently.
 #[derive(Clone, Debug)]
 pub struct ThreadActor {
     thread_id: String,
     tx: mpsc::UnboundedSender<ActorCommand>,
+    /// Registry identity of the actor this handle was created for. A rebuilt
+    /// actor for the same thread always gets a new generation.
+    generation: u64,
 }
 
 impl ThreadActor {
@@ -95,12 +148,12 @@ impl ThreadActor {
 
     async fn call<T>(&self, make: impl FnOnce(Reply<T>) -> ActorCommand) -> Result<T, EngineError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx.send(make(reply_tx)).map_err(|_| {
-            EngineError::Conflict(format!("thread actor {} has stopped", self.thread_id))
-        })?;
-        reply_rx.await.map_err(|_| {
-            EngineError::Conflict(format!("thread actor {} dropped the reply", self.thread_id))
-        })?
+        self.tx
+            .send(make(reply_tx))
+            .map_err(|_| stale_actor_error(&self.thread_id, "mailbox closed"))?;
+        reply_rx
+            .await
+            .map_err(|_| stale_actor_error(&self.thread_id, "dropped the reply"))?
     }
 
     pub async fn submit_user_message(
@@ -198,23 +251,48 @@ impl ThreadActor {
     }
 }
 
+struct ActorRegistry {
+    actors: HashMap<String, ThreadActor>,
+    next_generation: u64,
+}
+
 /// Owns the process-local registry of thread actors. The engine's per-thread locks
 /// remain the final guard if callers bypass this manager.
+///
+/// Actors unload themselves after [`ActorManager::idle_timeout`] without
+/// driver work or mailbox activity (default [`ActorManager::DEFAULT_IDLE_TIMEOUT`],
+/// [`Duration::ZERO`] disables unloading). The manager's convenience methods
+/// transparently retry on a freshly created actor when a stale actor had just
+/// unloaded; raw [`ThreadActor`] handles obtained before an unload fail with a
+/// retryable [`EngineError::Conflict`].
 #[derive(Clone)]
 pub struct ActorManager {
     engine: Engine,
     driver: Option<RunDriver>,
-    actors: Arc<Mutex<HashMap<String, ThreadActor>>>,
+    registry: Arc<Mutex<ActorRegistry>>,
+    idle_timeout_nanos: Arc<AtomicU64>,
 }
 
 impl ActorManager {
-    /// Control-plane-only manager. Callers drive Runs explicitly with a RunDriver.
-    pub fn new(engine: Engine) -> Self {
+    /// Idle time after which an actor with no in-flight/queued driver work and
+    /// no mailbox activity unloads itself.
+    pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+    fn build(engine: Engine, driver: Option<RunDriver>, idle_timeout: Duration) -> Self {
         Self {
             engine,
-            driver: None,
-            actors: Arc::new(Mutex::new(HashMap::new())),
+            driver,
+            registry: Arc::new(Mutex::new(ActorRegistry {
+                actors: HashMap::new(),
+                next_generation: 1,
+            })),
+            idle_timeout_nanos: Arc::new(AtomicU64::new(duration_to_nanos(idle_timeout))),
         }
+    }
+
+    /// Control-plane-only manager. Callers drive Runs explicitly with a RunDriver.
+    pub fn new(engine: Engine) -> Self {
+        Self::build(engine, None, Self::DEFAULT_IDLE_TIMEOUT)
     }
 
     /// Manager whose actors automatically wake the given driver after durable
@@ -222,11 +300,35 @@ impl ActorManager {
     /// never runs inside the actor task: only its result envelope enters the
     /// mailbox, so reads/cancels/new inputs remain responsive during model work.
     pub fn with_driver(engine: Engine, driver: RunDriver) -> Self {
-        Self {
-            engine,
-            driver: Some(driver),
-            actors: Arc::new(Mutex::new(HashMap::new())),
-        }
+        Self::build(engine, Some(driver), Self::DEFAULT_IDLE_TIMEOUT)
+    }
+
+    /// Manager with both an automatic driver and an idle timeout.
+    pub fn with_driver_and_idle_timeout(
+        engine: Engine,
+        driver: RunDriver,
+        idle_timeout: Duration,
+    ) -> Self {
+        Self::build(engine, Some(driver), idle_timeout)
+    }
+
+    /// Configure how long an idle actor waits before unloading. `Duration::ZERO`
+    /// disables idle unloading. The setting is shared by this manager and its
+    /// clones and is observed when an actor next enters its idle wait.
+    pub fn with_idle_timeout(self, idle_timeout: Duration) -> Self {
+        self.set_idle_timeout(idle_timeout);
+        self
+    }
+
+    /// Update the idle timeout for actors entering their idle wait from now on.
+    pub fn set_idle_timeout(&self, idle_timeout: Duration) {
+        self.idle_timeout_nanos
+            .store(duration_to_nanos(idle_timeout), Ordering::Relaxed);
+    }
+
+    /// Current idle timeout; `Duration::ZERO` means unloading is disabled.
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_nanos(self.idle_timeout_nanos.load(Ordering::Relaxed))
     }
 
     /// Whether this manager was built with an automatic driver.
@@ -245,8 +347,8 @@ impl ActorManager {
 
     /// Lazily create or reuse the single actor for `thread_id`.
     pub async fn actor(&self, thread_id: &str) -> Result<ThreadActor, EngineError> {
-        let mut actors = self.actors.lock().await;
-        if let Some(existing) = actors.get(thread_id) {
+        let mut registry = self.registry.lock().await;
+        if let Some(existing) = registry.actors.get(thread_id) {
             if !existing.tx.is_closed() {
                 return Ok(existing.clone());
             }
@@ -254,11 +356,14 @@ impl ActorManager {
         // Ensure the durable thread exists before starting a task for it.
         self.engine.get_thread(thread_id).await?;
         let (tx, rx) = mpsc::unbounded_channel();
+        let generation = registry.next_generation;
+        registry.next_generation = generation.wrapping_add(1);
         let actor = ThreadActor {
             thread_id: thread_id.to_string(),
             tx: tx.clone(),
+            generation,
         };
-        actors.insert(thread_id.to_string(), actor.clone());
+        registry.actors.insert(thread_id.to_string(), actor.clone());
         let engine = self.engine.clone();
         let driver = self.driver.clone();
         let initial = driver
@@ -267,9 +372,14 @@ impl ActorManager {
             .into_iter()
             .collect();
         tokio::spawn(run_actor(
-            engine,
-            driver,
-            thread_id.to_string(),
+            ActorContext {
+                engine,
+                driver,
+                thread_id: thread_id.to_string(),
+                generation,
+                registry: self.registry.clone(),
+                idle_timeout_nanos: self.idle_timeout_nanos.clone(),
+            },
             initial,
             tx,
             rx,
@@ -278,7 +388,7 @@ impl ActorManager {
     }
 
     pub async fn loaded_actor_count(&self) -> usize {
-        self.actors.lock().await.len()
+        self.registry.lock().await.actors.len()
     }
 
     pub async fn submit_user_message(
@@ -286,22 +396,63 @@ impl ActorManager {
         thread_id: &str,
         text: impl Into<String>,
     ) -> Result<SubmittedMessage, EngineError> {
-        self.actor(thread_id).await?.submit_user_message(text).await
+        let text = text.into();
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let result = self
+                .actor(thread_id)
+                .await?
+                .submit_user_message(text.clone())
+                .await;
+            match result {
+                Err(error)
+                    if is_stale_actor_error(&error) && attempts < MAX_STALE_ACTOR_ATTEMPTS => {}
+                other => return other,
+            }
+        }
     }
 
     pub async fn read_messages(&self, thread_id: &str) -> Result<Vec<MessageEntry>, EngineError> {
-        self.actor(thread_id).await?.read_messages().await
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let result = self.actor(thread_id).await?.read_messages().await;
+            match result {
+                Err(error)
+                    if is_stale_actor_error(&error) && attempts < MAX_STALE_ACTOR_ATTEMPTS => {}
+                other => return other,
+            }
+        }
     }
 
     /// Explicitly wake the thread actor's driver (for example after a startup
     /// recovery scan discovers a pending Run).
     pub async fn wake(&self, thread_id: &str) -> Result<(), EngineError> {
-        self.actor(thread_id).await?.wake().await
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let result = self.actor(thread_id).await?.wake().await;
+            match result {
+                Err(error)
+                    if is_stale_actor_error(&error) && attempts < MAX_STALE_ACTOR_ATTEMPTS => {}
+                other => return other,
+            }
+        }
     }
 
     /// Wait until this thread's actor has no in-flight or queued driver work.
     pub async fn wait_for_idle(&self, thread_id: &str) -> Result<(), EngineError> {
-        self.actor(thread_id).await?.wait_for_idle().await
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let result = self.actor(thread_id).await?.wait_for_idle().await;
+            match result {
+                Err(error)
+                    if is_stale_actor_error(&error) && attempts < MAX_STALE_ACTOR_ATTEMPTS => {}
+                other => return other,
+            }
+        }
     }
 }
 
@@ -309,6 +460,24 @@ fn enqueue_drive(pending: &mut VecDeque<DriveRequest>, request: DriveRequest) {
     if !pending.contains(&request) {
         pending.push_back(request);
     }
+}
+
+/// Remove the registry entry only if it still belongs to this actor generation,
+/// so a late unload can never evict a freshly recreated actor for the thread.
+async fn unload_actor_if_current(
+    registry: &Mutex<ActorRegistry>,
+    thread_id: &str,
+    generation: u64,
+) -> bool {
+    let mut registry = registry.lock().await;
+    let current = registry
+        .actors
+        .get(thread_id)
+        .is_some_and(|actor| actor.generation == generation);
+    if current {
+        registry.actors.remove(thread_id);
+    }
+    current
 }
 
 /// Drive one detached cycle. `Next` drains every claimable pending Run until the
@@ -371,17 +540,32 @@ async fn drive_cycle(
     Ok(outcomes)
 }
 
-async fn run_actor(
+struct ActorContext {
     engine: Engine,
     driver: Option<RunDriver>,
     thread_id: String,
+    generation: u64,
+    registry: Arc<Mutex<ActorRegistry>>,
+    idle_timeout_nanos: Arc<AtomicU64>,
+}
+
+async fn run_actor(
+    context: ActorContext,
     mut pending: VecDeque<DriveRequest>,
     tx: mpsc::UnboundedSender<ActorCommand>,
     mut rx: mpsc::UnboundedReceiver<ActorCommand>,
 ) {
+    let ActorContext {
+        engine,
+        driver,
+        thread_id,
+        generation,
+        registry,
+        idle_timeout_nanos,
+    } = context;
     let mut driving = false;
     let mut idle_waiters: Vec<Reply<()>> = Vec::new();
-    loop {
+    'actor: loop {
         if !driving {
             if let Some(request) = pending.pop_front() {
                 if let Some(active) = driver.as_ref() {
@@ -408,8 +592,45 @@ async fn run_actor(
                 }
             }
         }
-        let Some(command) = rx.recv().await else {
-            break;
+        let command = if driving || !pending.is_empty() {
+            // Scheduler-busy: a detached driver task is running or queued, so
+            // the idle timer must not run.
+            match rx.recv().await {
+                Some(command) => command,
+                None => break,
+            }
+        } else {
+            // Scheduler-idle: no driver task, no queued drive request, and all
+            // idle waiters were just resolved. Arm the idle timer; each received
+            // command drops this timer and restarts a fresh wait on the next loop.
+            let timeout = Duration::from_nanos(idle_timeout_nanos.load(Ordering::Relaxed));
+            if timeout.is_zero() {
+                match rx.recv().await {
+                    Some(command) => command,
+                    None => break,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    maybe = rx.recv() => match maybe {
+                        Some(command) => command,
+                        None => break,
+                    },
+                    _ = tokio::time::sleep(timeout) => {
+                        // `recv` is polled first, so only unload when the mailbox
+                        // is still drained and the scheduler is still idle.
+                        if !driving
+                            && pending.is_empty()
+                            && rx.is_empty()
+                            && idle_waiters.is_empty()
+                        {
+                            unload_actor_if_current(&registry, &thread_id, generation).await;
+                            break 'actor;
+                        }
+                        continue 'actor;
+                    }
+                }
+            }
         };
         match command {
             ActorCommand::DriverFinished { result } => {
@@ -546,5 +767,39 @@ async fn run_actor(
                 let _ = reply.send(result);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unload_removes_only_its_own_generation() {
+        let (new_tx, _new_rx) = mpsc::unbounded_channel();
+        let new_actor = ThreadActor {
+            thread_id: "thread-1".into(),
+            tx: new_tx,
+            generation: 2,
+        };
+        let registry = Mutex::new(ActorRegistry {
+            actors: HashMap::from([("thread-1".to_string(), new_actor.clone())]),
+            next_generation: 3,
+        });
+
+        // A late unload carrying the previous generation must not evict the
+        // freshly recreated actor for the same thread.
+        assert!(!unload_actor_if_current(&registry, "thread-1", 1).await);
+        {
+            let guard = registry.lock().await;
+            assert_eq!(
+                guard.actors.get("thread-1").map(|actor| actor.generation),
+                Some(new_actor.generation)
+            );
+        }
+
+        // The current generation may unload itself.
+        assert!(unload_actor_if_current(&registry, "thread-1", 2).await);
+        assert!(registry.lock().await.actors.is_empty());
     }
 }

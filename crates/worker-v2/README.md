@@ -11,10 +11,13 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
  > generated `WorkerV2` service (bidi `Attach` + three unary RPCs) and a real Worker runner using
  > the generated client stub: pairing/credential Hello, heartbeat/config ACK, two-phase job
  > handshake, real command execution, result/failure, confirmed cancellation and in-memory artifact
- > frames. The gRPC slice is **plaintext loopback only** and keeps all state in memory; no TLS,
- > database, durable queue, CSPRNG credentials, automatic reconnect, job timeout enforcement,
- > worker-side artifact upload, cgroup v2 isolation, restricted job account, orphan recovery after
- > a supervisor crash, runnable binaries or production Brain yet. See "gRPC runtime" below.
+ > frames. Transport is plaintext loopback by default and also supports **optional TLS and mutual
+ > TLS** (in-memory PEM identities, rustls certificate + hostname/IP SAN verification, explicit CA
+ > roots; see "Optional TLS and mutual TLS" below). All state stays in memory; there is no database,
+ > durable queue, CSPRNG credentials, automatic reconnect, job timeout enforcement, worker-side
+ > artifact upload, cgroup v2 isolation, restricted job account, orphan recovery after a supervisor
+ > crash, certificate rotation/revocation, secret storage, production TLS policy, runnable binaries or
+ > production Brain yet. See "gRPC runtime" below.
 
 ## Layout
 
@@ -29,11 +32,13 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 | `src/process_supervisor/unix.rs` | Unix backend (**process-group fallback, not cgroup v2**): `process_group(0)`, `kill(-pgid, SIGKILL)`, `kill(-pgid, 0) == ESRCH` confirmation and root reaping. |
 | `src/heartbeat.rs` | Heartbeat configuration negotiation (`HeartbeatMonitor` on the Brain, `HeartbeatAgent` on the Worker) and ACK-gated offline thresholds. |
 | `src/artifact_upload.rs` | In-memory ordered, bounded, SHA-256-verified chunked artifact upload receiver (`ArtifactUploadStore`). |
-| `src/grpc.rs` | Shared gRPC runtime module (`pub mod grpc`): error type, protocol constants, re-exports of the Brain service and Worker runner. |
-| `src/grpc_brain.rs` | `BrainGrpcServer` / `BrainGrpcHandle` / `BrainGrpcConfig`: real tonic `WorkerV2` service backed by shared `BrainState` + `ArtifactUploadStore` (in-memory session/registration/heartbeat state). |
-| `src/grpc_worker.rs` | `WorkerGrpcRunner` / `WorkerGrpcRunnerConfig` / `JobResultHandler`: generated tonic client + existing `WorkerSession` + real `OsProcessSupervisor`. |
+| `src/grpc.rs` | Shared gRPC runtime module (`pub mod grpc`): error type, protocol constants, re-exports of the Brain service, `BrainTlsConfig` and Worker runner; private `tls` helper module. |
+| `src/grpc_brain.rs` | `BrainGrpcServer` / `BrainGrpcHandle` / `BrainGrpcConfig` / `BrainTlsConfig`: real tonic `WorkerV2` service backed by shared `BrainState` + `ArtifactUploadStore` (in-memory session/registration/heartbeat state); plaintext by default, optional TLS and mutual TLS via `with_tls` / `with_mtls` / `with_tls_config`. |
+| `src/grpc_worker.rs` | `WorkerGrpcRunner` / `WorkerGrpcRunnerConfig` / `JobResultHandler`: generated tonic client + existing `WorkerSession` + real `OsProcessSupervisor`; optional TLS via `with_tls_ca_pem`, `with_tls_domain`, `with_tls_client_identity`. |
+| `src/grpc_tls.rs` | Private TLS helper module: eager PEM/domain validation (`rustls-pemfile`) and tonic `ServerTlsConfig` / `ClientTlsConfig` construction; 2 in-module unit tests. |
 | `tests/handshake_flow.rs` | Brain routing ↔ Worker session flow with the in-memory fake supervisor. |
-| `tests/grpc_e2e.rs` | 9 real TCP-loopback gRPC end-to-end tests (register, dispatch + real process result, cancel a real process, heartbeat config ACK, artifact frames, malformed/unauthenticated frames, unary RPCs). |
+| `tests/grpc_e2e.rs` | 9 real plaintext TCP-loopback gRPC end-to-end tests (register, dispatch + real process result, cancel a real process, heartbeat config ACK, artifact frames, malformed/unauthenticated frames, unary RPCs). |
+| `tests/grpc_tls.rs` | 11 real TLS/mTLS loopback tests with an in-memory `rcgen` PKI: TLS register + echo job, IP SAN without domain override, wrong CA, wrong domain, malformed/missing TLS config (Worker + Brain), mTLS success, mTLS without client certificate, mTLS with untrusted client CA, Debug redaction. |
 | `tests/os_process_supervisor.rs` | Windows real-process integration tests (natural exit, terminate + confirm, job tree kill, env/cwd forwarding, invalid spawn, drop cleanup, session cancel confirmed by a real Job Object). |
 | `tests/os_process_supervisor_linux.rs` | Linux-gated real-process tests for the process-group fallback. Authored but **not executed** on the Windows-only development host. |
 
@@ -41,10 +46,8 @@ This is a **new crate**; it does not modify or reuse the legacy V1 worker implem
 to the OS FFI in `src/process_supervisor/{mod,windows,unix}.rs` (every `unsafe` block carries a `SAFETY:`
 comment) plus one `unsafe impl Send` for the private `SendSupervisor` newtype in `src/grpc_worker.rs`
 (see the gRPC section); the protocol state machines remain safe code. Dependencies reuse workspace crates (`prost`,
-`tonic`, `tokio` (direct, for the async runtime/net/sync/time), `tokio-stream` (with `sync` + `net` features enabled in this crate), `sha2`, `hex`, `thiserror`, `serde_json`) plus build-dependency
-`tonic-build = 0.12`; target-specific `windows-sys 0.61.2` (Win32 Foundation/Security/FileSystem/JobObjects/Threading
-features, already present in `Cargo.lock`) and `libc 0.2` (already present in `Cargo.lock`).
-No root `Cargo.toml` or `Cargo.lock` change was needed for the gRPC runtime.
+`tonic` with its `tls` feature, `tokio` (direct, for the async runtime/net/sync/time), `tokio-stream` (with `sync` + `net` features enabled in this crate), `sha2`, `hex`, `thiserror`, `serde_json`) plus direct dependency `rustls-pemfile = "2"` for eager PEM validation, build-dependency `tonic-build = 0.12`, and dev-dependency `rcgen = "0.13"` for in-memory test certificates; target-specific `windows-sys 0.61.2` (Win32 Foundation/Security/FileSystem/JobObjects/Threading features) and `libc 0.2`.
+No root `Cargo.toml` change was needed and no new package version was added to `Cargo.lock`: `rustls-pemfile 2.2.0` and `rcgen 0.13.2` were already locked (as tonic / app dev-dependency), and cargo only added them to the `personal-agent-worker-v2` dependency list in `Cargo.lock`.
 
 ## Public API at a glance
 
@@ -258,10 +261,13 @@ exact published bytes and job/attempt/worker binding), `active_upload_count()`,
   only that in-flight upload's temporary bytes; already-published artifacts stay.
 * Memory only: no network I/O, no disk, no persistence, no expiry beyond explicit abort/failure.
 
-+## gRPC runtime (`grpc`, plaintext loopback slice)
+## gRPC runtime (`grpc`, optional TLS/mTLS)
 
-`pub mod grpc` (re-exporting `src/grpc_brain.rs` + `src/grpc_worker.rs`) is real tonic 0.12 over TCP
-HTTP/2. It is a loopback-tested vertical slice, plaintext `http://` only, with all state in memory.
+`pub mod grpc` (re-exporting `src/grpc_brain.rs` + `src/grpc_worker.rs`, backed by the private
+`src/grpc_tls.rs` helper) is real tonic 0.12 over TCP HTTP/2. It is a loopback-tested vertical slice
+with all state in memory. Transport is plaintext `http://` by default (all existing loopback tests);
+TLS is opt-in with `https://` and explicit in-memory PEM material as described in "Optional TLS and
+mutual TLS" below.
 
 ### Brain
 
@@ -283,8 +289,10 @@ let terminal = brain.wait_for_terminal("job-1", Duration::from_secs(20)).await?;
 ```
 
 * `BrainGrpcServer::new(BrainState, BrainGrpcConfig) -> Result<Self, WorkerGrpcError>` validates the
-  config (protocol version 2; heartbeat v0 = legacy defaults; artifact limits) and creates the in-memory
-  `ArtifactUploadStore`. `serve_listener(listener, shutdown)` / `serve(addr, shutdown)` drain on
+  config (protocol version 2; heartbeat v0 = legacy defaults; artifact limits; TLS PEM material when
+  present) and creates the in-memory `ArtifactUploadStore`. `serve_listener(listener, shutdown)` /
+  `serve(addr, shutdown)` serve TLS when the config carries `with_tls` / `with_mtls` (tonic
+  `ServerTlsConfig` with rustls) and plaintext otherwise; both drain on
   shutdown: connected workers receive `Error { code: "SERVER_SHUTTING_DOWN", retryable: true }` and
   their streams end. `handle()`, `state()`, `artifacts()` expose the shared state.
 * `BrainGrpcHandle`: `enqueue_job(JobSpec)` (enqueue; dispatch immediately if the target is live and
@@ -336,8 +344,9 @@ let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 let task = tokio::spawn(runner.run(ExitStatusHandler, async move { let _ = shutdown_rx.await; }));
 ```
 
-* `connect` opens `Attach` with the generated `WorkerV2Client`, sends `Hello` and waits (bounded) for
-  `RegisterAck`; validates it; creates `HeartbeatAgent` from legacy, applies the RegisterAck config via
+* `connect` validates the config, builds the `Endpoint` (applying an explicit `ClientTlsConfig` when
+  `with_tls_ca_pem` is set), opens `Attach` with the generated `WorkerV2Client`, sends `Hello` and waits
+  (bounded) for `RegisterAck`; validates it; creates `HeartbeatAgent` from legacy, applies the RegisterAck config via
   `on_register_ack` and sends the resulting `HeartbeatConfigAck`; creates `WorkerSession` and calls
   `begin_connection`. Getters: `worker_id()`, `instance_id()`, `credential()`, `credential_was_issued()`,
   `heartbeat_config()`.
@@ -373,9 +382,77 @@ let task = tokio::spawn(runner.run(ExitStatusHandler, async move { let _ = shutd
   across threads. `run` blocks its own task inside the supervisor's bounded `terminate_and_confirm`
   during cancel/shutdown confirmation; natural-exit polling is non-blocking.
 
+### Optional TLS and mutual TLS
+
+TLS is opt-in and uses tonic's rustls transport (`tonic` `tls` feature); certificate and hostname/IP
+SAN verification uses rustls' standard webpki verifier and is never disabled. Material is passed as
+in-memory PEM bytes by the embedder; the runtime reads no certificate files.
+
+```rust
+// Brain: identity = server leaf certificate (first) + intermediates; key = matching private key.
+let brain_config = BrainGrpcConfig::new()
+    .with_pairing_code("pair-code", "worker-1")
+    .with_tls(server_cert_pem, server_key_pem); // TLS only
+    // .with_mtls(server_cert_pem, server_key_pem, client_ca_pem) // also require client certs
+let server = BrainGrpcServer::new(BrainState::new(fence_epoch), brain_config)?;
+// server.serve_listener(listener, shutdown) now speaks TLS (ALPN h2) on the bound listener.
+
+// Worker: https:// URL, explicit trust root, optional SAN name override and client identity.
+let runner = WorkerGrpcRunner::connect(
+    WorkerGrpcRunnerConfig::new("https://127.0.0.1:50051", instance_id)
+        .with_pairing_code("pair-code")
+        .with_tls_ca_pem(ca_pem)       // trust exactly this CA bundle for the Brain certificate
+        .with_tls_domain("localhost")  // override the name checked; omit to verify the URL host
+        // .with_tls_client_identity(client_cert_pem, client_key_pem) // for a with_mtls Brain
+).await?;
+```
+
+Public API:
+
+* `BrainGrpcConfig::with_tls(identity_cert_pem, identity_key_pem)` — enable TLS. The server identity is
+  handed to tonic `ServerTlsConfig::new().identity(Identity::from_pem(...))`.
+* `BrainGrpcConfig::with_mtls(identity_cert_pem, identity_key_pem, client_ca_pem)` — enable TLS and
+  require every Worker to present a certificate chain signed by `client_ca_pem` (tonic
+  `ServerTlsConfig::client_ca_root`; client auth is mandatory, `client_auth_optional` stays `false`).
+* `BrainGrpcConfig::with_tls_config(BrainTlsConfig)` and
+  `BrainTlsConfig::new(cert_pem, key_pem).with_client_ca_pem(ca_pem)` — compose the same material
+  explicitly. `BrainTlsConfig`'s `Debug` redacts the private key (`<redacted>`).
+* `WorkerGrpcRunnerConfig::with_tls_ca_pem(ca_pem)` — trust exactly the supplied CA bundle and require
+  an `https://` `brain_url`. The Worker builds an explicit `tonic::transport::Endpoint` and applies
+  `ClientTlsConfig::new().ca_certificate(Certificate::from_pem(...))` plus optional `.domain_name(...)`
+  / `.identity(...)` before opening the channel and constructing the generated `WorkerV2Client` from it
+  (the generated `connect` helper cannot take a custom CA).
+* `WorkerGrpcRunnerConfig::with_tls_domain(name)` — override the hostname or IP literal verified against
+  the server certificate SAN. When omitted with TLS enabled, the host part of `brain_url` is verified.
+* `WorkerGrpcRunnerConfig::with_tls_client_identity(cert_pem, key_pem)` — present a client certificate
+  chain and key to an mTLS Brain. `WorkerGrpcRunnerConfig`'s `Debug` redacts the key (`<redacted>`).
+* A `https://` URL without `with_tls_ca_pem` is rejected (`InvalidConfig`) rather than using system
+  roots; `with_tls_ca_pem` (or a TLS domain/client identity) with an `http://` URL is rejected too, so
+  there is no silent plaintext downgrade. Empty input, malformed/unparsable PEM, PEM with no
+  certificate/supported private key and empty or whitespace-containing domain names are rejected as
+  `WorkerGrpcError::InvalidConfig` by `BrainGrpcServer::new` / `WorkerGrpcRunner::connect` before a
+  listener serves or a socket is opened.
+
+Guarantee: over real TLS TCP loopback, a Worker that trusts the issuing CA and checks a name in the
+server certificate SAN (DNS `localhost` or IP `127.0.0.1`) completes registration and a real echo job;
+a Worker trusting another CA, or checking a hostname absent from the SAN, fails the TLS handshake and
+never registers. With `with_mtls`, a Worker without a client certificate or with one from an untrusted
+CA is rejected during the TLS handshake. Tests use `rcgen 0.13` to generate a throw-away CA, server
+certificate (SAN `localhost`, `127.0.0.1`) and client certificates in memory; keys are test-only and
+never written to disk.
+
+Limits (no production TLS claim): in-memory PEM supplied by the embedder only — no file loading or
+watching, no rotation/reload, no revocation (CRL/OCSP), no secret storage or KMS/HSM, no native/system
+root store, no configurable cipher suites/versions or TLS policy, no client-certificate-to-worker
+authorization beyond the handshake, and no audit. Plaintext `http://` remains the default for existing
+loopback tests; TLS protects only the transport and does not change the demo-only in-memory credential
+derivation, persistence gaps or any other limitation below.
+
 ### Explicitly omitted / not production-ready
 
-* Plaintext `http://` only; no TLS/CA/`https://`. No runnable Worker/Brain binary in this crate.
+* Plaintext `http://` remains the default. TLS/mTLS is available in-memory as described above; there is
+  no certificate rotation/revocation, secret store or production TLS policy. No runnable Worker/Brain
+  binary in this crate.
 * In-memory only: no SQLite, durable queue/attempt log/terminal results, persisted credentials/artifacts
   or restart recovery. No pairing-code expiry, revocation API, rate limiting, admin API or liveness
   offline marking. Heartbeat deadlines are tracked but not enforced.
@@ -409,23 +486,55 @@ heartbeats keep arriving. (7) Raw job flow + artifact Begin/gap rejected and ret
 (single-use code, bad credential, wrong instance, stale ACK), then Attach with the issued credential;
 a concurrent duplicate Attach -> `ALREADY_CONNECTED`.
 
+### TLS test evidence (`tests/grpc_tls.rs`, 11 tests, Windows; 2 in-module TLS helper unit tests)
+
+All certificate material comes from an in-memory `rcgen` PKI (no files). (1) Correct CA + domain
+override `localhost` -> pairing registration -> real `cmd.exe /D /C echo` job -> `Completed`, worker
+report 1 started/completed, clean drain over TLS. (2) Correct CA without domain override ->
+`https://127.0.0.1:<port>` verifies the IP SAN and registers. (3) Wrong CA -> TLS handshake error
+(`WorkerGrpcError::Transport`), worker never online. (4) Correct CA + wrong domain -> handshake error,
+worker never online. (5) `with_tls_ca_pem` with `http://` -> `InvalidConfig` before connecting. (6)
+Missing/malformed Worker TLS config (https without CA, empty/bad CA, key used as CA, empty/whitespace
+domains, TLS options without CA, malformed client identity) -> `InvalidConfig`. (7) `BrainGrpcServer::new`
+rejects empty/malformed server cert/key, wrong PEM kinds, invalid base64 PEM and empty/garbage client CA
+as `InvalidConfig`. (8) mTLS with a client certificate signed by the configured client CA -> registers and
+completes a real echo job. (9) mTLS Worker without a client certificate -> handshake rejected, never
+online. (10) mTLS Worker with a client certificate from an untrusted CA -> handshake rejected, never
+online. (11) `Debug` output of Brain/Worker TLS configs contains `<redacted>` and never private-key PEM.
+The binary finished in ~0.3 s on this host. The 2 unit tests in `src/grpc_tls.rs` cover empty/garbage/
+wrong-kind PEM and empty/whitespace domain rejection.
+
 
 ## Tests and verification
 
 ```powershell
-$env:CARGO_TARGET_DIR='C:\Users\ModerRAS\AppData\Local\Temp\pa-process-target'
-cargo fmt -p personal-agent-worker-v2
+$env:CARGO_TARGET_DIR='C:\Users\ModerRAS\AppData\Local\Temp\pa-grpc-tls-target'
+$env:TEMP='C:\Users\ModerRAS\AppData\Local\Temp\pa-grpc-tls-temp'; $env:TMP=$env:TEMP
+cargo fmt -p personal-agent-worker-v2 -- --check
 cargo test --offline -p personal-agent-worker-v2
 cargo clippy --offline -p personal-agent-worker-v2 --all-targets -- -D warnings
 ```
 
-After adding the gRPC runtime: **98 tests passed on Windows** — 77 unit tests + 9 real TCP-loopback
+After adding optional TLS/mTLS: **111 unit/integration tests plus 2 doc-tests passed on Windows**
+(113 test results in total) — 79 unit tests (the 77 below + 2 TLS validation helpers in
+`src/grpc_tls.rs`) + 9 plaintext real TCP-loopback gRPC tests in `tests/grpc_e2e.rs` + 11 real
+TLS/mTLS tests in `tests/grpc_tls.rs` + 2 `tests/handshake_flow.rs` cross-module flow tests + 10
+real-process tests in `tests/os_process_supervisor.rs` (0 Linux-gated tests on this host) + 2 doc-tests
+for the new `no_run` TLS examples. The 98 pre-existing tests all still pass. Run offline with
+`CARGO_TARGET_DIR=C:\Users\ModerRAS\AppData\Local\Temp\pa-grpc-tls-target` and
+`TEMP/TMP=C:\Users\ModerRAS\AppData\Local\Temp\pa-grpc-tls-temp`; `cargo fmt -p
+personal-agent-worker-v2 -- --check` and `cargo clippy --offline -p personal-agent-worker-v2
+--all-targets -- -D warnings` are clean. The TLS E2E binary alone finished in ~0.3 s on this host.
+The TLS round changed `crates/worker-v2/**` only (plus cargo updating the `personal-agent-worker-v2`
+dependency names in `Cargo.lock`); the root `Cargo.toml` was not touched.
+
+After adding the gRPC runtime (before TLS): **98 tests passed on Windows** — 77 unit tests + 9 real TCP-loopback
 gRPC tests in `tests/grpc_e2e.rs` + 2 `tests/handshake_flow.rs` cross-module flow tests + 10 real-process
-tests in `tests/os_process_supervisor.rs` (0 Linux-gated tests on this host). Run offline with
+tests in `tests/os_process_supervisor.rs` (0 Linux-gated tests on this host). At that stage it was run offline with
 `CARGO_TARGET_DIR=C:\Users\ModerRAS\AppData\Local\Temp\pa-worker-grpc-target` and
 `TEMP/TMP=C:\Users\ModerRAS\AppData\Local\Temp\pa-worker-grpc-temp`; `cargo fmt -p
 personal-agent-worker-v2 -- --check` and `cargo clippy --offline -p personal-agent-worker-v2
---all-targets -- -D warnings` are clean. The gRPC E2E binary alone finished in ~1 s (serial) on this host.
+--all-targets -- -D warnings` were clean. The gRPC E2E binary alone finished in ~1 s (serial) on this host.
 
 Before the gRPC runtime, after adding real process supervision: **89 tests passed on Windows** — 77 unit tests (the original 67
 including the 2 protobuf round-trip tests, plus 7 `process_supervisor` command-decoding/validation
@@ -439,7 +548,7 @@ cache and workspace `rust-version = 1.85`.
 **Linux is unverified-run here.** Only the `x86_64-pc-windows-msvc` Rust target is installed and WSL is
 absent, so `src/process_supervisor/unix.rs` and `tests/os_process_supervisor_linux.rs` (6 tests) were
 source-reviewed but could not be compiled or executed. Do not claim cgroup v2 or a verified Linux run.
-The Windows-only edits are confined to `crates/worker-v2/**`, the root `Cargo.toml` (two workspace
+At that stage, the Windows-only edits were confined to `crates/worker-v2/**`, the root `Cargo.toml` (two workspace
 dependency lines: `libc = "0.2"`, `windows-sys = "0.61.2"`) and `Cargo.lock` (three dependency names
 added to the existing `personal-agent-worker-v2` package entry; no new package/version). No commit or push.
 
@@ -459,9 +568,9 @@ Coverage highlights (in-module `#[cfg(test)]` tests plus the integration tests n
 
 ## Explicitly not implemented (next round)
 
-* Real gRPC server/client wiring, TLS, pairing code / credential persistence and authentication.
-  The generated `WorkerV2` service stubs are only a contract; this crate never starts a listener or
-  establishes a connection.
+* Persistence/production auth: pairing code / credential persistence, expiry, revocation, rate limiting,
+  OS-random (CSPRNG) credentials and hashed-at-rest storage. In-memory pairing/credential authentication
+  and the real gRPC server/client (plaintext or TLS/mTLS) are implemented above.
 * Linux cgroup v2 isolation (`cgroup.kill`, `cgroup.events` `populated=0`), per-job cgroup scopes and
   persistent/system-level cleanup of scopes after a supervisor crash; the Unix path here is only a
   process-group fallback that `setsid`/double-fork can escape. Container PID-namespace/systemd
@@ -479,6 +588,8 @@ Coverage highlights (in-module `#[cfg(test)]` tests plus the integration tests n
   Unknown.
 * Real artifact transport/disk storage, resumable uploads after reconnect, expiry/GC, and quota
   accounting beyond the in-memory receiver.
-* Job deadline enforcement/timers, reconnect backoff, heartbeat scheduling loop, retry logic, and
-  hello/config negotiation over the wire.
+* Job deadline enforcement/timers, reconnect backoff, retry logic, automatic recovery and
+  worker-side artifact upload.
+* Production TLS operations: certificate rotation/reload, revocation (CRL/OCSP), secret storage/KMS,
+  system root stores, configurable TLS policy and client-certificate authorization beyond mTLS.
 * Any legacy V1 worker features (e.g. in-worker browser tool fields) — intentionally absent.

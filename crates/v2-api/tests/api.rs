@@ -3,6 +3,7 @@
 //! temp dirs; all model clients are scripted fakes (no network, no real keys).
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,15 +17,15 @@ use personal_agent_agent_loop::{
     CancelToken, ModelClient, ModelError, ModelIdentity, ModelRequest, ToolInvocation,
 };
 use personal_agent_engine::{
-    ApprovalRequirement, Engine, EngineOptions, Run, ToolBackend, ToolExecutionResult,
+    ApprovalRequirement, Engine, EngineOptions, Run, RunStatus, ToolBackend, ToolExecutionResult,
 };
 use personal_agent_pi_ai::{
     now_millis, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ContentBlock,
     DoneReason, ErrorReason, MemoryEnv, StopReason, ToolDefinition, Usage,
 };
 use personal_agent_v2_api::{
-    build_provider_with_env, router, serve_with_shutdown, ProviderSettings, V2Config,
-    V2ServerConfig, V2Service, DEFAULT_BIND,
+    build_provider_with_env, router, router_with_sse_config, serve_with_shutdown, ProviderSettings,
+    SseConfig, V2Config, V2ServerConfig, V2Service, DEFAULT_BIND,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -49,6 +50,8 @@ struct ScriptedCall {
 enum Script {
     Text(String),
     Calls(Vec<ScriptedCall>),
+    /// Returns a model error, which drives the Run to its failed terminal state.
+    Fail(String),
     /// Parks inside `ModelClient::stream` until `release` is notified. The
     /// driver's cancellation token drops the pending future when cancelled.
     Gated {
@@ -131,6 +134,7 @@ impl ModelClient for ScriptedModel {
         };
         match script {
             Script::Text(text) => Ok(text_stream(&text)),
+            Script::Fail(message) => Err(ModelError::new(message)),
             Script::Calls(calls) => {
                 let start = base_message(StopReason::ToolUse);
                 let mut done = base_message(StopReason::ToolUse);
@@ -267,6 +271,7 @@ impl ToolBackend for RecordingTools {
 struct TestApp {
     _dir: TempDir,
     model: Arc<ScriptedModel>,
+    service: V2Service,
     router: Router,
 }
 
@@ -274,6 +279,15 @@ async fn setup(
     scripts: Vec<Script>,
     tools: Option<Arc<RecordingTools>>,
     token: Option<&str>,
+) -> TestApp {
+    setup_with_sse(scripts, tools, token, SseConfig::default()).await
+}
+
+async fn setup_with_sse(
+    scripts: Vec<Script>,
+    tools: Option<Arc<RecordingTools>>,
+    token: Option<&str>,
+    sse: SseConfig,
 ) -> TestApp {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(EngineOptions::new(dir.path())).await.unwrap();
@@ -285,10 +299,11 @@ async fn setup(
         None => V2Service::new(engine, model.clone(), TEST_SYSTEM_PROMPT),
     };
     let service = service.with_optional_api_token(token.map(str::to_owned));
-    let router = router(service);
+    let router = router_with_sse_config(service.clone(), sse);
     TestApp {
         _dir: dir,
         model,
+        service,
         router,
     }
 }
@@ -1682,4 +1697,1362 @@ async fn ephemeral_listener_serves_real_http_and_shuts_down_gracefully() {
         .expect("server task did not stop after shutdown signal");
     assert!(joined.is_ok(), "server task panicked: {joined:?}");
     joined.unwrap().expect("server returned an error");
+}
+
+// ---------------------------------------------------------------------------
+// Real HTTP / SSE streaming tests
+// ---------------------------------------------------------------------------
+
+use personal_agent_v2_api::events::{EVENT_ERROR, EVENT_MESSAGE, EVENT_RUN};
+
+struct LiveServer {
+    addr: SocketAddr,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LiveServer {
+    async fn start(router: Router) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral loopback port");
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            });
+            let _ = server.await;
+        });
+        Self {
+            addr,
+            shutdown: Some(shutdown_tx),
+            task,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    async fn stop(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if tokio::time::timeout(Duration::from_secs(2), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
+    }
+}
+
+impl Drop for LiveServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if !self.task.is_finished() {
+            self.task.abort();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct SseFrame {
+    event: Option<String>,
+    id: Option<String>,
+    data: Option<String>,
+    comments: Vec<String>,
+}
+
+impl SseFrame {
+    fn is_comment_only(&self) -> bool {
+        self.event.is_none() && self.data.is_none() && !self.comments.is_empty()
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(self.data.as_deref().expect("SSE frame has data"))
+            .expect("SSE data is valid JSON")
+    }
+}
+
+/// Minimal incremental SSE parser over a streaming reqwest response.
+struct SseReader {
+    response: reqwest::Response,
+    buf: Vec<u8>,
+    eof: bool,
+}
+
+impl SseReader {
+    fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            buf: Vec::new(),
+            eof: false,
+        }
+    }
+
+    /// Next non-empty SSE frame. Panics if no complete frame arrives within
+    /// `timeout`; returns `None` only at clean end-of-stream.
+    async fn next_frame(&mut self, timeout: Duration) -> Option<SseFrame> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(frame) = self.take_frame() {
+                return Some(frame);
+            }
+            if self.eof {
+                return None;
+            }
+            let now = tokio::time::Instant::now();
+            assert!(
+                now < deadline,
+                "timed out waiting for SSE frame; buffered={:?}",
+                String::from_utf8_lossy(&self.buf)
+            );
+            match tokio::time::timeout(deadline - now, self.response.chunk()).await {
+                Ok(Ok(Some(chunk))) => self.buf.extend_from_slice(&chunk),
+                Ok(Ok(None)) => self.eof = true,
+                Ok(Err(error)) => panic!("SSE transport error: {error}"),
+                Err(_) => panic!(
+                    "timed out waiting for SSE frame; buffered={:?}",
+                    String::from_utf8_lossy(&self.buf)
+                ),
+            }
+        }
+    }
+
+    fn take_frame(&mut self) -> Option<SseFrame> {
+        loop {
+            let end = self.find_block_end()?;
+            let block: Vec<u8> = self.buf.drain(..end).collect();
+            let mut frame = SseFrame::default();
+            let mut data_lines = Vec::new();
+            for raw_line in block.split(|byte| *byte == b'\n') {
+                let line = String::from_utf8_lossy(raw_line);
+                let line = line.strip_suffix('\r').unwrap_or(&line);
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix(':') {
+                    frame
+                        .comments
+                        .push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+                    continue;
+                }
+                let (field, value) = match line.split_once(':') {
+                    Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+                    None => (line, ""),
+                };
+                match field {
+                    "event" => frame.event = Some(value.to_owned()),
+                    "id" => frame.id = Some(value.to_owned()),
+                    "data" => data_lines.push(value.to_owned()),
+                    _ => {}
+                }
+            }
+            if !data_lines.is_empty() {
+                frame.data = Some(data_lines.join("\n"));
+            }
+            if frame.event.is_none() && frame.data.is_none() && frame.comments.is_empty() {
+                continue;
+            }
+            return Some(frame);
+        }
+    }
+
+    fn find_block_end(&self) -> Option<usize> {
+        for index in 0..self.buf.len() {
+            if self.buf[index] == b'\n' {
+                let mut next = index + 1;
+                if next < self.buf.len() && self.buf[next] == b'\r' {
+                    next += 1;
+                }
+                if next < self.buf.len() && self.buf[next] == b'\n' {
+                    return Some(next + 1);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn message_refs(frames: &[SseFrame]) -> Vec<&SseFrame> {
+    frames
+        .iter()
+        .filter(|frame| frame.event.as_deref() == Some(EVENT_MESSAGE))
+        .collect()
+}
+
+fn run_refs(frames: &[SseFrame]) -> Vec<&SseFrame> {
+    frames
+        .iter()
+        .filter(|frame| frame.event.as_deref() == Some(EVENT_RUN))
+        .collect()
+}
+
+/// Assert message events carry strictly increasing durable seqs and matching
+/// SSE `id:` fields; returns `(seq, parsed message JSON)` pairs.
+fn assert_message_sequence(frames: &[&SseFrame]) -> Vec<(u64, Value)> {
+    let mut ordered = Vec::new();
+    let mut previous = 0u64;
+    for frame in frames {
+        assert_eq!(frame.event.as_deref(), Some(EVENT_MESSAGE));
+        let value = frame.json();
+        let seq = value["seq"].as_u64().expect("message seq is a u64");
+        let expected_id = seq.to_string();
+        assert_eq!(
+            frame.id.as_deref(),
+            Some(expected_id.as_str()),
+            "SSE id must equal the message seq"
+        );
+        assert!(
+            seq > previous,
+            "message seq must strictly increase: {previous} then {seq}"
+        );
+        previous = seq;
+        ordered.push((seq, value));
+    }
+    ordered
+}
+
+fn has_part(message: &Value, part_type: &str) -> bool {
+    message["content"]
+        .as_array()
+        .map(|parts| parts.iter().any(|part| part["type"] == part_type))
+        .unwrap_or(false)
+}
+
+fn has_succeeded_tool_result(message: &Value, tool_name: &str) -> bool {
+    message["content"]
+        .as_array()
+        .map(|parts| {
+            parts.iter().any(|part| {
+                part["type"] == "tool_result"
+                    && part["tool_name"] == tool_name
+                    && part["is_error"] == false
+                    && part["outcome"] == "succeeded"
+            })
+        })
+        .unwrap_or(false)
+}
+
+async fn open_sse(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    last_event_id: Option<&str>,
+) -> SseReader {
+    let mut request = client.get(url);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(last_event_id) = last_event_id {
+        request = request.header("Last-Event-ID", last_event_id);
+    }
+    let response = request.send().await.expect("open SSE request");
+    assert_eq!(response.status().as_u16(), 200, "SSE open failed");
+    let headers = response.headers();
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "unexpected content-type: {content_type}"
+    );
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert_eq!(
+        headers
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+    SseReader::new(response)
+}
+
+async fn collect_until<F>(reader: &mut SseReader, total: Duration, mut done: F) -> Vec<SseFrame>
+where
+    F: FnMut(&[SseFrame]) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + total;
+    let mut frames = Vec::new();
+    while !done(&frames) {
+        let now = tokio::time::Instant::now();
+        assert!(
+            now < deadline,
+            "timed out collecting SSE frames; got {frames:#?}"
+        );
+        let wait = (deadline - now).min(Duration::from_secs(3));
+        match reader.next_frame(wait).await {
+            Some(frame) => frames.push(frame),
+            None => panic!("SSE stream ended before condition; got {frames:#?}"),
+        }
+    }
+    frames
+}
+
+async fn wait_for_active_streams(service: &V2Service, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let active = service.active_event_streams();
+        if active == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {expected} active event streams, found {active}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn assert_json_content_type(response: &reqwest::Response) {
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        content_type.starts_with("application/json"),
+        "expected JSON response, got content-type {content_type}"
+    );
+}
+
+async fn assert_invalid_cursor(client: &reqwest::Client, url: &str, last_event_id: Option<&str>) {
+    let mut request = client.get(url);
+    if let Some(last_event_id) = last_event_id {
+        request = request.header("Last-Event-ID", last_event_id);
+    }
+    let response = tokio::time::timeout(Duration::from_secs(3), request.send())
+        .await
+        .expect("invalid cursor request hung")
+        .expect("invalid cursor request failed");
+    assert_eq!(
+        response.status().as_u16(),
+        400,
+        "url={url} header={last_event_id:?}"
+    );
+    assert_json_content_type(&response);
+    let body: Value = tokio::time::timeout(Duration::from_secs(3), response.json())
+        .await
+        .expect("invalid cursor body hung")
+        .expect("invalid cursor JSON body");
+    assert_eq!(body["error"]["code"], "invalid_cursor", "body={body}");
+    assert!(body.get("messages").is_none() && body.get("seq").is_none());
+}
+
+#[tokio::test]
+async fn sse_streams_committed_user_and_assistant_messages_then_completed_run() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = setup_with_sse(
+        vec![Script::Gated {
+            entered: entered.clone(),
+            release: release.clone(),
+        }],
+        None,
+        None,
+        SseConfig::new(Duration::from_millis(15), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-agent", None).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, None).await;
+    let submitted = submit_message(&app.router, &thread_id, "hello via sse").await;
+    let run_id = submitted["run_id"].as_str().unwrap().to_owned();
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("model call never started");
+    wait_for_status(&app.router, &run_id, "running").await;
+
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut sse = open_sse(
+        &client,
+        &server.url(&format!("/v2/threads/{thread_id}/events")),
+        None,
+        None,
+    )
+    .await;
+
+    // The open stream delivers the durable user message and the initial run
+    // snapshot while the detached driver is still parked in the model call.
+    let initial = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        let has_user = message_refs(frames).iter().any(|frame| {
+            let message = frame.json();
+            message["role"] == "user" && message_text(&message) == "hello via sse"
+        });
+        let has_running = run_refs(frames).iter().any(|frame| {
+            let run = frame.json();
+            run["id"] == run_id.as_str() && run["status"] == "running"
+        });
+        has_user && has_running
+    })
+    .await;
+    let initial_messages = message_refs(&initial);
+    let initial_ordered = assert_message_sequence(&initial_messages);
+    assert_eq!(
+        initial_ordered
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(initial_ordered[0].1["role"], "user");
+    let running = run_refs(&initial)
+        .iter()
+        .map(|frame| frame.json())
+        .find(|run| run["id"] == run_id.as_str() && run["status"] == "running")
+        .expect("running run snapshot");
+    assert_eq!(running["thread_id"], thread_id.as_str());
+    assert!(running["updated_at"].is_i64());
+
+    // Releasing the model gate lets the detached actor commit the assistant
+    // entry and complete the Run; both arrive on the same open SSE stream with
+    // no further client HTTP request.
+    release.notify_one();
+    let rest = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        let has_assistant = message_refs(frames).iter().any(|frame| {
+            let message = frame.json();
+            message["role"] == "assistant" && message_text(&message) == "gated-release"
+        });
+        let has_completed = run_refs(frames).iter().any(|frame| {
+            let run = frame.json();
+            run["id"] == run_id.as_str() && run["status"] == "completed"
+        });
+        has_assistant && has_completed
+    })
+    .await;
+    let rest_messages = message_refs(&rest);
+    let rest_ordered = assert_message_sequence(&rest_messages);
+    assert_eq!(
+        rest_ordered.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        vec![2],
+        "the cursor advanced past the user message, so only the new assistant entry is emitted"
+    );
+    assert_eq!(rest_ordered[0].1["role"], "assistant");
+    assert_eq!(message_text(&rest_ordered[0].1), "gated-release");
+    let completed = run_refs(&rest)
+        .iter()
+        .map(|frame| frame.json())
+        .rev()
+        .find(|run| run["id"] == run_id.as_str() && run["status"] == "completed")
+        .expect("completed run event");
+    assert_eq!(completed["thread_id"], thread_id.as_str());
+    assert_eq!(completed["cancel_requested"], false);
+    assert!(completed["finished_at"].is_i64());
+    assert_eq!(
+        app.model.calls(),
+        1,
+        "streaming must not trigger extra model turns"
+    );
+    assert!(initial
+        .iter()
+        .chain(rest.iter())
+        .all(|frame| frame.event.as_deref() != Some(EVENT_ERROR)));
+
+    drop(sse);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_approval_wait_then_decision_auto_resumes_tool_result_and_completion() {
+    let tools = RecordingTools::new(&["risky"]);
+    let app = setup_with_sse(
+        vec![
+            Script::Calls(vec![ScriptedCall {
+                id: "call-1",
+                name: "risky",
+                arguments: json!({ "text": "do it" }),
+            }]),
+            Script::Text("Tool completed; done.".into()),
+        ],
+        Some(tools.clone()),
+        None,
+        SseConfig::new(Duration::from_millis(15), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-approval-agent", None).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, None).await;
+    let submitted = submit_message(&app.router, &thread_id, "run the risky tool").await;
+    let run_id = submitted["run_id"].as_str().unwrap().to_owned();
+
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut sse = open_sse(
+        &client,
+        &server.url(&format!("/v2/threads/{thread_id}/events")),
+        None,
+        None,
+    )
+    .await;
+
+    // Waiting-on-approval is a durable checkpoint: the committed tool-call
+    // assistant entry and the `waiting` Run event must both appear on the
+    // stream while the tool has not executed yet.
+    let before = collect_until(&mut sse, Duration::from_secs(8), |frames| {
+        let has_tool_call = message_refs(frames).iter().any(|frame| {
+            let message = frame.json();
+            message["role"] == "assistant" && has_part(&message, "tool_call")
+        });
+        let has_waiting = run_refs(frames).iter().any(|frame| {
+            let run = frame.json();
+            run["id"] == run_id.as_str()
+                && run["status"] == "waiting"
+                && run["wait_kind"] == "approval"
+        });
+        has_tool_call && has_waiting
+    })
+    .await;
+    let before_messages = message_refs(&before);
+    let before_ordered = assert_message_sequence(&before_messages);
+    assert_eq!(
+        before_ordered
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(before_ordered[0].1["role"], "user");
+    assert_eq!(before_ordered[1].1["role"], "assistant");
+    assert!(has_part(&before_ordered[1].1, "tool_call"));
+    let waiting = run_refs(&before)
+        .iter()
+        .map(|frame| frame.json())
+        .find(|run| run["id"] == run_id.as_str() && run["status"] == "waiting")
+        .expect("waiting run event");
+    assert_eq!(waiting["wait_kind"], "approval");
+    let approval_id = waiting["wait_ref"]
+        .as_str()
+        .expect("approval wait_ref")
+        .to_owned();
+    assert!(waiting["updated_at"].is_i64());
+    assert_eq!(tools.count(), 0, "tool must not execute before approval");
+    assert_eq!(app.model.calls(), 1);
+
+    // Approve over real HTTP and observe the actor auto-resume on the same
+    // already-open SSE stream (tool result + final assistant + completed run).
+    let approvals: Value = client
+        .get(server.url(&format!("/v2/runs/{run_id}/approvals")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approvals["run_id"], run_id.as_str());
+    assert_eq!(approvals["approvals"][0]["id"], approval_id.as_str());
+    assert_eq!(approvals["approvals"][0]["status"], "pending");
+    let decided: Value = client
+        .post(server.url(&format!("/v2/approvals/{approval_id}/decide")))
+        .json(&json!({ "approve": true, "decided_by": "operator-sse" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(decided["status"], "approved");
+    assert_eq!(decided["decided_by"], "operator-sse");
+
+    let after = collect_until(&mut sse, Duration::from_secs(8), |frames| {
+        let has_tool_result = message_refs(frames).iter().any(|frame| {
+            let message = frame.json();
+            message["role"] == "tool_result"
+        });
+        let has_final = message_refs(frames).iter().any(|frame| {
+            let message = frame.json();
+            message["role"] == "assistant" && message_text(&message) == "Tool completed; done."
+        });
+        let has_completed = run_refs(frames).iter().any(|frame| {
+            let run = frame.json();
+            run["id"] == run_id.as_str() && run["status"] == "completed"
+        });
+        has_tool_result && has_final && has_completed
+    })
+    .await;
+    let after_messages = message_refs(&after);
+    let after_ordered = assert_message_sequence(&after_messages);
+    assert_eq!(
+        after_ordered
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    assert_eq!(after_ordered[0].1["role"], "tool_result");
+    assert!(has_succeeded_tool_result(&after_ordered[0].1, "risky"));
+    assert_eq!(after_ordered[1].1["role"], "assistant");
+    assert_eq!(message_text(&after_ordered[1].1), "Tool completed; done.");
+    assert_eq!(tools.count(), 1, "approved tool must execute exactly once");
+    assert_eq!(app.model.calls(), 2, "one call before approval, one after");
+
+    let allowed = [
+        "pending",
+        "running",
+        "waiting",
+        "cancelling",
+        "completed",
+        "failed",
+        "cancelled",
+        "unknown",
+    ];
+    let statuses: Vec<String> = run_refs(&before)
+        .iter()
+        .chain(run_refs(&after).iter())
+        .map(|frame| frame.json()["status"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        statuses.iter().any(|status| status == "waiting"),
+        "missing waiting run event: {statuses:?}"
+    );
+    assert_eq!(statuses.last().map(String::as_str), Some("completed"));
+    assert!(
+        statuses
+            .iter()
+            .all(|status| allowed.contains(&status.as_str())),
+        "unexpected run status in stream: {statuses:?}"
+    );
+    let completed = run_refs(&after)
+        .iter()
+        .map(|frame| frame.json())
+        .rev()
+        .find(|run| run["id"] == run_id.as_str() && run["status"] == "completed")
+        .expect("completed run event");
+    let waiting_updated = waiting["updated_at"].as_i64().unwrap();
+    let completed_updated = completed["updated_at"].as_i64().unwrap();
+    assert!(completed_updated >= waiting_updated);
+
+    drop(sse);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_cursor_resume_precedence_replay_dedupe_and_invalid_cursor_400() {
+    let app = setup_with_sse(
+        vec![
+            Script::Text("first answer".into()),
+            Script::Text("second answer".into()),
+            Script::Text("third sse answer".into()),
+        ],
+        None,
+        None,
+        SseConfig::new(Duration::from_millis(10), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-cursor-agent", None).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, None).await;
+    let first = submit_message(&app.router, &thread_id, "first question").await;
+    let first_run = first["run_id"].as_str().unwrap().to_owned();
+    wait_for_status(&app.router, &first_run, "completed").await;
+    let second = submit_message(&app.router, &thread_id, "second question").await;
+    let second_run = second["run_id"].as_str().unwrap().to_owned();
+    wait_for_status(&app.router, &second_run, "completed").await;
+
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let events_url = server.url(&format!("/v2/threads/{thread_id}/events"));
+
+    // No cursor: replay all committed messages and snapshot every current run.
+    let mut plain = open_sse(&client, &events_url, None, None).await;
+    let seeded = collect_until(&mut plain, Duration::from_secs(8), |frames| {
+        message_refs(frames).len() >= 4
+            && run_refs(frames)
+                .iter()
+                .filter(|frame| frame.json()["status"] == "completed")
+                .count()
+                >= 2
+    })
+    .await;
+    let seeded_ordered = assert_message_sequence(&message_refs(&seeded));
+    assert_eq!(
+        seeded_ordered
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        seeded_ordered
+            .iter()
+            .map(|(_, message)| message_text(message))
+            .collect::<Vec<_>>(),
+        vec![
+            "first question",
+            "first answer",
+            "second question",
+            "second answer"
+        ]
+    );
+    let seeded_runs: Vec<Value> = run_refs(&seeded).iter().map(|frame| frame.json()).collect();
+    assert!(seeded_runs
+        .iter()
+        .any(|run| run["id"] == first_run.as_str() && run["status"] == "completed"));
+    assert!(seeded_runs
+        .iter()
+        .any(|run| run["id"] == second_run.as_str() && run["status"] == "completed"));
+    assert!(seeded_runs
+        .iter()
+        .all(|run| run["thread_id"] == thread_id.as_str() && run["updated_at"].is_i64()));
+    drop(plain);
+
+    // `?after_seq=2` takes precedence over `Last-Event-ID: 1`; only seq 3,4
+    // replay, while current runs are still resynced as snapshot run events.
+    let resume_url = format!("{events_url}?after_seq=2");
+    let mut resumed = open_sse(&client, &resume_url, None, Some("1")).await;
+    let replayed = collect_until(&mut resumed, Duration::from_secs(8), |frames| {
+        message_refs(frames).len() >= 2 && run_refs(frames).len() >= 2
+    })
+    .await;
+    let replayed_ordered = assert_message_sequence(&message_refs(&replayed));
+    assert_eq!(
+        replayed_ordered
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    assert!(replayed_ordered.iter().all(|(seq, _)| *seq > 2));
+    assert!(run_refs(&replayed)
+        .iter()
+        .all(|frame| frame.json()["status"] == "completed"));
+
+    // A new submission while connected streams live after the resumed cursor.
+    let response = client
+        .post(server.url(&format!("/v2/threads/{thread_id}/messages")))
+        .json(&json!({ "text": "third question" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 202);
+    let third: Value = response.json().await.unwrap();
+    let third_run = third["run_id"].as_str().unwrap().to_owned();
+    let live = collect_until(&mut resumed, Duration::from_secs(8), |frames| {
+        message_refs(frames)
+            .iter()
+            .any(|frame| frame.json()["seq"] == 6)
+            && run_refs(frames).iter().any(|frame| {
+                let run = frame.json();
+                run["id"] == third_run.as_str() && run["status"] == "completed"
+            })
+    })
+    .await;
+    let live_ordered = assert_message_sequence(&message_refs(&live));
+    assert_eq!(
+        live_ordered.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        vec![5, 6]
+    );
+    assert_eq!(message_text(&live_ordered[0].1), "third question");
+    assert_eq!(message_text(&live_ordered[1].1), "third sse answer");
+    assert!(run_refs(&live).iter().any(|frame| {
+        let run = frame.json();
+        run["id"] == third_run.as_str() && run["status"] == "completed"
+    }));
+    drop(resumed);
+
+    // Header-only resume (`Last-Event-ID: 4`) replays just seq 5,6 and still
+    // resyncs all three current runs.
+    let mut header_resume = open_sse(&client, &events_url, None, Some("4")).await;
+    let header_frames = collect_until(&mut header_resume, Duration::from_secs(8), |frames| {
+        message_refs(frames).len() >= 2 && run_refs(frames).len() >= 3
+    })
+    .await;
+    let header_ordered = assert_message_sequence(&message_refs(&header_frames));
+    assert_eq!(
+        header_ordered
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect::<Vec<_>>(),
+        vec![5, 6]
+    );
+    let header_run_ids: Vec<String> = run_refs(&header_frames)
+        .iter()
+        .filter_map(|frame| frame.json()["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(header_run_ids.contains(&first_run));
+    assert!(header_run_ids.contains(&second_run));
+    assert!(header_run_ids.contains(&third_run));
+    drop(header_resume);
+
+    // Query parameter wins even when the lower-precedence header is malformed.
+    let mut precedence = open_sse(&client, &resume_url, None, Some("not-a-seq")).await;
+    let precedence_frames = collect_until(&mut precedence, Duration::from_secs(8), |frames| {
+        message_refs(frames).len() >= 4 && run_refs(frames).len() >= 3
+    })
+    .await;
+    let precedence_ordered = assert_message_sequence(&message_refs(&precedence_frames));
+    assert_eq!(
+        precedence_ordered
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect::<Vec<_>>(),
+        vec![3, 4, 5, 6]
+    );
+    drop(precedence);
+
+    for suffix in [
+        "?after_seq=abc",
+        "?after_seq=-1",
+        "?after_seq=",
+        "?after_seq=1.5",
+        "?after_seq=18446744073709551616",
+    ] {
+        assert_invalid_cursor(&client, &format!("{events_url}{suffix}"), None).await;
+    }
+    for header in ["not-a-seq", "-1", ""] {
+        assert_invalid_cursor(&client, &events_url, Some(header)).await;
+    }
+
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_auth_401_and_missing_or_invalid_thread_404_are_json_before_upgrade() {
+    let app = setup_with_sse(
+        vec![Script::Text("authorized answer".into())],
+        None,
+        Some(BEARER),
+        SseConfig::new(Duration::from_millis(15), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-auth-agent", Some(BEARER)).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, Some(BEARER)).await;
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let events_url = server.url(&format!("/v2/threads/{thread_id}/events"));
+
+    // Health stays open without a token.
+    let health: Value = client
+        .get(server.url("/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["runtime"], "v2");
+
+    // Missing and wrong bearer tokens are JSON 401s returned without upgrade
+    // or hanging; even an unknown thread must not leak existence before auth.
+    for (url, token) in [
+        (events_url.clone(), None),
+        (events_url.clone(), Some("wrong-token")),
+        (server.url("/v2/threads/does-not-exist/events"), None),
+    ] {
+        let mut request = client.get(&url);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = tokio::time::timeout(Duration::from_secs(3), request.send())
+            .await
+            .expect("unauthorized SSE request hung")
+            .expect("unauthorized SSE request failed");
+        assert_eq!(response.status().as_u16(), 401, "url={url}");
+        assert_json_content_type(&response);
+        assert_eq!(
+            response
+                .headers()
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer")
+        );
+        let body: Value = tokio::time::timeout(Duration::from_secs(3), response.json())
+            .await
+            .expect("unauthorized body hung")
+            .expect("unauthorized JSON body");
+        assert_eq!(body["error"]["code"], "unauthorized");
+        assert!(body.get("messages").is_none() && body.get("seq").is_none());
+    }
+
+    // Unknown / malformed IDs with valid auth are plain JSON 404s before any
+    // `text/event-stream` upgrade, and never hang.
+    let long_id = "a".repeat(300);
+    for bad_id in [
+        "does-not-exist",
+        "not-a-uuid",
+        "00000000-0000-0000-0000-000000000000",
+        "%20",
+        long_id.as_str(),
+    ] {
+        let url = server.url(&format!("/v2/threads/{bad_id}/events"));
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.get(&url).bearer_auth(BEARER).send(),
+        )
+        .await
+        .expect("missing-thread SSE request hung")
+        .expect("missing-thread SSE request failed");
+        assert_eq!(response.status().as_u16(), 404, "bad id {bad_id}");
+        assert_json_content_type(&response);
+        let body: Value = tokio::time::timeout(Duration::from_secs(3), response.json())
+            .await
+            .expect("404 body hung")
+            .expect("404 JSON body");
+        assert_eq!(body["error"]["code"], "not_found", "bad id {bad_id}");
+        assert!(!body.to_string().contains("\"data\""));
+    }
+
+    // Valid auth + existing thread: submit over HTTP, then stream both entries
+    // and the completed run over an authenticated SSE connection.
+    let response = client
+        .post(server.url(&format!("/v2/threads/{thread_id}/messages")))
+        .bearer_auth(BEARER)
+        .json(&json!({ "text": "authorized question" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 202);
+    let mut sse = open_sse(&client, &events_url, Some(BEARER), None).await;
+    let frames = collect_until(&mut sse, Duration::from_secs(8), |frames| {
+        message_refs(frames).len() >= 2
+            && run_refs(frames)
+                .iter()
+                .any(|frame| frame.json()["status"] == "completed")
+    })
+    .await;
+    let ordered = assert_message_sequence(&message_refs(&frames));
+    assert_eq!(
+        ordered.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(message_text(&ordered[0].1), "authorized question");
+    assert_eq!(message_text(&ordered[1].1), "authorized answer");
+    drop(sse);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_cancel_transitions_run_to_cancelled_without_leaking_late_model_text() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = setup_with_sse(
+        vec![Script::Gated {
+            entered: entered.clone(),
+            release: release.clone(),
+        }],
+        None,
+        None,
+        SseConfig::new(Duration::from_millis(10), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-cancel-agent", None).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, None).await;
+    let submitted = submit_message(&app.router, &thread_id, "cancel via sse").await;
+    let run_id = submitted["run_id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("model call never started");
+
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut sse = open_sse(
+        &client,
+        &server.url(&format!("/v2/threads/{thread_id}/events")),
+        None,
+        None,
+    )
+    .await;
+    let initial = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        message_refs(frames)
+            .iter()
+            .any(|frame| frame.json()["seq"] == 1)
+            && run_refs(frames).iter().any(|frame| {
+                let run = frame.json();
+                run["id"] == run_id.as_str() && run["status"] == "running"
+            })
+    })
+    .await;
+    assert_eq!(
+        assert_message_sequence(&message_refs(&initial))
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    let response = client
+        .post(server.url(&format!("/v2/runs/{run_id}/cancel")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let cancel_body: Value = response.json().await.unwrap();
+    assert_eq!(cancel_body["id"], run_id.as_str());
+    assert_eq!(cancel_body["cancel_requested"], true);
+    assert!(
+        matches!(
+            cancel_body["status"].as_str(),
+            Some("cancelling" | "cancelled")
+        ),
+        "unexpected cancel response: {cancel_body}"
+    );
+
+    let after = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        run_refs(frames).iter().any(|frame| {
+            let run = frame.json();
+            run["id"] == run_id.as_str() && run["status"] == "cancelled"
+        })
+    })
+    .await;
+    let all_frames: Vec<SseFrame> = initial.into_iter().chain(after.into_iter()).collect();
+    let ordered = assert_message_sequence(&message_refs(&all_frames));
+    assert_eq!(ordered[0].0, 1);
+    assert_eq!(ordered[0].1["role"], "user");
+    assert_eq!(message_text(&ordered[0].1), "cancel via sse");
+    for (_, message) in ordered.iter().skip(1) {
+        assert_eq!(
+            message["role"], "assistant",
+            "unexpected transcript: {message}"
+        );
+        assert_eq!(
+            message["status"], "cancelled",
+            "unexpected transcript: {message}"
+        );
+        assert!(!message_text(message).contains("gated-release"));
+    }
+    let run_dtos: Vec<Value> = run_refs(&all_frames)
+        .iter()
+        .map(|frame| frame.json())
+        .collect();
+    let statuses: Vec<&str> = run_dtos
+        .iter()
+        .filter_map(|run| run["status"].as_str())
+        .collect();
+    assert!(statuses.contains(&"running"), "statuses={statuses:?}");
+    assert_eq!(statuses.last().copied(), Some("cancelled"));
+    assert!(!statuses.contains(&"completed"));
+    assert!(statuses
+        .iter()
+        .all(|status| matches!(*status, "pending" | "running" | "cancelling" | "cancelled")));
+    let final_run = run_dtos.last().unwrap();
+    assert_eq!(final_run["cancel_requested"], true);
+    assert!(final_run["finished_at"].is_i64());
+    assert_eq!(app.model.calls(), 1);
+
+    release.notify_one();
+    drop(sse);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_drop_stops_polling_keepalive_heartbeat_and_server_keeps_serving() {
+    let app = setup_with_sse(
+        vec![Script::Text("seed answer".into())],
+        None,
+        None,
+        SseConfig::new(Duration::from_millis(10), Duration::from_millis(30)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-drop-agent", None).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, None).await;
+    let submitted = submit_message(&app.router, &thread_id, "seed question").await;
+    let run_id = submitted["run_id"].as_str().unwrap().to_owned();
+    wait_for_status(&app.router, &run_id, "completed").await;
+
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let events_url = server.url(&format!("/v2/threads/{thread_id}/events"));
+    let mut first = open_sse(&client, &events_url, None, None).await;
+    let seeded = collect_until(&mut first, Duration::from_secs(5), |frames| {
+        message_refs(frames).len() >= 2
+            && run_refs(frames)
+                .iter()
+                .any(|frame| frame.json()["status"] == "completed")
+    })
+    .await;
+    assert_eq!(
+        assert_message_sequence(&message_refs(&seeded))
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(app.service.active_event_streams(), 1);
+
+    // An idle stream receives SSE comment heartbeats (`: keep-alive`).
+    let mut saw_keepalive = false;
+    for _ in 0..20 {
+        let Some(frame) = first.next_frame(Duration::from_secs(3)).await else {
+            panic!("stream ended before keepalive comment");
+        };
+        if frame.is_comment_only() && frame.comments.iter().any(|c| c == "keep-alive") {
+            saw_keepalive = true;
+            break;
+        }
+    }
+    assert!(saw_keepalive, "expected a `: keep-alive` comment heartbeat");
+
+    // Dropping the client response closes the stream promptly, decrements the
+    // active-stream gauge and stops the polling task.
+    drop(first);
+    wait_for_active_streams(&app.service, 0).await;
+    assert_eq!(app.service.active_event_streams(), 0);
+
+    // The same server still answers health and serves another subscriber.
+    let health: Value = client
+        .get(server.url("/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["runtime"], "v2");
+
+    let mut second = open_sse(&client, &events_url, None, None).await;
+    let replay = collect_until(&mut second, Duration::from_secs(5), |frames| {
+        message_refs(frames).len() >= 2
+            && run_refs(frames)
+                .iter()
+                .any(|frame| frame.json()["status"] == "completed")
+    })
+    .await;
+    assert_eq!(
+        assert_message_sequence(&message_refs(&replay))
+            .iter()
+            .map(|(seq, _)| *seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(app.service.active_event_streams(), 1);
+    drop(second);
+    wait_for_active_streams(&app.service, 0).await;
+
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_model_dispatch_error_emits_unknown_terminal_run_event() {
+    let app = setup_with_sse(
+        vec![Script::Fail("scripted provider exploded".into())],
+        None,
+        None,
+        SseConfig::new(Duration::from_millis(10), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-failed-agent", None).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, None).await;
+    let submitted = submit_message(&app.router, &thread_id, "trigger failure").await;
+    let run_id = submitted["run_id"].as_str().unwrap().to_owned();
+
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut sse = open_sse(
+        &client,
+        &server.url(&format!("/v2/threads/{thread_id}/events")),
+        None,
+        None,
+    )
+    .await;
+    let frames = collect_until(&mut sse, Duration::from_secs(8), |frames| {
+        run_refs(frames).iter().any(|frame| {
+            let run = frame.json();
+            run["id"] == run_id.as_str() && run["status"] == "unknown"
+        })
+    })
+    .await;
+    let ordered = assert_message_sequence(&message_refs(&frames));
+    assert!(
+        !ordered.is_empty(),
+        "user entry must be committed and streamed"
+    );
+    assert_eq!(ordered[0].0, 1);
+    assert_eq!(ordered[0].1["role"], "user");
+    assert_eq!(message_text(&ordered[0].1), "trigger failure");
+    for (_, message) in ordered.iter().skip(1) {
+        assert!(
+            message["role"] == "assistant" || message["role"] == "tool_result",
+            "unexpected message after unknown terminal run: {message}"
+        );
+    }
+    let unknown = run_refs(&frames)
+        .iter()
+        .map(|frame| frame.json())
+        .find(|run| run["id"] == run_id.as_str() && run["status"] == "unknown")
+        .expect("unknown terminal run event");
+    assert_eq!(unknown["thread_id"], thread_id.as_str());
+    assert_eq!(unknown["cancel_requested"], false);
+    assert!(unknown["finished_at"].is_i64());
+    assert!(
+        unknown["terminal_reason"]
+            .as_str()
+            .map(|reason| !reason.is_empty())
+            .unwrap_or(false),
+        "unknown terminal run should carry a terminal_reason: {unknown}"
+    );
+    drop(sse);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sse_engine_read_error_mid_stream_emits_error_event_and_closes() {
+    let app = setup_with_sse(
+        vec![Script::Text("seed answer".into())],
+        None,
+        None,
+        SseConfig::new(Duration::from_millis(10), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-error-agent", None).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, None).await;
+    let submitted = submit_message(&app.router, &thread_id, "seed question").await;
+    let run_id = submitted["run_id"].as_str().unwrap().to_owned();
+    wait_for_status(&app.router, &run_id, "completed").await;
+
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut sse = open_sse(
+        &client,
+        &server.url(&format!("/v2/threads/{thread_id}/events")),
+        None,
+        None,
+    )
+    .await;
+    let seeded = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        message_refs(frames).len() >= 2
+            && run_refs(frames)
+                .iter()
+                .any(|frame| frame.json()["status"] == "completed")
+    })
+    .await;
+    assert_eq!(assert_message_sequence(&message_refs(&seeded)).len(), 2);
+    assert_eq!(app.service.active_event_streams(), 1);
+
+    // Closing the Engine's SQLite pool makes the next poll fail mid-stream.
+    app.service.engine().db().close().await;
+    let error_frame = loop {
+        match sse.next_frame(Duration::from_secs(5)).await {
+            Some(frame) if frame.is_comment_only() => continue,
+            Some(frame) => break frame,
+            None => panic!("stream ended without an error event"),
+        }
+    };
+    assert_eq!(error_frame.event.as_deref(), Some(EVENT_ERROR));
+    assert!(error_frame.id.is_none());
+    let error = error_frame.json();
+    assert_eq!(error["error"]["code"], "stream_error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .map(|message| !message.is_empty())
+            .unwrap_or(false),
+        "error event should carry a message: {error}"
+    );
+    // The producer exits after the error, so the body ends cleanly rather
+    // than busy-looping on the closed pool.
+    let end = sse.next_frame(Duration::from_secs(5)).await;
+    assert!(
+        end.is_none(),
+        "stream must close after error event, got {end:?}"
+    );
+    wait_for_active_streams(&app.service, 0).await;
+    drop(sse);
+    server.stop().await;
+}
+
+// Direct Engine lifecycle transitions for pending -> running -> failed.
+#[tokio::test]
+async fn sse_emits_pending_running_and_failed_run_transitions() {
+    let app = setup_with_sse(
+        Vec::new(),
+        None,
+        None,
+        SseConfig::new(Duration::from_millis(10), Duration::from_secs(5)),
+    )
+    .await;
+    let agent_id = create_agent(&app.router, "sse-failed-agent", None).await;
+    let thread_id = create_thread(&app.router, &agent_id, None, None).await;
+    // Enqueue the durable user entry + pending Run through the public Engine
+    // API (not the manager), then drive the Run through its public lifecycle
+    // methods so the SSE stream observes pending -> running -> failed
+    // deterministically without depending on a provider failure mode.
+    let submitted = app
+        .service
+        .engine()
+        .submit_user_message(&thread_id, "trigger failure")
+        .await
+        .unwrap();
+    let run_id = submitted.run_id;
+
+    let server = LiveServer::start(app.router.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut sse = open_sse(
+        &client,
+        &server.url(&format!("/v2/threads/{thread_id}/events")),
+        None,
+        None,
+    )
+    .await;
+    let pending = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        message_refs(frames)
+            .iter()
+            .any(|frame| frame.json()["seq"] == 1)
+            && run_refs(frames).iter().any(|frame| {
+                let run = frame.json();
+                run["id"] == run_id.as_str() && run["status"] == "pending"
+            })
+    })
+    .await;
+    let pending_messages = assert_message_sequence(&message_refs(&pending));
+    assert_eq!(pending_messages.len(), 1);
+    assert_eq!(pending_messages[0].1["role"], "user");
+    assert_eq!(message_text(&pending_messages[0].1), "trigger failure");
+
+    let claimed = app
+        .service
+        .engine()
+        .begin_next_run(&thread_id, "sse-test-lease", 30_000)
+        .await
+        .unwrap()
+        .expect("pending run claimed");
+    assert_eq!(claimed.id, run_id);
+    let running = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        run_refs(frames).iter().any(|frame| {
+            let run = frame.json();
+            run["id"] == run_id.as_str() && run["status"] == "running"
+        })
+    })
+    .await;
+    assert!(run_refs(&running).iter().any(|frame| {
+        let run = frame.json();
+        run["id"] == run_id.as_str() && run["status"] == "running" && run["started_at"].is_i64()
+    }));
+
+    app.service
+        .engine()
+        .finish_run(&run_id, RunStatus::Failed, Some("scripted durable failure"))
+        .await
+        .unwrap();
+    let failed_frames = collect_until(&mut sse, Duration::from_secs(5), |frames| {
+        run_refs(frames).iter().any(|frame| {
+            let run = frame.json();
+            run["id"] == run_id.as_str() && run["status"] == "failed"
+        })
+    })
+    .await;
+    let failed = run_refs(&failed_frames)
+        .iter()
+        .map(|frame| frame.json())
+        .find(|run| run["id"] == run_id.as_str() && run["status"] == "failed")
+        .expect("failed run event");
+    assert_eq!(failed["thread_id"], thread_id.as_str());
+    assert_eq!(failed["terminal_reason"], "scripted durable failure");
+    assert_eq!(failed["cancel_requested"], false);
+    assert!(failed["finished_at"].is_i64());
+    assert!(!message_refs(&failed_frames)
+        .iter()
+        .any(|frame| message_text(&frame.json()).contains("gated-release")));
+
+    drop(sse);
+    server.stop().await;
 }

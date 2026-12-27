@@ -1,4 +1,5 @@
-//! Real tonic gRPC runtime for the Worker V2 protocol (plaintext loopback slice).
+//! Real tonic gRPC runtime for the Worker V2 protocol with optional TLS (and
+//! optional mutual TLS) over TCP loopback.
 //!
 //! * [`BrainGrpcServer`] implements the generated `WorkerV2` service: the bidi
 //!   `Attach` stream plus the three unary RPCs, backed by a shared
@@ -18,8 +19,18 @@
 //! * Everything (routing state, registrations, credentials, pairing codes,
 //!   heartbeat monitors, artifacts) lives in process memory and is lost on
 //!   restart. There is no SQLite, no durable attempt log, no restart recovery.
-//! * Transport is plaintext only (`http://`). TLS is not enabled or configured
-//!   here; loopback tests use plaintext TCP on `127.0.0.1`.
+//! * Transport is plaintext `http://` by default (loopback tests use plaintext
+//!   TCP on `127.0.0.1`). TLS is opt-in: [`BrainGrpcConfig::with_tls`] or
+//!   [`BrainGrpcConfig::with_mtls`] on the Brain, and
+//!   [`WorkerGrpcRunnerConfig::with_tls_ca_pem`] (plus
+//!   [`WorkerGrpcRunnerConfig::with_tls_domain`] and
+//!   [`WorkerGrpcRunnerConfig::with_tls_client_identity`]) on the Worker.
+//!   The Worker verifies the Brain certificate against exactly the supplied CA
+//!   and a hostname/IP SAN via rustls' standard verifier; certificate
+//!   verification is never disabled. TLS material is in-memory PEM handed to
+//!   tonic: there is no file loading, rotation, revocation, secret storage or
+//!   production TLS policy here, and an `https://` URL without an explicit CA
+//!   is rejected rather than falling back to system roots.
 //! * Pairing codes are supplied in-memory by the embedder. A consumed code
 //!   mints a deterministic, domain-separated SHA-256 credential; this is **not**
 //!   a CSPRNG and the Brain stores the credential in memory as an index key.
@@ -52,10 +63,14 @@ use thiserror::Error;
 
 #[path = "grpc_brain.rs"]
 mod brain;
+#[path = "grpc_tls.rs"]
+pub(crate) mod tls;
 #[path = "grpc_worker.rs"]
 mod worker;
 
-pub use brain::{BrainGrpcConfig, BrainGrpcHandle, BrainGrpcServer, WaitError, WorkerPresence};
+pub use brain::{
+    BrainGrpcConfig, BrainGrpcHandle, BrainGrpcServer, BrainTlsConfig, WaitError, WorkerPresence,
+};
 pub use worker::{
     ExitStatusHandler, JobOutcome, JobResultHandler, ProcessExitInfo, WorkerAuth, WorkerGrpcRunner,
     WorkerGrpcRunnerConfig, WorkerRunExit, WorkerRunReport,

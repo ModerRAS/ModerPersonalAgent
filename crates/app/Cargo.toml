@@ -35,6 +35,7 @@ personal-agent-database.workspace = true
 rcgen = "0.13"
 reqwest.workspace = true
 sqlx.workspace = true
+tempfile.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tower.workspace = true
