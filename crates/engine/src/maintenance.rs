@@ -866,9 +866,65 @@ fn read_dir_nonempty(path: &Path) -> Result<bool, EngineError> {
 }
 
 fn paths_overlap_case_insensitive(a: &Path, b: &Path) -> bool {
-    let a = PathBuf::from(a.to_string_lossy().replace('/', "\\").to_lowercase());
-    let b = PathBuf::from(b.to_string_lossy().replace('/', "\\").to_lowercase());
-    a.starts_with(&b) || b.starts_with(&a)
+    // Normalize separators to '/' and compare at path-component boundaries.
+    // The previous Windows-style PathBuf comparison treated a '/'-rooted
+    // Unix path as one relative backslash component, so backup/restore overlap
+    // checks silently failed on Linux. String-prefix checks also avoid relying
+    // on host Path parsing for either separator style.
+    let normalize = |path: &Path| {
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
+    };
+    let a = normalize(a);
+    let b = normalize(b);
+    if a.is_empty() || b.is_empty() {
+        // Root overlaps every path.
+        return true;
+    }
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_detection_handles_unix_and_windows_separators_at_component_boundaries() {
+        assert!(paths_overlap_case_insensitive(
+            Path::new("/tmp/data"),
+            Path::new("/tmp/data/backup-inside")
+        ));
+        assert!(paths_overlap_case_insensitive(
+            Path::new("/tmp/data/backup-inside"),
+            Path::new("/tmp/data")
+        ));
+        assert!(paths_overlap_case_insensitive(
+            Path::new(r"C:\Data"),
+            Path::new(r"c:\data\Backup")
+        ));
+        assert!(paths_overlap_case_insensitive(
+            Path::new(r"\\?\C:\Data"),
+            Path::new(r"\\?\c:\data")
+        ));
+        assert!(paths_overlap_case_insensitive(
+            Path::new("/"),
+            Path::new("/tmp/data")
+        ));
+        assert!(!paths_overlap_case_insensitive(
+            Path::new("/tmp/data"),
+            Path::new("/tmp/data-backup")
+        ));
+        assert!(!paths_overlap_case_insensitive(
+            Path::new(r"C:\Data"),
+            Path::new(r"C:\Data2\Backup")
+        ));
+        assert!(!paths_overlap_case_insensitive(
+            Path::new("/tmp/data"),
+            Path::new("/var/backups/data")
+        ));
+    }
 }
 
 fn ensure_plain_dir(path: &Path) -> Result<(), EngineError> {

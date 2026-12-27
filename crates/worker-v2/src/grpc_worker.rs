@@ -1344,12 +1344,27 @@ impl WorkerGrpcRunner {
         // Half-close: dropping the only sender ends the request stream, then the
         // Brain ends its response stream after detaching this worker.
         drop(self.outbound);
-        let drain = tokio::time::timeout(
+        // After half-close the Brain may still deliver frames that were
+        // already in flight (notably `HeartbeatAck` for a heartbeat sent just
+        // before shutdown) before it observes our EOF and ends its half. Keep
+        // reading until EOF; a single message read would misreport those
+        // ordinary trailing frames as a failed drain (observed on loaded local
+        // and GitHub-hosted Windows runs). An error or expiry still means the
+        // Brain did not end the stream cleanly.
+        report.drained_cleanly = tokio::time::timeout(
             Duration::from_millis(WORKER_GRPC_SHUTDOWN_DRAIN_TIMEOUT_MS),
-            self.inbound.message(),
+            async {
+                loop {
+                    match self.inbound.message().await {
+                        Ok(None) => break true,
+                        Ok(Some(_)) => continue,
+                        Err(_) => break false,
+                    }
+                }
+            },
         )
-        .await;
-        report.drained_cleanly = matches!(drain, Ok(Ok(None)));
+        .await
+        .unwrap_or(false);
         let outcome = match loop_result {
             Ok(exit) => {
                 report.exit = exit;
