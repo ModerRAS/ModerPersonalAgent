@@ -1,0 +1,329 @@
+// Personal Agent V2 Worker protocol.
+//
+// This is a NEW protocol (package personal_agent.worker.v2) and is independent of
+// the legacy personal_agent.worker.v1 worker. It carries only what the Brain and a
+// native Worker need: registration, heartbeat/config negotiation, the two-phase job
+// handshake, job terminal frames, cancellation and resumable artifact upload.
+// Fields for the old in-worker browser tool do NOT exist here.
+//
+// The accompanying Rust modules implement pure state machines for this schema.
+// No transport, authentication backend, process isolation or durable storage is
+// implemented in this crate yet; the generated service stubs are only a wire
+// contract for the next round.
+syntax = "proto3";
+
+package personal_agent.worker.v2;
+
+// ---------------------------------------------------------------------------
+// Registration and heartbeat
+// ---------------------------------------------------------------------------
+
+message Hello {
+  // Wire schema version. This document describes version 2.
+  uint32 protocol_version = 1;
+  // Exactly one of pairing_code / credential must be set.
+  oneof auth {
+    // Short-lived, single-use code exchanged for a long-lived credential.
+    string pairing_code = 2;
+    // Long-lived local credential used on every reconnect.
+    string credential = 3;
+  }
+  // Empty during pairing; the Brain assigns worker_id in RegisterAck.
+  string worker_id = 4;
+  // Random per-process instance id, regenerated on every Worker start.
+  string instance_id = 5;
+  string name = 6;
+  string platform = 7;
+  string version = 8;
+  repeated string capabilities = 9;
+}
+
+message RegisterAck {
+  string worker_id = 1;
+  // Present only when a pairing code was consumed: the one-time long-lived
+  // credential. Absent when an existing credential was reused.
+  optional string credential = 2;
+  uint64 heartbeat_interval_ms = 3;
+  uint64 offline_timeout_ms = 4;
+  uint64 config_version = 5;
+  // Epoch of the Brain instance that issued this registration. A restarted
+  // Brain must use a higher epoch; workers reject frames from older epochs.
+  uint64 fence_epoch = 6;
+  string brain_version = 7;
+  uint32 protocol_version = 8;
+}
+
+message Heartbeat {
+  string worker_id = 1;
+  string instance_id = 2;
+  uint64 sent_at_ms = 3;
+  // Highest heartbeat configuration version the worker has applied.
+  uint64 config_version = 4;
+}
+
+message HeartbeatAck {
+  uint64 server_time_ms = 1;
+  // Advertised (possibly not yet acknowledged) heartbeat configuration.
+  uint64 config_version = 2;
+  uint64 heartbeat_interval_ms = 3;
+  uint64 offline_timeout_ms = 4;
+  uint64 fence_epoch = 5;
+}
+
+// Worker -> Brain: the worker acknowledges that it applied `version`.
+message HeartbeatConfigAck {
+  string worker_id = 1;
+  string instance_id = 2;
+  uint64 version = 3;
+}
+
+message HeartbeatConfigAckResponse {
+  uint64 version = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Job handshake / execution
+// ---------------------------------------------------------------------------
+
+// Brain -> Worker. Sent only to target_worker_id. At most one attempt per
+// worker may be in flight; further jobs for that worker wait in Brain FIFO.
+message JobDispatch {
+  string job_id = 1;
+  string attempt_id = 2;
+  uint32 attempt_no = 3;
+  uint64 fence_epoch = 4;
+  string target_worker_id = 5;
+  string tool_name = 6;
+  string arguments_json = 7;
+  uint64 timeout_ms = 8;
+  uint64 deadline_unix_ms = 9;
+}
+
+// Worker -> Brain. It accepted the dispatch and is waiting for JobStart.
+message JobAccepted {
+  string job_id = 1;
+  string attempt_id = 2;
+  uint32 attempt_no = 3;
+  uint64 fence_epoch = 4;
+  string worker_id = 5;
+}
+
+// Brain -> Worker. Sent ONLY after the Brain durably committed the start
+// (BrainState::commit_start); the worker must have sent JobAccepted first.
+// start_token is strictly monotonic per worker; a replayed/older token is
+// rejected. target_worker_id must equal the worker's own id.
+message JobStart {
+  string job_id = 1;
+  string attempt_id = 2;
+  uint32 attempt_no = 3;
+  uint64 fence_epoch = 4;
+  string target_worker_id = 5;
+  uint64 start_token = 6;
+}
+
+// Worker -> Brain. The job process was spawned for this start_token.
+message JobStarted {
+  string job_id = 1;
+  string attempt_id = 2;
+  uint32 attempt_no = 3;
+  uint64 fence_epoch = 4;
+  string worker_id = 5;
+  uint64 start_token = 6;
+  uint64 started_at_ms = 7;
+}
+
+// Location of a completed artifact. artifact_id is opaque to the protocol.
+message ArtifactRef {
+  string artifact_id = 1;
+  uint64 size_bytes = 2;
+  // Lower-case hex SHA-256 of the complete artifact bytes.
+  string sha256_hex = 3;
+}
+
+// Worker -> Brain. Natural completion. Either bounded inline JSON or an
+// artifact reference is present, never both and never neither.
+message JobResult {
+  string job_id = 1;
+  string attempt_id = 2;
+  uint32 attempt_no = 3;
+  uint64 fence_epoch = 4;
+  string worker_id = 5;
+  uint64 start_token = 6;
+  // Opaque id of the produced terminal result/object.
+  string terminal_id = 7;
+  oneof payload {
+    // Bounded inline result (UTF-8 JSON); the worker enforces the byte cap.
+    string inline_json = 8;
+    ArtifactRef artifact = 9;
+  }
+}
+
+// Worker -> Brain. The attempt ended without a usable result. This is also
+// sent when the process could not be spawned after a committed JobStart.
+message JobFailed {
+  string job_id = 1;
+  string attempt_id = 2;
+  uint32 attempt_no = 3;
+  uint64 fence_epoch = 4;
+  string worker_id = 5;
+  uint64 start_token = 6;
+  string code = 7;
+  string message = 8;
+  bool retryable = 9;
+  uint64 failed_at_ms = 10;
+}
+
+// Brain -> Worker. A request to stop the running attempt. The worker answers
+// JobCancelled only after its ProcessSupervisor confirmed the process exited.
+message JobCancel {
+  string job_id = 1;
+  string attempt_id = 2;
+  uint32 attempt_no = 3;
+  uint64 fence_epoch = 4;
+  string target_worker_id = 5;
+  string reason = 6;
+}
+
+// Worker -> Brain. Terminal: the cancellation was confirmed by the supervisor.
+// A natural terminal result that was already produced is never replaced by this.
+message JobCancelled {
+  string job_id = 1;
+  string attempt_id = 2;
+  uint32 attempt_no = 3;
+  uint64 fence_epoch = 4;
+  string worker_id = 5;
+  uint64 start_token = 6;
+  string cancel_reason = 7;
+  // Always true on the wire: the worker only sends this frame after exit was
+  // confirmed (or when no process was ever spawned for the accepted attempt).
+  bool exit_confirmed = 8;
+  string detail = 9;
+}
+
+// ---------------------------------------------------------------------------
+// Chunked artifact upload
+// ---------------------------------------------------------------------------
+
+// Worker -> Brain. Declares the exact total size and SHA-256 up front so the
+// receiver can bound memory/disk before accepting any bytes.
+message ArtifactUploadBegin {
+  string upload_id = 1;
+  string job_id = 2;
+  string attempt_id = 3;
+  uint32 attempt_no = 4;
+  uint64 fence_epoch = 5;
+  string worker_id = 6;
+  string artifact_id = 7;
+  uint64 expected_size_bytes = 8;
+  // Lower-case hex SHA-256 of the complete artifact bytes.
+  string expected_sha256_hex = 9;
+  string content_type = 10;
+}
+
+// Worker -> Brain. Chunks must arrive with offset == next_offset, in order.
+message ArtifactUploadChunk {
+  string upload_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+// Worker -> Brain. Finish: only a complete, hash-matching upload is published.
+message ArtifactUploadEnd {
+  string upload_id = 1;
+}
+
+// Brain -> Worker. Acknowledges one accepted contiguous prefix.
+message ArtifactUploadAck {
+  string upload_id = 1;
+  uint64 next_offset = 2;
+  uint64 received_bytes = 3;
+}
+
+// Brain -> Worker. The upload was verified and published as an ArtifactRef.
+message ArtifactUploadComplete {
+  string upload_id = 1;
+  ArtifactRef artifact = 2;
+}
+
+// Brain -> Worker. The upload failed; when upload_aborted is true its
+// temporary data was discarded and the id can no longer be used.
+message ArtifactUploadError {
+  string upload_id = 1;
+  string code = 2;
+  string message = 3;
+  bool upload_aborted = 4;
+}
+
+// Worker -> Brain. Explicit cancellation of an in-flight upload.
+message ArtifactUploadAbort {
+  string upload_id = 1;
+  string reason = 2;
+}
+
+// Brain -> Worker. Temporary data for upload_id was discarded.
+message ArtifactUploadAborted {
+  string upload_id = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Generic error
+// ---------------------------------------------------------------------------
+
+message Error {
+  string code = 1;
+  string message = 2;
+  bool retryable = 3;
+  uint64 fence_epoch = 4;
+  string request_id = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Stream envelopes (one bidirectional outbound stream per worker connection)
+// ---------------------------------------------------------------------------
+
+message WorkerMessage {
+  oneof body {
+    Hello hello = 1;
+    Heartbeat heartbeat = 2;
+    HeartbeatConfigAck heartbeat_config_ack = 3;
+    JobAccepted job_accepted = 4;
+    JobStarted job_started = 5;
+    JobResult job_result = 6;
+    JobFailed job_failed = 7;
+    JobCancelled job_cancelled = 8;
+    ArtifactUploadBegin artifact_upload_begin = 9;
+    ArtifactUploadChunk artifact_upload_chunk = 10;
+    ArtifactUploadEnd artifact_upload_end = 11;
+    ArtifactUploadAbort artifact_upload_abort = 12;
+    Error error = 13;
+  }
+}
+
+message BrainMessage {
+  oneof body {
+    RegisterAck register_ack = 1;
+    HeartbeatAck heartbeat_ack = 2;
+    HeartbeatConfigAckResponse heartbeat_config_ack_response = 3;
+    JobDispatch job_dispatch = 4;
+    JobStart job_start = 5;
+    JobCancel job_cancel = 6;
+    ArtifactUploadAck artifact_upload_ack = 7;
+    ArtifactUploadComplete artifact_upload_complete = 8;
+    ArtifactUploadError artifact_upload_error = 9;
+    ArtifactUploadAborted artifact_upload_aborted = 10;
+    Error error = 11;
+  }
+}
+
+// Wire contract for the next round. This crate generates both stubs but does
+// not implement or start a server/client yet.
+service WorkerV2 {
+  // First contact with a pairing code, or reconnect with a credential.
+  rpc Register(Hello) returns (RegisterAck);
+  // Periodic liveness and configuration delivery (server_time_ms, config).
+  rpc SendHeartbeat(Heartbeat) returns (HeartbeatAck);
+  // Explicit confirmation that the worker applied a config version.
+  rpc ReportHeartbeatConfigAck(HeartbeatConfigAck) returns (HeartbeatConfigAckResponse);
+  // Worker-initiated outbound stream carrying job/artifact frames both ways.
+  rpc Attach(stream WorkerMessage) returns (stream BrainMessage);
+}

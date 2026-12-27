@@ -7,6 +7,7 @@ use crate::thread::{AssistantMetadata, ContentPart, EntryStatus, MessageRole};
 
 pub const RUN_COLUMNS: &str = "id, thread_id, status, trigger_type, prompt_entry_id, base_entry_id, base_seq, lease_owner, lease_expires_at, wait_kind, wait_ref, wait_generation, wait_deadline_at, cancel_requested, terminal_reason, terminal_entry_id, created_at, updated_at, started_at, finished_at";
 pub const EFFECT_COLUMNS: &str = "id, run_id, thread_id, kind, idempotency_key, target_key, payload_hash, status, attempt_no, fence_epoch, result_hash, error_code, created_at, updated_at, dispatched_at, finished_at";
+pub const APPROVAL_COLUMNS: &str = "id, run_id, tool_call_id, tool_name, worker_id, working_dir, payload_hash, policy_version, status, requested_at, expires_at, decided_at, decided_by";
 pub const BUDGET_COLUMNS: &str = "id, run_id, attempt_id, category, pricing_version, reserved_micros, settled_micros, state, created_at, updated_at";
 
 #[derive(Debug, Clone, FromRow)]
@@ -516,6 +517,96 @@ impl BudgetRow {
             state: BudgetState::parse(&self.state)?,
             created_at: self.created_at,
             updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+    Cancelled,
+}
+
+impl ApprovalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, EngineError> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "approved" => Ok(Self::Approved),
+            "denied" => Ok(Self::Denied),
+            "expired" => Ok(Self::Expired),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(EngineError::Integrity(format!(
+                "unknown approval status {other}"
+            ))),
+        }
+    }
+}
+
+/// A decision on one approval request. Approval is bound to the exact tool
+/// call, target Worker, working directory, payload hash and policy version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    pub id: String,
+    pub run_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub worker_id: Option<String>,
+    pub working_dir: Option<String>,
+    pub payload_hash: String,
+    pub policy_version: String,
+    pub status: ApprovalStatus,
+    pub requested_at: i64,
+    pub expires_at: Option<i64>,
+    pub decided_at: Option<i64>,
+    pub decided_by: Option<String>,
+}
+
+#[derive(FromRow)]
+pub struct ApprovalRow {
+    pub id: String,
+    pub run_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub worker_id: Option<String>,
+    pub working_dir: Option<String>,
+    pub payload_hash: String,
+    pub policy_version: String,
+    pub status: String,
+    pub requested_at: i64,
+    pub expires_at: Option<i64>,
+    pub decided_at: Option<i64>,
+    pub decided_by: Option<String>,
+}
+
+impl ApprovalRow {
+    pub fn into_approval(self) -> Result<Approval, EngineError> {
+        Ok(Approval {
+            id: self.id,
+            run_id: self.run_id,
+            tool_call_id: self.tool_call_id,
+            tool_name: self.tool_name,
+            worker_id: self.worker_id,
+            working_dir: self.working_dir,
+            payload_hash: self.payload_hash,
+            policy_version: self.policy_version,
+            status: ApprovalStatus::parse(&self.status)?,
+            requested_at: self.requested_at,
+            expires_at: self.expires_at,
+            decided_at: self.decided_at,
+            decided_by: self.decided_by,
         })
     }
 }

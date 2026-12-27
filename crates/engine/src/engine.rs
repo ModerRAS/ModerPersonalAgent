@@ -1019,6 +1019,15 @@ impl Engine {
                 "run {run_id} has {unresolved} unresolved effect attempt(s)"
             )));
         }
+        // A terminal Run can never leave an approval that a later operator could
+        // mistakenly treat as authorizing a new dispatch.
+        sqlx::query(
+            "UPDATE approvals SET status = 'cancelled', decided_at = ? WHERE run_id = ? AND status = 'pending'",
+        )
+        .bind(now)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
         let changed = sqlx::query(
             "UPDATE runs SET status = ?, terminal_reason = ?, lease_owner = NULL, lease_expires_at = NULL, wait_kind = NULL, wait_ref = NULL, wait_deadline_at = NULL, finished_at = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'running', 'waiting', 'cancelling')"
         )
@@ -1034,6 +1043,220 @@ impl Engine {
         }
         tx.commit().await?;
         self.get_run(run_id).await
+    }
+
+    /// Create or idempotently return the approval bound to one exact tool call.
+    /// Approval is for a future external dispatch only; it does not dispatch a Job.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_approval(
+        &self,
+        run_id: &str,
+        tool_call_id: &str,
+        tool_name: &str,
+        worker_id: Option<&str>,
+        working_dir: Option<&str>,
+        payload_hash: &str,
+        policy_version: &str,
+        expires_at: Option<i64>,
+    ) -> Result<Approval, EngineError> {
+        if tool_call_id.is_empty() || tool_call_id.len() > 256 {
+            return Err(EngineError::Conflict(
+                "invalid tool_call_id for approval".into(),
+            ));
+        }
+        if tool_name.is_empty() || tool_name.len() > 256 {
+            return Err(EngineError::Conflict(
+                "invalid tool name for approval".into(),
+            ));
+        }
+        if payload_hash.len() != 64 || !payload_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(EngineError::Conflict(
+                "approval payload hash must be sha256 hex".into(),
+            ));
+        }
+        if policy_version.is_empty() || policy_version.len() > 128 {
+            return Err(EngineError::Conflict(
+                "invalid approval policy version".into(),
+            ));
+        }
+        let mut tx = self.inner.db.begin().await?;
+        let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?");
+        let run = sqlx::query_as::<_, RunRow>(&sql)
+            .bind(run_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("run {run_id}")))?
+            .into_run()?;
+        if run.status.is_terminal() {
+            return Err(EngineError::Conflict(format!(
+                "run {run_id} is already terminal"
+            )));
+        }
+        if run.cancel_requested {
+            return Err(EngineError::Conflict(format!("run {run_id} is cancelling")));
+        }
+        let existing_sql = format!(
+            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE run_id = ? AND tool_call_id = ?"
+        );
+        if let Some(row) = sqlx::query_as::<_, ApprovalRow>(&existing_sql)
+            .bind(run_id)
+            .bind(tool_call_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            let existing = row.into_approval()?;
+            if existing.tool_name == tool_name
+                && existing.worker_id.as_deref() == worker_id
+                && existing.working_dir.as_deref() == working_dir
+                && existing.payload_hash == payload_hash
+                && existing.policy_version == policy_version
+            {
+                tx.commit().await?;
+                return Ok(existing);
+            }
+            return Err(EngineError::Conflict(format!(
+                "approval for tool call {tool_call_id} already bound to a different action"
+            )));
+        }
+        let id = uuid::Uuid::now_v7().to_string();
+        let now = now_ms();
+        if expires_at.is_some_and(|deadline| deadline <= now) {
+            return Err(EngineError::Conflict(
+                "approval deadline is already in the past".into(),
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO approvals(id, run_id, tool_call_id, tool_name, worker_id, working_dir, payload_hash, policy_version, status, requested_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+        )
+        .bind(&id)
+        .bind(run_id)
+        .bind(tool_call_id)
+        .bind(tool_name)
+        .bind(worker_id)
+        .bind(working_dir)
+        .bind(payload_hash)
+        .bind(policy_version)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_approval(&id).await
+    }
+
+    pub async fn get_approval(&self, approval_id: &str) -> Result<Approval, EngineError> {
+        let sql = format!("SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?");
+        let row = sqlx::query_as::<_, ApprovalRow>(&sql)
+            .bind(approval_id)
+            .fetch_optional(&self.inner.db)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("approval {approval_id}")))?;
+        row.into_approval()
+    }
+
+    pub async fn approvals_for_run(&self, run_id: &str) -> Result<Vec<Approval>, EngineError> {
+        let sql = format!(
+            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE run_id = ? ORDER BY requested_at, id"
+        );
+        let rows = sqlx::query_as::<_, ApprovalRow>(&sql)
+            .bind(run_id)
+            .fetch_all(&self.inner.db)
+            .await?;
+        rows.into_iter().map(ApprovalRow::into_approval).collect()
+    }
+
+    /// Decide a pending approval exactly once. Expiry is checked at the decision
+    /// boundary, so an approval whose deadline elapsed can never authorize a new Job.
+    pub async fn decide_approval(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        decided_by: &str,
+    ) -> Result<Approval, EngineError> {
+        let decided_by = decided_by.trim();
+        if decided_by.is_empty() || decided_by.len() > 128 {
+            return Err(EngineError::Conflict(
+                "approval decider must be 1..=128 bytes".into(),
+            ));
+        }
+        let now = now_ms();
+        let mut tx = self.inner.db.begin().await?;
+        let sql = format!("SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?");
+        let approval = sqlx::query_as::<_, ApprovalRow>(&sql)
+            .bind(approval_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("approval {approval_id}")))?
+            .into_approval()?;
+        let target = if approve {
+            ApprovalStatus::Approved
+        } else {
+            ApprovalStatus::Denied
+        };
+        match approval.status {
+            ApprovalStatus::Approved | ApprovalStatus::Denied if approval.status == target => {
+                tx.commit().await?;
+                return Ok(approval);
+            }
+            ApprovalStatus::Pending => {}
+            other => {
+                return Err(EngineError::Conflict(format!(
+                    "approval {approval_id} is already {other:?}"
+                )));
+            }
+        }
+        if approval.expires_at.is_some_and(|deadline| deadline <= now) {
+            sqlx::query("UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'")
+                .bind(now)
+                .bind(approval_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Err(EngineError::Conflict(format!(
+                "approval {approval_id} has expired"
+            )));
+        }
+        let changed = sqlx::query(
+            "UPDATE approvals SET status = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'",
+        )
+        .bind(target.as_str())
+        .bind(now)
+        .bind(decided_by)
+        .bind(approval_id)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(EngineError::Conflict(format!(
+                "approval {approval_id} was decided concurrently"
+            )));
+        }
+        tx.commit().await?;
+        self.get_approval(approval_id).await
+    }
+
+    /// Expire pending approvals whose deadline passed. Idempotent; callers can
+    /// re-run after restart to wake waiting work through durable state.
+    pub async fn expire_due_approvals(&self, now: i64) -> Result<Vec<Approval>, EngineError> {
+        let mut tx = self.inner.db.begin().await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM approvals WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at, id",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in &ids {
+            sqlx::query("UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'")
+                .bind(now)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        let mut result = Vec::with_capacity(ids.len());
+        for id in ids {
+            result.push(self.get_approval(&id).await?);
+        }
+        Ok(result)
     }
 
     /// Request cancellation. Pending Runs and Runs with no dispatched external
@@ -1065,6 +1288,14 @@ impl Engine {
             return Ok(run);
         }
         let now = now_ms();
+        // Cancellation wins over every still-pending approval for this Run.
+        sqlx::query(
+            "UPDATE approvals SET status = 'cancelled', decided_at = ? WHERE run_id = ? AND status = 'pending'",
+        )
+        .bind(now)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
         let dispatched: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM effect_attempts WHERE run_id = ? AND status = 'dispatched'",
         )

@@ -1,7 +1,7 @@
 # V2 当前状态（权威状态页）
 
 > **更新时间：** 2026-12-27（Asia/Shanghai）  
-> **本轮实测：** workspace `cargo test --offline --workspace --no-fail-fast` **279 passed / 0 failed / 2 ignored**；`cargo fmt --all -- --check` 与 `cargo clippy --offline --workspace --all-targets -- -D warnings` 通过。V1 热修与新的 `personal-agent-engine` 库已在本轮工作树/提交中落地并测试；但 **V2 尚未接入现有 `personal-agent` 主程序、旧 API 或 Web**，不能当作 V2 主链路完成。
+> **本轮实测：** workspace `cargo test --offline --workspace --no-fail-fast` **361 passed / 0 failed / 2 ignored**（43 个测试套件）；`cargo fmt --all -- --check` 与 `cargo clippy --offline --workspace --all-targets -- -D warnings` 通过。V1 热修、独立的 `personal-agent-engine` 与 `personal-agent-worker-v2` 库已落地并测试；但 **V2 尚未接入现有 `personal-agent` 主程序、旧 API 或 Web**，不能当作 V2 主链路完成。
 > **并行进度说明：** 文档统一口径见提交 `af25d66`；V1 热修与 V2 engine 在同轮随后提交。下文的 V1 审计限制记录的是 `HEAD 0846cfb` 基线；已在 V1 热修中解决的项目见“本轮进展”。
 
 本页是“**现在仓库里实际有什么、没有什么**”的权威入口。目标口径只来自 [design.md 的 V2 目标设计章节](../specs/personal-agent/design.md)（`# V2 目标设计` 起）、[DECISIONS.md](DECISIONS.md) 的 ADR-038～054 与 [rust-port-contract.md](../specs/personal-agent/rust-port-contract.md)。若其他文档仍以现行口吻描述 V1（共享网络单 Compose、systemd 仅作备用、内置浏览器工具、SQLite 内联消息与 FTS、已完整实现等），以本页判断现状，以 design §V2 与 ADR 判断目标；那些文字只作 V1 参考。
@@ -9,7 +9,7 @@
 ## 一句话结论
 
 - **V2 尚未完成主链路替换：** 现有能运行的完整程序仍是 **V1**；V1 热修后更安全可靠，但仍已冻结，不继承为 V2 架构。
-- **已落地但未接入主程序：** `personal-agent-pi-ai`（52 tests）、`personal-agent-agent-loop`（45 tests）以及新的 `personal-agent-engine` 库（24 tests，含 V2 干净 schema/JSONL/objects/effect 账本与 RunDriver 对 PI 内核的接线）。`personal-agent`、旧 API、Web 和 Worker 仍未依赖 `engine`；这条接线是下一阶段的主任务。
+- **已落地但未接入主程序：** `personal-agent-pi-ai`（52 tests）、`personal-agent-agent-loop`（45 tests）、`personal-agent-engine`（37 tests，含 V2 干净 schema/JSONL/objects/effect 账本、RunDriver 对 PI 内核的接线、预授权工具回环、审批控制表与每 Thread 串行 Actor），以及 `personal-agent-worker-v2`（69 tests，V2 协议定义和纯内存路由/会话/心跳/分块上传状态机）。`personal-agent`、旧 API、Web 和 V1 Worker 仍未依赖这些 V2 库；主程序接线是下一阶段的主任务。
 - **V1 当前不是 V2：** V1 使用 SQLite 内联消息 + FTS5、同步 runtime、池化 Worker、内置 `local_browser`、共享网络的单 Docker Compose（systemd 为可选备用）。这些不能宣传为 V2 能力或部署目标。
 
 ## V1 现状（可运行，已冻结）
@@ -43,6 +43,9 @@ V1 是当前可运行的实现：单进程模块化单体 Cloud Brain（`persona
 | `personal-agent-pi-ai` | `crates/pi-ai` | **52 个测试**；fmt 与 `clippy --all-targets -- -D warnings` 通过（离线验收） | 未被 `model-gateway`、`agent-runtime`、API 或 Worker 依赖/调用 | 14 个 OpenAI/Anthropic/Google 预设、三种流式协议、环境变量 API key 与脱敏；尚未实现 Responses 等适配器、真实 OAuth/凭据文件/刷新、自动重试，且 `Provider` 终态事件还不能区分“明确未发出”与“发出后结果不明” |
 | `personal-agent-agent-loop` | `crates/agent-loop` | **45 个测试**；fmt 与 Clippy 通过（离线验收） | 未被 V2 运行时或 V1 runtime 依赖/调用 | 纯内存异步内核：注入 `ModelClient` / `ToolExecutor` / `ContextSource` / `EventSink` / `CancelToken`；没有持久化、审批/外部任务挂起恢复或 RunDriver 检查点，`ToolOutcome::Unknown` 直接结束本次内核运行，不能当作完整可靠状态机 |
 
+| `personal-agent-engine` | `crates/engine` | **37 个测试**（lib 7、lifecycle 9、runtime 8、runtime_tools 7、approvals 4、actor 2）；fmt 与 Clippy 通过（离线验收） | 未被主程序、API、Web 或 V1 Worker 依赖/调用 | V2 控制面与驱动内核：schema/JSONL/objects/effect 账本、预算/等待、模型与预授权工具 effect、审批控制表、每 Thread 串行 Actor；边界见下节 |
+| `personal-agent-worker-v2` | `crates/worker-v2` | **69 个测试**（routing 18、worker_session 19、heartbeat 12、artifact_upload 16、proto 2、跨模块集成 2）；fmt 与 Clippy 通过（离线验收） | 只生成 tonic stubs；未被 Brain、V1 Worker 或主程序依赖/调用 | 协议定义 + 纯内存路由/会话/心跳/分块上传状态机，用 fake supervisor；没有真实 gRPC/进程隔离/持久化/artifact 落盘；边界见下节 |
+
 两条验收的完整说明见 [rust-port-contract.md](../specs/personal-agent/rust-port-contract.md)。它们的存在只说明“内核库先行落地”，**不说明 V2 的调度、持久化、Provider 接入或 Worker 已实现**。
 
 ## 2026-12-27 本轮已落地（不等于 V2 主链路完成）
@@ -50,11 +53,14 @@ V1 是当前可运行的实现：单进程模块化单体 Cloud Brain（`persona
 - **文档止血：** 统一 README/状态/部署/协议等文档口径，修正旧 ADR 取代标记、需求总则与需求 14 显式选机；详见提交 `af25d66`。
 - **V1 热修：** `worker_jobs_limit` 默认 1 且数据库领取按 `worker_id` 硬限制同时一个 in-flight；Worker TLS 由 `--brain` 实际主机名校验、非环回强制 https、可走系统信任库；JobCancel 先登记再等待 Worker 停止进程组/根进程并确认后才置 cancelled（新增迁移 0012），离线/取消清理失败收口 unknown；移除无效心跳配置。Windows 真进程树单测、Worker/runtime/e2e 针对性测试通过；Unix 进程组路径需 Linux CI 实跑（本机未验证）。该机制仍使用进程组/taskkill，不是 V2 每 Job cgroup v2/Job Object 隔离。
 - **V2 engine 库（`crates/engine`）：** 新建干净 `0001_v2` schema（agents/threads/runs/log_intents/effect_attempts/agent_deliveries/budget_reservations）；Thread JSONL 追加/fsync、半行与最后坏行修复、中间损坏报错；SHA-256 对象存储；用户消息与 pending Run 的单意图提交及恢复滚动/回滚；每 Thread 锁与单 SQLite 连接；pending FIFO 与启动水位/prompt 身份；effect 幂等准备→派发→唯一终态、Run 终态受未解 effect 约束；等待代次/截止时间；预算预留/结算/未结敞口。
-- **PI RunDriver：** 新增 `ProviderModelClient`（包 pi-ai Provider）与 `RunDriver`（租约领取、固定输入水位、历史到规范消息映射、`MessageEnd` 落 JSONL、模型 effect 先记后发、流缺失终态/协议损坏/已派发无结果 => unknown 不重发、可恢复已提交终态或标记 unknown、取消入口）。当前工具端口为 `NoTools`（文本-only），审批/Worker/委派/工具回环、ActorManager/Mailbox、GC/备份恢复、主程序接线均未实现。
+- **PI RunDriver：** 新增 `ProviderModelClient`（包 pi-ai Provider）与 `RunDriver`（租约领取、固定输入水位、历史到规范消息映射、`MessageEnd` 落 JSONL、模型 effect 先记后发、流缺失终态/协议损坏/已派发无结果 => unknown 不重发、可恢复已提交终态或标记 unknown、取消入口）。`ToolBackend` + `RunDriver::with_tools` 对每个工具调用以 `tool:{run_id}:{turn}:{tool_call_id}` 唯一 effect 先记后发，区分成功/失败/unknown/取消，失败结果可回填给下一轮，unknown 直接收口；7 个回环测试通过。**边界：** 只接受调用方预授权的工具 backend；审批尚未挂起/恢复工具执行，Worker 工具与委派未接，恢复后挂起工具未完成；backend 若不观察取消且永不返回，driver 会等待；取消竞态下 PI 内核可能写入合成的取消结果而账本已记成功。
+- **审批控制表：** `approvals` 持久化 Run/tool_call 绑定的工具名、可选 Worker/工作目录、payload hash、策略版本与有效期；请求、幂等/冲突决策、过期清理、Run 终态/取消时批量取消 pending；4 个测试通过。**边界：** 目前是控制面 API，未接入工具派发的等待—批准—恢复链路，也未实现绑定信息从 Agent 工具调用的自动采集或审批 UI。
+- **Thread Actor 骨架：** `ActorManager` 为每 Thread 懒创建单 mpsc 串行执行器，提交、追加用户消息、读取、取消、审批请求/决策/过期均经该 Thread 校验归属；32 并发提交保持 seq 串行、跨 Thread 越权被拒，2 个测试通过。**边界：** 尚无 idle 卸载、Mailbox 优先级调度，也未由 Actor 自动驱动 RunDriver 或把长模型/工具任务移出 Actor 执行。
+- **Worker V2 协议与纯状态机：** 新增独立 `crates/worker-v2`，定义 Hello/注册、心跳配置确认、两阶段 Job 派发（单调 start token）、结果/失败/取消确认、分块上传和终态；纯内存 `BrainState` 实现显式目标 Worker、单 Worker 单 in-flight FIFO、fence epoch 与两阶段提交；`WorkerSession` + fake supervisor 实现旧帧拒绝、取消仅在终止确认后回 Cancelled、未确认保留清理并阻塞新任务、自然终态优先；心跳 monitor/agent 实现 ACK 前不收紧阈值与丢失 ACK 重发；内存分块存储严格校验偏移/大小/SHA-256。69 个测试通过。**边界：** 仅生成 tonic stubs，没有真实 gRPC server/client/TLS/重连；没有 Linux cgroup v2、Windows Job Object 或真实进程执行，仅 fake supervisor；没有 SQLite/attempt 日志持久化与崩溃恢复；没有真实 artifact 落盘/传输、deadline 计时执行或 JobResult 幂等重传；V1 Worker/协议未改。
 
 ## V2 未开始 / 未完成的模块
 
-以下按 design §6 与 ADR-038～054 归纳。截至本轮，**除两个 PI 内核库与独立 `engine` 库外，V2 没有任何一项主链路模块接入现有程序**：
+以下按 design §6 与 ADR-038～054 归纳。截至本轮，**V2 的代码都在独立内核/engine/worker-v2 库中，没有任何一项主链路模块接入现有程序**：
 
 
 | 模块 | 目标（摘要） | 依据 |

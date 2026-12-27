@@ -1,0 +1,19 @@
+[package]
+name = "personal-agent-worker-v2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Personal Agent V2 worker protocol: pure routing, worker session, heartbeat and artifact state machines (no process isolation or gRPC wiring yet)"
+
+[dependencies]
+hex.workspace = true
+prost.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+
+[build-dependencies]
+tonic-build.workspace = true

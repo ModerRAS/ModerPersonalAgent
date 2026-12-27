@@ -118,6 +118,25 @@ CREATE TABLE agent_deliveries (
     UNIQUE(sender_agent_id, idempotency_key)
 );
 
+CREATE TABLE approvals (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    tool_call_id TEXT NOT NULL CHECK (length(tool_call_id) BETWEEN 1 AND 256),
+    tool_name TEXT NOT NULL CHECK (length(tool_name) BETWEEN 1 AND 256),
+    worker_id TEXT,
+    working_dir TEXT,
+    payload_hash TEXT NOT NULL CHECK (length(payload_hash) = 64),
+    policy_version TEXT NOT NULL CHECK (length(policy_version) BETWEEN 1 AND 128),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'cancelled')),
+    requested_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    decided_at INTEGER,
+    decided_by TEXT CHECK (decided_by IS NULL OR length(decided_by) <= 128),
+    UNIQUE(run_id, tool_call_id)
+);
+CREATE INDEX approvals_pending_deadline_idx ON approvals(expires_at) WHERE status = 'pending';
+CREATE INDEX approvals_run_idx ON approvals(run_id, requested_at);
+
 CREATE TABLE budget_reservations (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(id),

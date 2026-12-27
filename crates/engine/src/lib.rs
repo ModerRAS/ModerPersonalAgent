@@ -5,13 +5,18 @@
 //! log intents and exactly-once effect attempts. It has no dependency on the
 //! frozen V1 database or agent runtime.
 
+pub mod actor;
 pub mod engine;
 pub mod error;
 pub mod model;
 pub mod objects;
 pub mod runtime;
 pub mod thread;
+pub mod tools;
 
+pub use tools::{ToolBackend, ToolExecutionResult};
+
+pub use actor::{ActorManager, ThreadActor};
 pub use engine::{payload_hash, sha256_json, Engine, EngineOptions};
 pub use error::EngineError;
 pub use model::*;

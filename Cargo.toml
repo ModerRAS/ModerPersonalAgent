@@ -9,6 +9,7 @@ members = [
     "crates/api",
     "crates/app",
     "crates/worker",
+    "crates/worker-v2",
     "crates/pi-ai",
     "crates/agent-loop",
     "crates/engine",
@@ -49,6 +50,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 tempfile = "3"
 thiserror = "1"
 tonic = "0.12"
+tonic-build = "0.12"
 prost = "0.13"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"

@@ -1425,6 +1425,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "personal-agent-worker-v2"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "prost",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+]
+
+[[package]]
 name = "petgraph"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

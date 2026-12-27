@@ -7,9 +7,11 @@
 //! never retried: its effect and Run become `unknown`.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use personal_agent_agent_loop::{
     AgentEvent, AgentLoop, CancelToken, ContextError, ContextInput, ContextSource, EventSink,
     LoopError, ModelClient, ModelContext, ModelError, ModelIdentity, ModelRequest, ToolExecutor,
@@ -17,14 +19,15 @@ use personal_agent_agent_loop::{
 };
 use personal_agent_pi_ai::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, CancelSignal,
-    CompletionRequest, ContentBlock, ErrorReason, Message, Provider, StopReason, ToolResultMessage,
-    UserMessage,
+    CompletionRequest, ContentBlock, ErrorReason, Message, Provider, StopReason, ToolDefinition,
+    ToolResultMessage, UserMessage,
 };
 
 use crate::engine::{sha256_json, Engine};
 use crate::error::EngineError;
 use crate::model::{EffectKind, EffectOutcome, EffectStatus, MessageDraft, Run, RunStatus};
 use crate::thread::{AssistantMetadata, ContentPart, EntryStatus, MessageEntry, MessageRole};
+use crate::tools::{ToolBackend, ToolExecutionResult};
 
 const DEFAULT_LEASE_MS: i64 = 30_000;
 
@@ -144,6 +147,276 @@ struct RecordedCall {
     error_code: Option<String>,
 }
 
+/// Tracks every tool task spawned for one Run so final effect review waits for
+/// durable settlement even when loop cancellation dropped the awaiting future.
+#[derive(Debug, Default)]
+struct ToolTaskTracker {
+    handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl ToolTaskTracker {
+    fn push(&self, handle: tokio::task::JoinHandle<()>) {
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
+    }
+
+    async fn wait(&self) {
+        let handles: Vec<_> =
+            std::mem::take(&mut *self.handles.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Every-Run tool gateway. It turns one loop tool call into a durable Tool
+/// effect before invoking the injected backend, and converts the backend result
+/// back into both an effect outcome and a loop-facing outcome. The backend is
+/// never called unless this attempt prepared the effect as `Prepared` and then
+/// marked it `Dispatched`; a pre-existing effect of any other status is refused
+/// instead of replayed.
+pub(crate) struct GatewayToolExecutor {
+    engine: Engine,
+    run: Run,
+    backend: Arc<dyn ToolBackend>,
+    tracker: Arc<ToolTaskTracker>,
+}
+
+impl GatewayToolExecutor {
+    fn new(
+        engine: Engine,
+        run: Run,
+        backend: Arc<dyn ToolBackend>,
+        tracker: Arc<ToolTaskTracker>,
+    ) -> Self {
+        Self {
+            engine,
+            run,
+            backend,
+            tracker,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for GatewayToolExecutor {
+    async fn definitions(
+        &self,
+        _cancel: &CancelToken,
+    ) -> Result<Vec<ToolDefinition>, ToolPortError> {
+        // A failing or panicking definitions port fails turn setup before any
+        // tool is dispatched; it can never cause a tool call to be replayed.
+        match AssertUnwindSafe(self.backend.definitions(&self.run))
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(definitions)) => Ok(definitions),
+            Ok(Err(message)) => Err(ToolPortError { message }),
+            Err(_) => Err(ToolPortError {
+                message: format!("tool definitions panicked for run {}", self.run.id),
+            }),
+        }
+    }
+
+    async fn execute(
+        &self,
+        call: ToolInvocation,
+        _progress: ToolProgressSink,
+        cancel: CancelToken,
+    ) -> ToolOutcome {
+        let tool_name = call.tool_name.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let engine = self.engine.clone();
+        let run_id = self.run.id.clone();
+        let backend = Arc::clone(&self.backend);
+        // The loop's cancellation select drops this future when cancellation
+        // races an in-flight call. The invocation and its durable settlement
+        // therefore run in a task tracked by the driver: a backend that still
+        // returns an outcome (for example Success after cancel was requested)
+        // has that real outcome recorded as the effect, and the driver waits
+        // for the settlement before it reviews effects and finalizes the Run.
+        let task = tokio::spawn(async move {
+            let outcome = execute_and_settle_tool(&engine, &run_id, backend, call, cancel).await;
+            let _ = sender.send(outcome);
+        });
+        self.tracker.push(task);
+        match receiver.await {
+            Ok(outcome) => outcome,
+            Err(_) => ToolOutcome::Unknown {
+                message: format!(
+                    "tool '{tool_name}' execution task ended without reporting an outcome"
+                ),
+                details: None,
+            },
+        }
+    }
+}
+
+/// Prepare, dispatch, execute once, settle, and map one tool invocation. Runs in
+/// its own task (see [`GatewayToolExecutor::execute`]) so loop cancellation
+/// cannot drop the effect settlement between dispatch and finish.
+async fn execute_and_settle_tool(
+    engine: &Engine,
+    run_id: &str,
+    backend: Arc<dyn ToolBackend>,
+    call: ToolInvocation,
+    cancel: CancelToken,
+) -> ToolOutcome {
+    // The turn and call id keep calls distinct across turns of one Run and
+    // across multiple calls in one assistant message. The Run id scopes
+    // idempotency to this Run even when providers reuse call ids.
+    let key = format!("tool:{run_id}:{}:{}", call.turn, call.tool_call_id);
+    let payload_hash = match sha256_json(&call) {
+        Ok(hash) => hash,
+        Err(error) => {
+            return ToolOutcome::Unknown {
+                message: format!(
+                    "tool '{}' was not executed: could not hash its invocation: {error}",
+                    call.tool_name
+                ),
+                details: None,
+            }
+        }
+    };
+    let effect = match engine
+        .prepare_effect(
+            run_id,
+            EffectKind::Tool,
+            &key,
+            Some(&call.tool_name),
+            &payload_hash,
+        )
+        .await
+    {
+        Ok(effect) => effect,
+        Err(error) => {
+            let message = format!(
+                "tool '{}' was not executed: could not record its effect: {error}",
+                call.tool_name
+            );
+            // Cancellation may have been requested durably before the token
+            // was signalled (or by another control-plane caller); do not turn
+            // that refusal into an Unknown run outcome.
+            let cancel_requested = cancel.is_cancelled()
+                || engine
+                    .get_run(run_id)
+                    .await
+                    .map(|run| run.cancel_requested)
+                    .unwrap_or(false);
+            return if cancel_requested {
+                ToolOutcome::Cancelled {
+                    message,
+                    details: None,
+                }
+            } else {
+                ToolOutcome::Unknown {
+                    message,
+                    details: None,
+                }
+            };
+        }
+    };
+    if effect.status != EffectStatus::Prepared {
+        // Any previous attempt (dispatched, succeeded, failed, unknown or
+        // cancelled) is authoritative. Reject the replay without touching
+        // the existing effect and without calling the backend.
+        return ToolOutcome::Unknown {
+            message: format!(
+                "tool '{}' ({key}) already exists as {:?}; refusing to replay it",
+                call.tool_name, effect.status
+            ),
+            details: None,
+        };
+    }
+    if let Err(error) = engine.mark_effect_dispatched(&effect.id, 0).await {
+        // The dispatch boundary was not crossed: settle the prepared effect
+        // as cancelled and never call the backend.
+        let _ = engine
+            .finish_effect(
+                &effect.id,
+                EffectOutcome::Cancelled,
+                None,
+                Some("dispatch_refused"),
+            )
+            .await;
+        return ToolOutcome::Cancelled {
+            message: format!("tool '{}' was not dispatched: {error}", call.tool_name),
+            details: None,
+        };
+    }
+    // Only after the effect is durably dispatched: at most one backend call.
+    let executed = AssertUnwindSafe(backend.execute(&call, &cancel))
+        .catch_unwind()
+        .await;
+    let result = match executed {
+        Ok(result) => result,
+        Err(_) => ToolExecutionResult::Unknown {
+            message: format!(
+                "tool '{}' panicked after dispatch; its outcome is unknown",
+                call.tool_name
+            ),
+            details: None,
+        },
+    };
+    // The backend's return value is authoritative for the effect even if
+    // cancellation arrived meanwhile: a Success that raced cancel is still
+    // recorded as Succeeded; the loop itself settles the Run as Cancelled.
+    let (effect_outcome, result_hash, error_code, outcome) = match result {
+        ToolExecutionResult::Success { content, details } => {
+            let hash = sha256_json(&serde_json::json!({
+                "content": &content,
+                "details": &details,
+            }))
+            .ok();
+            (
+                EffectOutcome::Succeeded,
+                hash,
+                None,
+                ToolOutcome::Success { content, details },
+            )
+        }
+        ToolExecutionResult::Failed { message, details } => (
+            EffectOutcome::Failed,
+            None,
+            Some("tool_failed"),
+            ToolOutcome::Failed { message, details },
+        ),
+        ToolExecutionResult::Unknown { message, details } => (
+            EffectOutcome::Unknown,
+            None,
+            Some("tool_outcome_unknown"),
+            ToolOutcome::Unknown { message, details },
+        ),
+        ToolExecutionResult::Cancelled { message, details } => (
+            EffectOutcome::Cancelled,
+            None,
+            Some("tool_cancelled"),
+            ToolOutcome::Cancelled { message, details },
+        ),
+    };
+    if let Err(error) = engine
+        .finish_effect(
+            &effect.id,
+            effect_outcome,
+            result_hash.as_deref(),
+            error_code,
+        )
+        .await
+    {
+        // The call was executed but its outcome could not be durably
+        // settled; the driver's review settles the effect conservatively.
+        return ToolOutcome::Unknown {
+            message: format!(
+                "tool '{}' finished as {:?} but its effect could not be recorded: {error}",
+                call.tool_name, effect_outcome
+            ),
+            details: None,
+        };
+    }
+    outcome
+}
 #[derive(Debug, Default)]
 struct Tracker {
     next_call: std::sync::atomic::AtomicU32,
@@ -416,6 +689,7 @@ pub struct DriveOutcome {
 pub struct RunDriver {
     engine: Engine,
     model: Arc<dyn ModelClient>,
+    tools: Arc<dyn ToolBackend>,
     system_prompt: Option<String>,
     lease_owner: String,
     lease_ms: i64,
@@ -432,11 +706,19 @@ impl RunDriver {
         Self {
             engine,
             model,
+            tools: Arc::new(NoTools),
             system_prompt: system_prompt.map(Into::into),
             lease_owner: lease_owner.into(),
             lease_ms: DEFAULT_LEASE_MS,
             cancels: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Attach the pre-authorized tool backend used by every Run this driver
+    /// claims. Without it the driver remains text-only (`NoTools`).
+    pub fn with_tools(mut self, tools: Arc<dyn ToolBackend>) -> Self {
+        self.tools = tools;
+        self
     }
 
     pub fn with_lease_ms(mut self, lease_ms: i64) -> Self {
@@ -518,11 +800,23 @@ impl RunDriver {
             current_turn: Arc::new(Mutex::new(0)),
             error: Arc::clone(&sink_error),
         };
-        let agent_loop = AgentLoop::new(tracked_model, Arc::new(NoTools), Arc::new(sink))
-            .with_context(Arc::new(StaticContext {
+        let tool_tasks = Arc::new(ToolTaskTracker::default());
+        let tools: Arc<dyn ToolExecutor> = Arc::new(GatewayToolExecutor::new(
+            self.engine.clone(),
+            run.clone(),
+            Arc::clone(&self.tools),
+            Arc::clone(&tool_tasks),
+        ));
+        let agent_loop = AgentLoop::new(tracked_model, tools, Arc::new(sink)).with_context(
+            Arc::new(StaticContext {
                 system_prompt: self.system_prompt.clone(),
-            }));
+            }),
+        );
         let loop_result = agent_loop.continue_run(&history, cancel).await;
+        // Loop cancellation drops in-flight tool futures. Every dispatched
+        // tool settlement task must finish before effects are reviewed so a
+        // real Succeeded/Failed/Unknown/Cancelled result is recorded first.
+        tool_tasks.wait().await;
         let model_calls = tracker.calls().len();
         let loop_status = Some(format!("{:?}", loop_result.status));
         let loop_error = loop_result.error.as_ref().map(|e| e.to_string());
