@@ -203,6 +203,7 @@ impl AgentRuntime {
     }
 
     pub async fn accept_worker_hello(&self, hello: WorkerHello) -> Result<WorkerSession, AppError> {
+        let _lifecycle = self.worker_lifecycle.lock().await;
         if hello.name.trim().is_empty()
             || hello.platform.trim().is_empty()
             || hello.version.trim().is_empty()
@@ -330,16 +331,24 @@ impl AgentRuntime {
     }
 
     pub async fn worker_heartbeat(&self, worker_id: Uuid) -> Result<(), AppError> {
+        let _lifecycle = self.worker_lifecycle.lock().await;
         let worker = get_worker(&self.db, worker_id).await?;
         if worker.status != "online" {
             return Err(AppError::Permission {
                 message: "Worker 不在线".into(),
             });
         }
-        touch_worker(&self.db, worker_id, self.now_ms()).await
+        if touch_worker(&self.db, worker_id, self.now_ms()).await? {
+            Ok(())
+        } else {
+            Err(AppError::Permission {
+                message: "Worker 不在线".into(),
+            })
+        }
     }
 
     pub async fn claim_worker_jobs(&self, worker_id: Uuid) -> Result<Vec<WorkerJobView>, AppError> {
+        let _lifecycle = self.worker_lifecycle.lock().await;
         let worker = get_worker(&self.db, worker_id).await?;
         if worker.status != "online" {
             return Ok(Vec::new());
@@ -513,7 +522,16 @@ impl AgentRuntime {
     }
 
     pub async fn worker_disconnected(&self, worker_id: Uuid) -> Result<(), AppError> {
+        let _lifecycle = self.worker_lifecycle.lock().await;
         let now = self.now_ms();
+        self.worker_disconnected_locked(worker_id, now).await
+    }
+
+    /// Apply one offline/requeue decision while the caller holds
+    /// worker_lifecycle. Heartbeat, disconnect and stale reconciliation share
+    /// this mutex, so a late heartbeat can never overwrite an offline decision
+    /// made from an older last_seen_at observation.
+    async fn worker_disconnected_locked(&self, worker_id: Uuid, now: i64) -> Result<(), AppError> {
         let unknown = unknown_started_jobs(&self.db, worker_id, now).await?;
         // 已登记取消但断线前尚未收到 JobStarted 的任务同样无法确认进程是否已启动；
         // unknown_started_jobs 会将其收口为 unknown 并清除取消请求，不会退回队列重派。
@@ -530,9 +548,19 @@ impl AgentRuntime {
         let now = self.now_ms();
         let deadline = now.saturating_sub(self.config.worker_offline_timeout_ms);
         let stale = list_stale_online_workers(&self.db, deadline).await?;
-        let count = stale.len();
+        let mut count = 0;
         for worker in stale {
-            self.worker_disconnected(worker.id).await?;
+            let _lifecycle = self.worker_lifecycle.lock().await;
+            let current = get_worker(&self.db, worker.id).await?;
+            let now = self.now_ms();
+            let deadline = now.saturating_sub(self.config.worker_offline_timeout_ms);
+            if current.status != "online"
+                || current.last_seen_at.is_some_and(|seen| seen >= deadline)
+            {
+                continue;
+            }
+            self.worker_disconnected_locked(worker.id, now).await?;
+            count += 1;
         }
         // 连接循环如果丢掉了一次通知，下一秒还能把仍在队列里的任务派出去。
         self.job_notify.notify_waiters();

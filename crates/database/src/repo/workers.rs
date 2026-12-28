@@ -349,17 +349,17 @@ pub async fn mark_worker_online(
     .map_err(AppError::from)
 }
 
-pub async fn touch_worker(db: &Database, id: Uuid, now_ms: i64) -> Result<(), AppError> {
+pub async fn touch_worker(db: &Database, id: Uuid, now_ms: i64) -> Result<bool, AppError> {
     db.write(move |mut conn| async move {
         let result = async {
-            sqlx::query(
+            let result = sqlx::query(
                 "UPDATE workers SET last_seen_at = ?1, updated_at = ?1 WHERE id = ?2 AND status = 'online'",
             )
             .bind(now_ms)
             .bind(id.to_string())
             .execute(&mut conn)
             .await?;
-            Ok(())
+            Ok(result.rows_affected() == 1)
         }
         .await;
         (conn, result)

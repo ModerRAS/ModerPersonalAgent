@@ -153,6 +153,7 @@ pub struct AgentRuntime {
     tools: ToolGateway,
     job_notify: Arc<tokio::sync::Notify>,
     task_cancellations: tasks::TaskCancellationRegistry,
+    worker_lifecycle: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AgentRuntime {
@@ -181,6 +182,7 @@ impl AgentRuntime {
             tools,
             job_notify,
             task_cancellations,
+            worker_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 

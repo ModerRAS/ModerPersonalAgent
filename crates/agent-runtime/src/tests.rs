@@ -3139,6 +3139,92 @@ async fn stale_worker_heartbeat_marks_the_worker_offline() {
         get_worker(&db, session.worker_id).await.unwrap().status,
         "offline"
     );
+    let rejected = engine
+        .worker_heartbeat(session.worker_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rejected, AppError::Permission { .. }),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        get_worker(&db, session.worker_id).await.unwrap().status,
+        "offline"
+    );
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn stale_reconcile_waits_for_lifecycle_lock_and_rechecks_heartbeat() {
+    let (db, path) = setup().await;
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        RuntimeConfig {
+            worker_offline_timeout_ms: 1_000,
+            ..config()
+        },
+    );
+    let pairing = engine.create_worker_pairing("desk-race").await.unwrap();
+    let session = engine
+        .accept_worker_hello(worker_hello(&pairing.code, "", ""))
+        .await
+        .unwrap();
+    let worker_id = session.worker_id;
+    let stale_db = db.clone();
+    stale_db
+        .write(move |mut conn| async move {
+            let result = sqlx::query("UPDATE workers SET last_seen_at = 1 WHERE id = ?1")
+                .bind(worker_id.to_string())
+                .execute(&mut conn)
+                .await
+                .map(|_| ())
+                .map_err(personal_agent_database::DbError::from);
+            (conn, result)
+        })
+        .await
+        .unwrap();
+
+    // Hold the same lifecycle mutex used by heartbeat/disconnect while a stale
+    // list read has been taken and reconciliation is waiting to commit offline.
+    let guard = engine.worker_lifecycle.lock().await;
+    let reconciler = engine.clone();
+    let task = tokio::spawn(async move { reconciler.reconcile_workers().await });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert!(
+        !task.is_finished(),
+        "reconcile must wait for lifecycle lock"
+    );
+    let fresh_seen = personal_agent_common::now_ms();
+    let fresh_db = db.clone();
+    fresh_db
+        .write(move |mut conn| async move {
+            let result = sqlx::query("UPDATE workers SET last_seen_at = ?1 WHERE id = ?2")
+                .bind(fresh_seen)
+                .bind(worker_id.to_string())
+                .execute(&mut conn)
+                .await
+                .map(|_| ())
+                .map_err(personal_agent_database::DbError::from);
+            (conn, result)
+        })
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(task.await.unwrap().unwrap(), 0);
+    let current = get_worker(&db, worker_id).await.unwrap();
+    assert_eq!(current.status, "online");
+    assert_eq!(current.last_seen_at, Some(fresh_seen));
+
+    // Disconnect and a late heartbeat are serialized: the late heartbeat cannot
+    // write last_seen_at over the committed offline row.
+    engine.worker_disconnected(worker_id).await.unwrap();
+    let late = engine.worker_heartbeat(worker_id).await.unwrap_err();
+    assert!(matches!(late, AppError::Permission { .. }), "{late:?}");
+    let current = get_worker(&db, worker_id).await.unwrap();
+    assert_eq!(current.status, "offline");
+    assert_eq!(current.last_seen_at, Some(fresh_seen));
     shutdown(db, path).await;
 }
 
