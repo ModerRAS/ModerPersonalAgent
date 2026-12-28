@@ -16,7 +16,7 @@ use axum::async_trait;
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::handler::Handler;
 use axum::http::request::Parts;
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Extension;
@@ -31,9 +31,9 @@ use crate::auth;
 use crate::dto::{
     AgentDto, ApprovalDto, ApprovalListDto, BudgetOutstandingDto, BudgetReservationDto,
     CreateAgentRequest, CreateThreadRequest, DecideApprovalRequest, HealthDto, ListApprovalsQuery,
-    ListMessagesQuery, ListRunsQuery, ListThreadsQuery, MessageListDto, RunDto, RunListDto,
-    SettleBudgetRequest, SubmitMessageRequest, SubmitMessageResponse, ThreadDto, ThreadListDto,
-    WorkerToolEffectDto, WorkerToolEffectQuery, WorkerToolEffectResponse,
+    ListMessagesQuery, ListRunsQuery, ListThreadsQuery, MessageListDto, ReserveBudgetRequest,
+    RunDto, RunListDto, SettleBudgetRequest, SubmitMessageRequest, SubmitMessageResponse,
+    ThreadDto, ThreadListDto, WorkerToolEffectDto, WorkerToolEffectQuery, WorkerToolEffectResponse,
 };
 use crate::error::ApiError;
 use crate::events::{stream_thread_events, SseConfig};
@@ -123,6 +123,35 @@ fn required_field(value: &str, field: &str) -> Result<String, ApiError> {
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+fn idempotency_key_header(headers: &HeaderMap) -> Result<&str, ApiError> {
+    let mut values = headers.get_all("idempotency-key").iter();
+    let Some(value) = values.next() else {
+        return Err(ApiError::bad_request(
+            "invalid_idempotency_key",
+            "missing Idempotency-Key header",
+        ));
+    };
+    if values.next().is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_idempotency_key",
+            "exactly one Idempotency-Key header is required",
+        ));
+    }
+    let key = value.to_str().map_err(|_| {
+        ApiError::bad_request(
+            "invalid_idempotency_key",
+            "Idempotency-Key must be visible ASCII",
+        )
+    })?;
+    if key.is_empty() || key.len() > 256 {
+        return Err(ApiError::bad_request(
+            "invalid_idempotency_key",
+            "Idempotency-Key must be between 1 and 256 bytes",
+        ));
+    }
+    Ok(key)
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +295,7 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         .route("/approvals/:id", get(get_approval))
         .route("/approvals/:id/decide", post(decide_approval))
         .route("/budgets/outstanding", get(get_budget_outstanding))
+        .route("/budgets/reservations", post(create_budget_reservation))
         .route(
             "/budgets/reservations/:id/settle",
             post(settle_budget_reservation),
@@ -337,6 +367,40 @@ async fn get_budget_outstanding(
 ) -> Result<Json<BudgetOutstandingDto>, ApiError> {
     let (reserved_micros, settled_micros) = service.engine().budget_outstanding().await?;
     Ok(Json((reserved_micros, settled_micros).into()))
+}
+
+/// POST /v2/budgets/reservations with Idempotency-Key header and
+/// {run_id, attempt_id?, pricing_version, reserved_micros, budget_limit_micros}
+/// -> 201 BudgetReservationDto for a newly admitted hold, or 200 with the
+/// original reservation in its current state for an identical retry.
+///
+/// The Engine performs replay-or-conflict before checking the mutable Run,
+/// cap or limit, so a retry never locks extra budget or revives a terminal Run.
+/// Missing, duplicate, non-visible-ASCII, empty or overlong keys are 400
+/// invalid_idempotency_key and never reach the Engine.
+async fn create_budget_reservation(
+    State(service): State<V2Service>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<ReserveBudgetRequest>,
+) -> Result<(StatusCode, Json<BudgetReservationDto>), ApiError> {
+    let idempotency_key = idempotency_key_header(&headers)?;
+    let (reservation, created) = service
+        .engine()
+        .reserve_budget_idempotent(
+            idempotency_key,
+            &request.run_id,
+            request.attempt_id.as_deref(),
+            &request.pricing_version,
+            request.reserved_micros,
+            request.budget_limit_micros,
+        )
+        .await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(reservation.into())))
 }
 
 /// `POST /v2/budgets/reservations/{id}/settle` `{actual_micros}` -> `200 BudgetReservationDto`.

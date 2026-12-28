@@ -1651,7 +1651,101 @@ impl Engine {
         reserved_micros: i64,
         budget_limit_micros: i64,
     ) -> Result<BudgetReservation, EngineError> {
+        let id = uuid::Uuid::now_v7().to_string();
+        Ok(self
+            .reserve_budget_with_id(
+                &id,
+                None,
+                run_id,
+                attempt_id,
+                pricing_version,
+                reserved_micros,
+                budget_limit_micros,
+            )
+            .await?
+            .0)
+    }
+
+    /// Idempotently reserve budget against the global cap using a stable
+    /// caller-supplied key. Repeating the same key and reservation identity
+    /// returns the original durable reservation in its current state without
+    /// rechecking the cap or changing timestamps; the bool is true when this
+    /// call created it and false when it replayed an existing reservation.
+    /// Reusing a key with a different run, attempt, pricing version or reserved
+    /// amount is a conflict. budget_limit_micros is checked only on creation:
+    /// it is not stored and therefore not part of replay identity. A rejected
+    /// creation leaves no row, so retrying its key is a fresh attempt.
+    pub async fn reserve_budget_idempotent(
+        &self,
+        idempotency_key: &str,
+        run_id: &str,
+        attempt_id: Option<&str>,
+        pricing_version: &str,
+        reserved_micros: i64,
+        budget_limit_micros: i64,
+    ) -> Result<(BudgetReservation, bool), EngineError> {
+        if idempotency_key.is_empty() || idempotency_key.len() > 256 {
+            return Err(EngineError::Conflict(
+                "budget idempotency key must be between 1 and 256 bytes".into(),
+            ));
+        }
+        // Namespace and domain-separate the caller key so it cannot collide
+        // with uuid reservation ids or with another idempotency namespace.
+        let digest = sha256_hex(
+            format!("personal-agent/budget-reservation/v1\0{idempotency_key}").as_bytes(),
+        );
+        let id = format!("budget-idem-v1:{digest}");
+        self.reserve_budget_with_id(
+            &id,
+            Some(idempotency_key),
+            run_id,
+            attempt_id,
+            pricing_version,
+            reserved_micros,
+            budget_limit_micros,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_budget_with_id(
+        &self,
+        id: &str,
+        idempotency_key: Option<&str>,
+        run_id: &str,
+        attempt_id: Option<&str>,
+        pricing_version: &str,
+        reserved_micros: i64,
+        budget_limit_micros: i64,
+    ) -> Result<(BudgetReservation, bool), EngineError> {
         let _write = self.begin_write().await;
+        let mut tx = self.inner.db.begin().await?;
+        // Replay must happen before mutable-run/cap checks and must not write:
+        // a reservation that succeeded may now be settled, released, or have
+        // its Run terminal while the same idempotent retry still needs its
+        // original answer. The write gate serializes racing first attempts.
+        if let Some(key) = idempotency_key {
+            let sql = format!("SELECT {BUDGET_COLUMNS} FROM budget_reservations WHERE id = ?");
+            if let Some(existing) = sqlx::query_as::<_, BudgetRow>(&sql)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+            {
+                let current = existing.into_reservation()?;
+                if current.run_id != run_id
+                    || current.attempt_id.as_deref() != attempt_id
+                    || current.pricing_version != pricing_version
+                    || current.reserved_micros != reserved_micros
+                    || current.category != "model"
+                {
+                    return Err(EngineError::Conflict(format!(
+                        "budget idempotency key {key} reused with a different reservation request"
+                    )));
+                }
+                tx.commit().await?;
+                return Ok((current, false));
+            }
+        }
         if reserved_micros < 0 || budget_limit_micros < 0 {
             return Err(EngineError::Conflict(
                 "budget amounts must be non-negative".into(),
@@ -1660,7 +1754,6 @@ impl Engine {
         if pricing_version.is_empty() || pricing_version.len() > 128 {
             return Err(EngineError::Conflict("invalid pricing version".into()));
         }
-        let mut tx = self.inner.db.begin().await?;
         let sql = format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?");
         let run = sqlx::query_as::<_, RunRow>(&sql)
             .bind(run_id)
@@ -1695,12 +1788,11 @@ impl Engine {
                 "budget exceeded: committed/reserved {committed} + requested {reserved_micros} > limit {budget_limit_micros}"
             )));
         }
-        let id = uuid::Uuid::now_v7().to_string();
         let now = now_ms();
         sqlx::query(
             "INSERT INTO budget_reservations(id, run_id, attempt_id, category, pricing_version, reserved_micros, state, created_at, updated_at) VALUES (?, ?, ?, 'model', ?, ?, 'reserved', ?, ?)",
         )
-        .bind(&id)
+        .bind(id)
         .bind(run_id)
         .bind(attempt_id)
         .bind(pricing_version)
@@ -1710,7 +1802,7 @@ impl Engine {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.get_budget_reservation(&id).await
+        Ok((self.get_budget_reservation(id).await?, true))
     }
 
     pub async fn get_budget_reservation(&self, id: &str) -> Result<BudgetReservation, EngineError> {

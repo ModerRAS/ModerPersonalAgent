@@ -46,6 +46,19 @@ pub struct SettleBudgetRequest {
     pub actual_micros: i64,
 }
 
+/// Request body for POST /v2/budgets/reservations. The caller must also send
+/// a non-empty Idempotency-Key header of at most 256 bytes. budget_limit_micros
+/// is checked only when the reservation is first admitted; it is not stored.
+#[derive(Debug, Deserialize)]
+pub struct ReserveBudgetRequest {
+    pub run_id: String,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    pub pricing_version: String,
+    pub reserved_micros: i64,
+    pub budget_limit_micros: i64,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListThreadsQuery {
     #[serde(default)]
@@ -587,6 +600,51 @@ mod tests {
                 serde_json::to_value(view).unwrap(),
                 serde_json::json!({"status": "settled", "job_id": "engine-worker-c", "outcome": expected})
             );
+        }
+    }
+
+    #[test]
+    fn reserve_budget_request_requires_admission_inputs_and_optional_attempt() {
+        let request: ReserveBudgetRequest = serde_json::from_value(serde_json::json!({
+            "run_id": "run-a",
+            "attempt_id": "attempt-a",
+            "pricing_version": "catalog-v1",
+            "reserved_micros": 60,
+            "budget_limit_micros": 100
+        }))
+        .unwrap();
+        assert_eq!(request.run_id, "run-a");
+        assert_eq!(request.attempt_id.as_deref(), Some("attempt-a"));
+        assert_eq!(request.pricing_version, "catalog-v1");
+        assert_eq!(request.reserved_micros, 60);
+        assert_eq!(request.budget_limit_micros, 100);
+
+        for optional in [
+            serde_json::json!({}),
+            serde_json::json!({"attempt_id": null}),
+        ] {
+            let mut body = serde_json::json!({
+                "run_id": "run-b",
+                "pricing_version": "catalog-v1",
+                "reserved_micros": 0,
+                "budget_limit_micros": 0
+            });
+            for (key, value) in optional.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            let request: ReserveBudgetRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(request.attempt_id, None);
+            assert_eq!(request.reserved_micros, 0);
+            assert_eq!(request.budget_limit_micros, 0);
+        }
+
+        for invalid in [
+            serde_json::json!({"run_id": "r", "pricing_version": "p", "reserved_micros": 1}),
+            serde_json::json!({"pricing_version": "p", "reserved_micros": 1, "budget_limit_micros": 2}),
+            serde_json::json!({"run_id": "r", "pricing_version": "p", "reserved_micros": 1.5, "budget_limit_micros": 2}),
+            serde_json::json!({"run_id": "r", "pricing_version": "p", "reserved_micros": "1", "budget_limit_micros": 2}),
+        ] {
+            assert!(serde_json::from_value::<ReserveBudgetRequest>(invalid).is_err());
         }
     }
 }

@@ -4201,3 +4201,226 @@ async fn sse_unauthorized_stays_json_401_while_authorized_stream_receives_deltas
     drop(tx);
     server.stop().await;
 }
+
+async fn send_reserve_budget(
+    app: &Router,
+    body: &Value,
+    keys: &[&str],
+    token: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/v2/budgets/reservations");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    for key in keys {
+        builder = builder.header("idempotency-key", *key);
+    }
+    let request = builder
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({"non_json_body": String::from_utf8_lossy(&bytes)}));
+    (status, value)
+}
+
+#[tokio::test]
+async fn budget_reservation_creation_idempotency_auth_replay_and_ledger_contract() {
+    const TOKEN: &str = "budget-reserve-token";
+    let app = setup(Vec::new(), None, Some(TOKEN)).await;
+    let engine = app.service.engine();
+    let agent = engine
+        .create_agent("budget-idempotency-http")
+        .await
+        .unwrap();
+    let thread = engine.create_thread(&agent.id, None).await.unwrap();
+    let submitted = engine
+        .submit_user_message(&thread.id, "hold this charge")
+        .await
+        .unwrap();
+    engine
+        .begin_next_run(&thread.id, "budget-http-test", 30_000)
+        .await
+        .unwrap()
+        .unwrap();
+    let run_id = submitted.run_id;
+    let valid = json!({
+        "run_id": run_id,
+        "pricing_version": "pricing-v1",
+        "reserved_micros": 60,
+        "budget_limit_micros": 100
+    });
+    let outstanding = |reserved: i64, settled: i64| json!({"reserved_micros": reserved, "settled_micros": settled});
+
+    // Header validation is a 400 before the Engine is called and never reserves.
+    let too_long = "k".repeat(257);
+    for keys in [
+        vec![],
+        vec![""],
+        vec!["duplicate", "duplicate"],
+        vec![too_long.as_str()],
+    ] {
+        let (status, body) = send_reserve_budget(&app.router, &valid, &keys, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_idempotency_key", "{body}");
+        assert_eq!(engine.budget_outstanding().await.unwrap(), (0, 0));
+    }
+
+    // Authentication rejects before any state change; invalid/missing JSON is 400.
+    for token in [None, Some("wrong-bearer")] {
+        let (status, body) = send_reserve_budget(&app.router, &valid, &["auth-check"], token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"]["code"], "unauthorized");
+        assert_eq!(engine.budget_outstanding().await.unwrap(), (0, 0));
+    }
+    let missing_limit =
+        json!({"run_id": run_id, "pricing_version": "pricing-v1", "reserved_micros": 60});
+    let (status, body) =
+        send_reserve_budget(&app.router, &missing_limit, &["missing-limit"], Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_json");
+    assert_eq!(engine.budget_outstanding().await.unwrap(), (0, 0));
+
+    // First request creates a durable reservation; identical retry is 200 and byte-equivalent.
+    let key = "http-reserve-1";
+    let (status, first) = send_reserve_budget(&app.router, &valid, &[key], Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    assert!(first["id"].as_str().unwrap().starts_with("budget-idem-v1:"));
+    assert_eq!(first["run_id"], run_id);
+    assert!(first["attempt_id"].is_null());
+    assert_eq!(first["category"], "model");
+    assert_eq!(first["pricing_version"], "pricing-v1");
+    assert_eq!(first["reserved_micros"], 60);
+    assert!(first["settled_micros"].is_null());
+    assert_eq!(first["state"], "reserved");
+    assert!(first["created_at"].is_i64() && first["updated_at"].is_i64());
+    let (status, replay) = send_reserve_budget(&app.router, &valid, &[key], Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, first);
+    let (status, snapshot) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snapshot, outstanding(60, 0));
+
+    // Reusing the key for another identity is a safe 409; tightening the cap does not invalidate replay.
+    for changed in [
+        json!({"run_id": run_id, "pricing_version": "pricing-v1", "reserved_micros": 61, "budget_limit_micros": 100}),
+        json!({"run_id": run_id, "attempt_id": "other-attempt", "pricing_version": "pricing-v1", "reserved_micros": 60, "budget_limit_micros": 100}),
+        json!({"run_id": run_id, "pricing_version": "pricing-v2", "reserved_micros": 60, "budget_limit_micros": 100}),
+    ] {
+        let (status, body) = send_reserve_budget(&app.router, &changed, &[key], Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "conflict");
+        assert_eq!(engine.budget_outstanding().await.unwrap(), (60, 0));
+    }
+    let mut tightened = valid.clone();
+    tightened["budget_limit_micros"] = json!(50);
+    let (status, replay) = send_reserve_budget(&app.router, &tightened, &[key], Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, first);
+    assert_eq!(engine.budget_outstanding().await.unwrap(), (60, 0));
+
+    // A retry after settlement returns the original id in its current durable state.
+    let id = first["id"].as_str().unwrap();
+    let settle_uri = format!("/v2/budgets/reservations/{id}/settle");
+    let (status, settled) = request(
+        &app.router,
+        Method::POST,
+        &settle_uri,
+        Some(json!({"actual_micros": 35})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    assert_eq!(settled["state"], "settled");
+    assert_eq!(settled["settled_micros"], 35);
+    let (status, replay) = send_reserve_budget(&app.router, &valid, &[key], Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, settled);
+    let (status, snapshot) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snapshot, outstanding(0, 35));
+
+    // A distinct key creates a distinct hold; release is observed by later replay under that key.
+    let mut second_body = valid.clone();
+    second_body["reserved_micros"] = json!(30);
+    let (status, second) =
+        send_reserve_budget(&app.router, &second_body, &["http-reserve-2"], Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    assert_ne!(second["id"], first["id"]);
+    assert_eq!(engine.budget_outstanding().await.unwrap(), (30, 35));
+    let second_id = second["id"].as_str().unwrap();
+    let release_uri = format!("/v2/budgets/reservations/{second_id}/release");
+    let (status, released) =
+        request(&app.router, Method::POST, &release_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(released["state"], "released");
+    assert!(released["settled_micros"].is_null());
+    let (status, replay) =
+        send_reserve_budget(&app.router, &second_body, &["http-reserve-2"], Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, released);
+    assert_eq!(engine.budget_outstanding().await.unwrap(), (0, 35));
+
+    // Negative amounts, unknown runs and refused caps never create a hold or consume the key.
+    let negative = json!({"run_id": run_id, "pricing_version": "pricing-v1", "reserved_micros": -1, "budget_limit_micros": 100});
+    let (status, body) =
+        send_reserve_budget(&app.router, &negative, &["negative-amount"], Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let unknown_run = json!({"run_id": "unknown-run", "pricing_version": "pricing-v1", "reserved_micros": 1, "budget_limit_micros": 100});
+    let (status, body) =
+        send_reserve_budget(&app.router, &unknown_run, &["unknown-run-key"], Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+    let mut cap_retry = valid.clone();
+    cap_retry["reserved_micros"] = json!(80);
+    let (status, body) = send_reserve_budget(
+        &app.router,
+        &cap_retry,
+        &["retry-after-rejection"],
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "conflict");
+    assert_eq!(engine.budget_outstanding().await.unwrap(), (0, 35));
+    cap_retry["reserved_micros"] = json!(60);
+    let (status, created) = send_reserve_budget(
+        &app.router,
+        &cap_retry,
+        &["retry-after-rejection"],
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["state"], "reserved");
+    assert_eq!(engine.budget_outstanding().await.unwrap(), (60, 35));
+
+    // A closed Engine pool maps to the generic internal error without leaking details.
+    engine.close().await;
+    let (status, body) =
+        send_reserve_budget(&app.router, &valid, &["closed-pool"], Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"]["code"], "internal_error");
+    assert_eq!(body["error"]["message"], "internal engine error");
+}
