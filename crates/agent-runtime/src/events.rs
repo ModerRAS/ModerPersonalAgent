@@ -701,26 +701,29 @@ impl AgentRuntime {
     }
 }
 
+/// Verify `sha256=<hex>` HMAC signature. The lowercase `sha256=` prefix is mandatory;
+/// surrounding whitespace, raw hex and other schemes are rejected. The hex digest
+/// remains case-insensitive and is compared in constant time.
 fn verify_signature(
     secret_ref: &str,
     body: &[u8],
     signature: Option<&str>,
 ) -> Result<(), AppError> {
-    let provided = signature.unwrap_or("").trim();
-    let hex_value = provided
-        .strip_prefix("sha256=")
-        .unwrap_or(provided)
-        .to_ascii_lowercase();
+    let mismatch = || AppError::Permission {
+        message: format!("签名与环境变量 {secret_ref} 不一致"),
+    };
     let secret = personal_agent_database::repo::read_secret_value(secret_ref).map_err(|_| {
         AppError::Permission {
             message: format!("环境变量 {secret_ref} 未设置"),
         }
     })?;
+    let hex_value = signature
+        .and_then(|provided| provided.strip_prefix("sha256="))
+        .ok_or_else(mismatch)?
+        .to_ascii_lowercase();
     let actual = hmac_sha256_hex(secret.as_bytes(), body);
     if hex_value.len() != actual.len() || !hex_signatures_match(&actual, &hex_value) {
-        return Err(AppError::Permission {
-            message: format!("签名与环境变量 {secret_ref} 不一致"),
-        });
+        return Err(mismatch());
     }
     Ok(())
 }

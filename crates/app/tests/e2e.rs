@@ -1828,21 +1828,34 @@ async fn event_webhook_and_schedule_run_without_a_model_key() {
         server.logs()
     );
     let raw = br#"{"hello":"webhook"}"#;
-    let bad = client
-        .post(format!("{base}/webhooks/hooks"))
-        .header("content-type", "application/json")
-        .header("x-personal-agent-signature", "sha256=abcd")
-        .header("x-event-type", "ping")
-        .header("x-external-event-id", "bad-hook")
-        .body(raw.as_slice())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad.status(), StatusCode::FORBIDDEN, "{}", server.logs());
-    let bad_body = bad.text().await.unwrap_or_default();
-    assert!(!bad_body.contains("e2e-secret"));
-    assert!(bad_body.contains("PA_WEBHOOK_SECRET"));
-    let signature = format!("sha256={}", hmac_sha256_hex(b"e2e-secret", raw));
+    let valid_hex = hmac_sha256_hex(b"e2e-secret", raw);
+    let malformed = [
+        ("missing", None),
+        ("raw-hex", Some(valid_hex.clone())),
+        ("wrong-prefix-case", Some(format!("SHA256={valid_hex}"))),
+        ("other-scheme", Some(format!("sha1={valid_hex}"))),
+    ];
+    for (case, header) in malformed {
+        let mut request = client
+            .post(format!("{base}/webhooks/hooks"))
+            .header("content-type", "application/json")
+            .header("x-event-type", "ping")
+            .header("x-external-event-id", format!("bad-{case}"));
+        if let Some(value) = header {
+            request = request.header("x-personal-agent-signature", value);
+        }
+        let bad = request.body(raw.as_slice()).send().await.unwrap();
+        assert_eq!(
+            bad.status(),
+            StatusCode::FORBIDDEN,
+            "{case}\n{}",
+            server.logs()
+        );
+        let bad_body = bad.text().await.unwrap_or_default();
+        assert!(!bad_body.contains("e2e-secret"), "{case}");
+        assert!(bad_body.contains("PA_WEBHOOK_SECRET"), "{case}");
+    }
+    let signature = format!("sha256={valid_hex}");
     let good = client
         .post(format!("{base}/webhooks/hooks"))
         .header("content-type", "application/json")
@@ -1888,7 +1901,24 @@ async fn event_webhook_and_schedule_run_without_a_model_key() {
         "{}",
         server.logs()
     );
-    let github_signature = format!("sha256={}", hmac_sha256_hex(b"e2e-secret", github_body));
+    let github_hex = hmac_sha256_hex(b"e2e-secret", github_body);
+    let github_raw = client
+        .post(format!("{base}/webhooks/repo"))
+        .header("content-type", "application/json")
+        .header("x-hub-signature-256", github_hex.clone())
+        .header("x-github-event", "push")
+        .header("x-github-delivery", "gh-raw")
+        .body(github_body.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        github_raw.status(),
+        StatusCode::FORBIDDEN,
+        "raw hex must not be accepted\n{}",
+        server.logs()
+    );
+    let github_signature = format!("sha256={github_hex}");
     let github_good = client
         .post(format!("{base}/webhooks/repo"))
         .header("content-type", "application/json")

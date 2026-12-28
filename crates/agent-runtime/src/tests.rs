@@ -2690,7 +2690,7 @@ async fn unmatched_and_approval_required_events_do_not_call_the_model() {
 }
 
 #[tokio::test]
-async fn webhook_rejects_a_bad_signature_without_storing_the_event() {
+async fn webhook_requires_sha256_prefix_and_rejects_bad_signatures_without_storing_the_event() {
     let (db, path) = setup().await;
     let agent_id = seed(&db, 32_000).await;
     let (engine, provider) = event_runtime(db.clone());
@@ -2707,29 +2707,46 @@ async fn webhook_rejects_a_bad_signature_without_storing_the_event() {
         .await
         .unwrap();
     let body = br#"{"hello":"world"}"#.to_vec();
-    let rejected = engine
-        .accept_webhook(WebhookRequest {
-            source_name: "demo".into(),
-            body: body.clone(),
-            signature: Some("sha256=abcd".into()),
-            event_type: Some("ping".into()),
-            external_event_id: Some("bad".into()),
-            provider: "webhook".into(),
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(rejected, AppError::Permission { .. }));
-    assert!(!rejected.to_string().contains("top-secret"));
-    assert!(rejected.to_string().contains(&secret_ref));
+    let valid_hex = hmac_sha256_hex(b"top-secret", &body);
+    let malformed = [
+        ("missing", None),
+        ("empty", Some(String::new())),
+        ("raw-hex", Some(valid_hex.clone())),
+        ("wrong-prefix-case", Some(format!("SHA256={valid_hex}"))),
+        ("leading-space", Some(format!(" sha256={valid_hex}"))),
+        ("trailing-space", Some(format!("sha256={valid_hex} "))),
+        ("short-digest", Some("sha256=abcd".into())),
+    ];
+    for (case, signature) in malformed {
+        let rejected = engine
+            .accept_webhook(WebhookRequest {
+                source_name: "demo".into(),
+                body: body.clone(),
+                signature,
+                event_type: Some("ping".into()),
+                external_event_id: Some(format!("bad-{case}")),
+                provider: "webhook".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rejected, AppError::Permission { .. }),
+            "{case}: {rejected}"
+        );
+        assert!(!rejected.to_string().contains("top-secret"), "{case}");
+        assert!(rejected.to_string().contains(&secret_ref), "{case}");
+    }
     let stored = personal_agent_database::repo::list_events_by_status(
         &db,
         &["received", "processing", "processed", "failed", "ignored"],
     )
     .await
     .unwrap();
-    assert!(stored
-        .iter()
-        .all(|event| event.external_event_id.as_deref() != Some("bad")));
+    assert!(stored.iter().all(|event| !event
+        .external_event_id
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("bad-")));
 
     let signature = format!("sha256={}", hmac_sha256_hex(b"top-secret", &body));
     let accepted = engine
