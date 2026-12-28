@@ -214,6 +214,33 @@ impl AgentRuntime {
     }
 
     async fn drive(&self, task_id: Uuid, resumed: bool) -> Result<TaskView, AppError> {
+        let result = self.drive_inner(task_id, resumed).await;
+        self.finish_drive_result(task_id, result).await
+    }
+
+    /// Cancellation may commit between a drive loop's durable read and its
+    /// next conditional task/step transition (including before the first step
+    /// starts). The resulting conflict is expected: once Cancelled is durable,
+    /// callers get the committed cancelled view instead of a spurious 409.
+    /// Any error while the task is not Cancelled is returned unchanged.
+    pub(crate) async fn finish_drive_result(
+        &self,
+        task_id: Uuid,
+        result: Result<TaskView, AppError>,
+    ) -> Result<TaskView, AppError> {
+        match result {
+            Ok(view) => Ok(view),
+            Err(error) => {
+                if get_task(self.db(), task_id).await?.status == RunStatus::Cancelled {
+                    self.view(task_id, false).await
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn drive_inner(&self, task_id: Uuid, resumed: bool) -> Result<TaskView, AppError> {
         let initial = list_steps(self.db(), task_id).await?;
         let bound = initial.len().saturating_mul(8).saturating_add(4).max(4);
         for _ in 0..bound {

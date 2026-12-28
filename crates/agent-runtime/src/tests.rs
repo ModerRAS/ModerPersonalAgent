@@ -1635,6 +1635,32 @@ async fn cancel_during_a_task_step_keeps_the_task_cancelled() {
     let view = running.await.unwrap().unwrap();
     assert_eq!(view.task.status, RunStatus::Cancelled);
     assert_eq!(view.steps[0].status, "cancelled");
+    // A drive transition racing the already durable cancellation can return
+    // Conflict (for example promote_ready after cancel_unstarted). Once the
+    // cancellation is authoritative, the drive result is the cancelled view.
+    let after_cancel_conflict = runtime
+        .finish_drive_result(
+            task_id,
+            Err(AppError::Conflict {
+                message: "simulated transition conflict after cancel".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_cancel_conflict.task.status, RunStatus::Cancelled);
+    assert_eq!(after_cancel_conflict.steps[0].status, "cancelled");
+    let non_cancelled_error = runtime
+        .finish_drive_result(
+            Uuid::now_v7(),
+            Err(AppError::Conflict {
+                message: "missing task is not cancelled".into(),
+            }),
+        )
+        .await;
+    assert!(
+        non_cancelled_error.is_err(),
+        "a real error must not be swallowed"
+    );
     shutdown(db, path).await;
 }
 
