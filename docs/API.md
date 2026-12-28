@@ -1,6 +1,6 @@
 # HTTP API（V1 现状）
 
-> **适用版本：V1 现状（可运行，已冻结），不是 V2 目标 API 契约；V2 目标尚未实现。** 本文记录 V1 实际路由与行为：当前 Worker 走 `WorkerService.Attach`，内置 `local_browser`，`ConfigUpdate` 未生成，框架级错误体尚未统一，Artifact 仍为单帧上传。V2 目标见 [design.md §V2](../specs/personal-agent/design.md)（§5、§8）与 ADR-044/048/054：统一所有失败响应为带稳定 code 的 JSON 错误体、Webhook HMAC 强制 `sha256=`、Artifact 分块上传、Worker 显式选机/审批绑定/JobScope 取消确认等；现状见 [V2_STATUS.md](V2_STATUS.md)。
+> **适用版本：V1 现状（可运行，已冻结），不是 V2 目标 API 契约；V2 目标尚未实现。** 本文记录 V1 实际路由与行为：当前 Worker 走 `WorkerService.Attach`，内置 `local_browser`，`ConfigUpdate` 未生成，Webhook HMAC 已强制 `sha256=` 前缀，框架级错误体尚未统一，Artifact 仍为单帧上传。V2 目标见 [design.md §V2](../specs/personal-agent/design.md)（§5、§8）与 ADR-044/048/054：统一所有失败响应为带稳定 code 的 JSON 错误体、Artifact 分块上传、Worker 显式选机/审批绑定/JobScope 取消确认等；现状见 [V2_STATUS.md](V2_STATUS.md)。
 
 基路径是 `/api/v1`。请求体上限 1 MB。响应带 `x-request-id`。由 `ApiError` / `AppError` 产生的业务错误使用以下统一格式：
 
@@ -181,7 +181,7 @@ data: {"run_id":"...","status":"succeeded","message_id":"..."}
 - `GET /events/{id}`
 - `GET /events/{id}/deliveries`
 - `POST /subscriptions` 的 body 包含必填的 `provider`（`github` 或 `webhook`）、必填且非空的 `external_resource`、必填的 `secret_ref`（必须是环境变量名，不是密钥本身），以及可选的 `trigger_id`（关联的触发器 UUID 字符串，空字符串或省略表示不关联）。返回 201。
-- `POST /webhooks/{source_name}` 读取原始正文。GitHub 使用 `X-Hub-Signature-256`、`X-GitHub-Event` 和 `X-GitHub-Delivery`。通用 Webhook 使用 `X-Personal-Agent-Signature`、`X-Event-Type` 和 `X-External-Event-Id`。签名是原始请求正文的 HMAC-SHA256 十六进制摘要，带 `sha256=` 前缀或直接使用十六进制都接受，十六进制大小写不敏感。签名不对返回 403，并且不创建事件。
+- `POST /webhooks/{source_name}` 读取原始正文。GitHub 使用 `X-Hub-Signature-256`、`X-GitHub-Event` 和 `X-GitHub-Delivery`。通用 Webhook 使用 `X-Personal-Agent-Signature`、`X-Event-Type` 和 `X-External-Event-Id`。签名是原始请求正文的 HMAC-SHA256 十六进制摘要，必须带完整的小写 `sha256=` 前缀；缺失签名、裸十六进制、其他方案、错误大小写前缀以及首尾空白都拒绝，前缀后的十六进制大小写不敏感且比较为常量时间。签名不合规或不对返回 403，并且不创建事件。
 
 事件 Run 写在新的私有 Thread 上，`trigger_type` 是 `event`。模板默认是 `事件 {{event_type}} 来自 {{source_name}}：{{payload}}`，也可以在 `task_template.content` 里写 `{{source_type}}` 和 `{{event_id}}`。需要审批的触发器把投递标为 skipped，不调用模型。没有匹配触发器时事件状态是 `ignored`。
 
