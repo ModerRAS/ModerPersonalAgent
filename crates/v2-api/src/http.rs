@@ -306,20 +306,13 @@ async fn method_not_allowed(method: Method, uri: Uri) -> ApiError {
 
 /// `GET /healthz` — open even when an API token is configured.
 async fn healthz(State(service): State<V2Service>) -> Result<Json<HealthDto>, ApiError> {
-    match sqlx::query_scalar::<_, i64>("SELECT 1")
-        .fetch_one(service.engine().db())
-        .await
-    {
-        Ok(1) => Ok(Json(HealthDto {
+    match service.engine().health_check().await {
+        Ok(()) => Ok(Json(HealthDto {
             status: "ok",
             runtime: "v2",
             db: "ok",
             version: env!("CARGO_PKG_VERSION"),
         })),
-        Ok(other) => {
-            tracing::error!(value = other, "unexpected database health probe result");
-            Err(ApiError::unavailable("database health check failed"))
-        }
         Err(error) => {
             tracing::error!(%error, "database health check failed");
             Err(ApiError::unavailable("database health check failed"))
@@ -611,4 +604,24 @@ async fn decide_approval(
         .decide_approval(&approval.id, request.approve, decided_by)
         .await?;
     Ok(Json(ApprovalDto::from(decided)))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Keep the HTTP surface on Engine's supported operations. In particular,
+    /// the health probe must go through `Engine::health_check`, not reach into
+    /// the SQLite pool or object/JSONL pathways owned by the Engine.
+    #[test]
+    fn production_http_module_does_not_access_engine_storage_directly() {
+        let source = include_str!("http.rs");
+        let (production, _) = source
+            .split_once("#[cfg(test)]")
+            .expect("http.rs has its test module");
+        for forbidden in [".db()", ".objects()", ".thread_path(", "sqlx::query"] {
+            assert!(
+                !production.contains(forbidden),
+                "production HTTP code bypasses Engine via {forbidden}"
+            );
+        }
+    }
 }

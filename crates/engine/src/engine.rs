@@ -111,6 +111,28 @@ impl Engine {
         &self.inner.db
     }
 
+    /// Perform a read-only liveness probe against this Engine's existing
+    /// SQLite pool.
+    ///
+    /// The probe executes only `SELECT 1`. It does not acquire the maintenance
+    /// write gate, wait for a cross-process maintenance lease, write, repair or
+    /// inspect application rows. It is therefore available while an in-process
+    /// maintenance window is held, but says nothing about write availability.
+    /// A closed or unavailable pool returns [`EngineError::Database`]; a
+    /// database that answers with an unexpected value returns
+    /// [`EngineError::Integrity`].
+    pub async fn health_check(&self) -> Result<(), EngineError> {
+        match sqlx::query_scalar::<_, i64>("SELECT 1")
+            .fetch_one(&self.inner.db)
+            .await?
+        {
+            1 => Ok(()),
+            other => Err(EngineError::Integrity(format!(
+                "unexpected database health probe result: {other}"
+            ))),
+        }
+    }
+
     /// Enter an in-process maintenance window for this Engine instance and
     /// all clones sharing its storage.
     ///

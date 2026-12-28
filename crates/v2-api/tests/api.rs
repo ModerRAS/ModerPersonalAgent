@@ -546,6 +546,24 @@ async fn health_reports_v2_and_database_ok_and_unknown_routes_are_json_404() {
 }
 
 #[tokio::test]
+async fn health_remains_available_during_maintenance_and_fails_closed_on_closed_database() {
+    let app = setup(Vec::new(), None, None).await;
+    let maintenance = app.service.engine().begin_maintenance().await.unwrap();
+    let (status, body) = request(&app.router, Method::GET, "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["db"], "ok");
+    drop(maintenance);
+
+    // A failed Engine probe is reported as a stable, detail-free 503.
+    app.service.engine().db().close().await;
+    let (status, body) = request(&app.router, Method::GET, "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "unavailable");
+    assert_eq!(body["error"]["message"], "database health check failed");
+}
+
+#[tokio::test]
 async fn agents_and_threads_create_list_get_and_invalid_owner_maps_to_404() {
     let app = setup(Vec::new(), None, None).await;
     let agent_a = create_agent(&app.router, "agent-a", None).await;
