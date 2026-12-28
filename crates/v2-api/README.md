@@ -538,19 +538,19 @@ $env:MY_LLM_KEY = '...'
   A provider stream that observes its cancel token can settle the run as `cancelled`.
 - `decide_approval` is idempotent for the same decision; the opposite decision after
   a decision exists is `409 conflict`.
-- `/healthz` is only a `SELECT 1` probe on the V2 SQLite pool plus static fields.
+- `/healthz` delegates to `Engine::health_check()`, a read-only `SELECT 1` liveness probe on the existing V2 SQLite pool plus static fields. It does not take the maintenance write gate or cross-process lease and can answer during an in-process maintenance window. A closed/unavailable pool returns the stable `503 unavailable` / `database health check failed` response without internal details; success does not imply that writes are available or durable recovery succeeded.
 - Graceful shutdown stops the HTTP accept loop on Ctrl-C; detached driver tasks are
   not drained by `serve_with_shutdown` and are expected to settle durably.
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **76 tests** in the current
-package run: 15 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
+`cargo test --offline -p personal-agent-v2-api` — **78 tests** in the current
+package run: 16 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
 allowlist/approval/error/timeout/extreme-boundary/artifact-delivery/
-deterministic-effect-id pure-mapping tests + 1 DTO serialization contract), 27
+deterministic-effect-id pure-mapping tests + 1 DTO serialization contract + 1 production-http storage-boundary source guard), 28
 real-HTTP/SSE tests in `tests/api.rs`, 18 real-HTTP session-auth tests in
 `tests/auth.rs`, 7 pagination tests in `tests/pagination.rs`, and 9 real Brain
-gRPC / router integration tests in `tests/worker_tools.rs`. The direct-process test uses the actual Worker runner
+gRPC / router integration tests in `tests/worker_tools.rs`. The real-HTTP suite includes `/healthz` returning 200 while the in-process maintenance gate is held, then the stable, detail-free 503 `unavailable` response after the Engine SQLite pool is closed. The direct-process test uses the actual Worker runner
 and OS processes for inline success (zero exit), definitive failure (nonzero
 exit), and cancellation only after confirmed process exit; it also checks the
 `Arc<dyn ToolBackend>` injection type. Four tests drive a real Engine
