@@ -74,6 +74,8 @@ The `200` JSON object is `{"effect_key": ..., "status": "not_enqueued" | "non_te
 | GET | `/v2/session` | cookie session or static bearer | `200 {authenticated:true, auth_required, auth_mode, operator, expires_at, csrf_token}`; unauthenticated is `401 unauthorized` JSON |
 | DELETE | `/v2/session` | cookie session + `X-CSRF-Token` | `200 {"status":"logged_out"}`, revokes the session row and clears both cookies with `Max-Age=0` |
 | POST | `/v2/agents` | `{name}` | `201 AgentDto` |
+| GET | `/v2/agents?limit=&cursor=` | optional `limit` (`1..=200`, default 100), opaque `cursor` | `200 {agents, has_more, next_cursor}` ordered by `(created_at, id)` ascending; authenticated keyset page, no duplicate/skip, invalid limit/cursor → `400 invalid_query` |
+| GET | `/v2/agents/{id}` | — | `200 AgentDto` for one existing agent; unknown id → `404 not_found` |
 | POST | `/v2/threads` | `{owner_agent_id, purpose?}` | `201 ThreadDto` |
 | GET | `/v2/threads?owner_agent_id=...&limit=&cursor=` | `owner_agent_id` required; optional `limit`, opaque `cursor` | `200 {owner_agent_id, threads, has_more, next_cursor}` ordered by `(created_at, id)`; see Pagination |
 | GET | `/v2/threads/{id}` | — | `200 ThreadDto` |
@@ -100,12 +102,13 @@ The `200` JSON object is `{"effect_key": ..., "status": "not_enqueued" | "non_te
 
 ### Pagination
 
-The four list routes are bounded by default and paginated; no route returns an
+The list routes are bounded by default and paginated; no route returns an
 unbounded list. Existing response array fields are unchanged and all metadata
 fields below are additive.
 
 | Route | Order | Parameters | Page metadata |
 | --- | --- | --- | --- |
+| `GET /v2/agents` | `(created_at, id)` ascending | `limit`, `cursor` | `has_more`, `next_cursor` |
 | `GET /v2/threads?owner_agent_id=...` | `(created_at, id)` ascending | `limit`, `cursor` | `has_more`, `next_cursor` |
 | `GET /v2/threads/{id}/messages` | `seq` ascending | `after_seq`, `limit` | `has_more`, `next_after_seq` |
 | `GET /v2/threads/{id}/runs` | `(created_at, id)` ascending | `limit`, `cursor` | `has_more`, `next_cursor` |
@@ -558,12 +561,12 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **88 tests** in the current
+`cargo test --offline -p personal-agent-v2-api` — **89 tests** in the current
 package run: 20 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
 allowlist/approval/error/timeout/extreme-boundary/artifact-delivery/
 deterministic-effect-id pure-mapping tests + 4 DTO contracts for worker-effect, budget outstanding, budget reservation transitions and idempotent reserve request parsing + 2 production-http guards: the storage-boundary source guard and the panic-to-JSON-500 unit test), 34
 real-HTTP/SSE tests in `tests/api.rs`, 18 real-HTTP session-auth tests in
-`tests/auth.rs`, 7 pagination tests in `tests/pagination.rs`, and 9 real Brain
+`tests/auth.rs`, 8 pagination tests in `tests/pagination.rs`, and 9 real Brain
 gRPC / router integration tests in `tests/worker_tools.rs`. The real-HTTP suite includes `/healthz` returning 200 while the in-process maintenance gate is held, then the stable, detail-free 503 `unavailable` response after the Engine SQLite pool is closed. `budget_outstanding_reflects_durable_ledger_states_but_never_changes_them` drives real durable Engine runs and holds on two threads, then verifies bearer protection, zero sums, unresolved holds versus settled charges, partial and idempotent settlement, release of an uncharged hold, and unchanged ledgers after public GETs; it also checks the fail-closed internal error after closing the Engine pool. `budget_reservation_settlement_and_release_are_authenticated_idempotent_and_conflict_safe` seeds two reservations in real durable runs and drives the authenticated POST endpoints: missing/wrong bearer and negative actual usage never mutate, a partial settlement returns the complete explicit DTO and replay is idempotent, conflicting amounts and settled-then-release are `409`, release is idempotent with a null settlement, unknown ids are `404`, the global outstanding snapshot reflects every transition, and a closed Engine maps to the detail-free `500 internal_error`. `budget_reservation_creation_idempotency_auth_replay_and_ledger_contract` drives the authenticated reserve endpoint with a real durable Engine: it verifies missing/invalid keys are rejected before any ledger write, first admission is `201`, identical retries return `200` with the original id and current reserved/settled state without double charging, changed identity is `409`, invalid/negative inputs and cap failures keep the ledger unchanged, and rejected keys remain retryable; the Engine integration suite separately covers same-key replay across a closed and newly opened handle. The limit is intentionally not part of replay identity, and rejected requests create no durable row. `budget_reservation_lookup_is_authenticated_readonly_and_reflects_current_state` seeds reserved holds through the real Engine, checks missing/wrong bearer never disclose the reservation, compares the exact public `BudgetReservationDto` before and after a repeated GET, then observes the same id through settlement and release: state, `settled_micros`, and timestamps match the durable Engine row, unknown ids are `404`, GET never mutates either hold, and a closed pool maps to the detail-free `500 internal_error`. `budget_reservation_list_is_authenticated_paginated_filterable_and_read_only` seeds durable holds across two real active runs and checks missing/wrong bearer rejection, exact DTO pages in `(created_at, id)` order, `has_more`/`next_cursor` and a disjoint second page that ends with no cursor, `run_id` and post-settlement/release `state` filters plus their AND combination, unchanged Engine rows across repeated reads, `400 invalid_query` for empty `run_id` or unsupported state/zero/over-max/non-numeric limit/malformed cursor, `404 not_found` for an unknown run, and detail-free `500 internal_error` after pool close. The list reads existing holds only; resizing, spending policy and automatic charging are not introduced. Settle/release remain conditional operations on existing holds; creating a reservation now has an idempotency contract. `message_search_is_authenticated_owner_scoped_bounded_and_read_only` writes committed durable messages through the real Engine and verifies missing/wrong bearer rejection, exact hit fields/order/snippets, lowercase and Unicode multi-term AND matching, exclusion of hidden thinking/tool-call arguments/JSON from results, owner-only scope, default limit 20 versus explicit limit 100 with `has_more`, `400 invalid_query` for missing/blank filters or invalid limit, `404 not_found` for an unknown owner, unchanged Engine transcripts after repeated searches, and detail-free `500 internal_error` after pool close. Search is a read-only committed-JSONL scan; no search index, memory-object scanning or context compression is introduced. The direct-process test uses the actual Worker runner
 and OS processes for inline success (zero exit), definitive failure (nonzero
 exit), and cancellation only after confirmed process exit; it also checks the

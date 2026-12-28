@@ -645,7 +645,7 @@ pub struct ListPage<T> {
 }
 
 /// Keyset position of the last item of a page: `(timestamp, id)`, where the
-/// timestamp is `created_at` for threads/runs and `requested_at` for approvals.
+/// timestamp is `created_at` for agents/threads/runs and `requested_at` for approvals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListCursor {
     pub at: i64,

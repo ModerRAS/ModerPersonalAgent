@@ -683,6 +683,88 @@ async fn run_and_approval_lists_are_bounded_and_keyset_paginated() {
 }
 
 #[tokio::test]
+async fn agent_list_and_get_are_keyset_paginated_authenticated_and_exact() {
+    let app = PaginationApp::new(None).await;
+    let mut tied = Vec::new();
+    for index in 0..5 {
+        tied.push(
+            app.engine
+                .create_agent(&format!("paged-agent-{index}"))
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    sqlx::query("UPDATE agents SET created_at = 500")
+        .execute(&app.engine.test_db())
+        .await
+        .unwrap();
+    tied.sort();
+    let inserted = app.engine.create_agent("late-agent").await.unwrap();
+    let mut expected = tied.clone();
+    expected.push(inserted.id.clone());
+
+    let (status, first) = get_json(&app, "/v2/agents?limit=2", None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(ids(&first, "agents"), tied[..2].to_vec());
+    assert_eq!(first["has_more"], true);
+    let mut cursor = first["next_cursor"]
+        .as_str()
+        .expect("first page cursor")
+        .to_owned();
+    let mut seen = ids(&first, "agents");
+    while !cursor.is_empty() {
+        let (status, body) =
+            get_json(&app, &format!("/v2/agents?limit=2&cursor={cursor}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let page = ids(&body, "agents");
+        assert!(!page.is_empty(), "non-terminal page is non-empty: {body}");
+        assert!(page.len() <= 2, "bounded page: {body}");
+        seen.extend(page);
+        if body["has_more"] == true {
+            cursor = body["next_cursor"]
+                .as_str()
+                .expect("cursor while has_more")
+                .to_owned();
+        } else {
+            assert!(body["next_cursor"].is_null(), "{body}");
+            cursor.clear();
+        }
+    }
+    assert_eq!(seen, expected);
+    assert_eq!(seen.iter().collect::<HashSet<_>>().len(), 6);
+
+    let (status, all) = get_json(&app, "/v2/agents", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(ids(&all, "agents"), expected);
+    assert_eq!(all["has_more"], false);
+    assert!(all["next_cursor"].is_null());
+
+    for uri in [
+        "/v2/agents?limit=0",
+        "/v2/agents?limit=201",
+        "/v2/agents?limit=abc",
+        "/v2/agents?cursor=",
+        "/v2/agents?cursor=zz",
+    ] {
+        let (status, body) = get_json(&app, uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_query", "{uri}: {body}");
+    }
+
+    let (status, one) = get_json(&app, &format!("/v2/agents/{}", inserted.id), None).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["id"], inserted.id);
+    assert_eq!(one["name"], "late-agent");
+    assert_eq!(one["status"], "active");
+    assert_eq!(one["created_at"], inserted.created_at);
+    assert_eq!(one["updated_at"], inserted.updated_at);
+    let (status, missing) = get_json(&app, "/v2/agents/no-such-agent", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert_eq!(missing["error"]["code"], "not_found");
+}
+
+#[tokio::test]
 async fn paginated_routes_still_enforce_authentication() {
     let token = "pagination-secret";
     let app = PaginationApp::new(Some(token)).await;
@@ -701,6 +783,8 @@ async fn paginated_routes_still_enforce_authentication() {
         format!("/v2/threads?owner_agent_id={}&limit=1", agent.id),
         format!("/v2/threads/{}/runs?limit=1", run_thread.id),
         format!("/v2/runs/{}/approvals?limit=1", submitted.run_id),
+        "/v2/agents?limit=1".to_owned(),
+        format!("/v2/agents/{}", agent.id),
     ];
     for uri in &uris {
         let (status, body) = get_json(&app, uri, None).await;

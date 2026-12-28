@@ -354,6 +354,98 @@ async fn non_contiguous_seq_and_duplicate_ids_are_integrity_errors() {
 }
 
 #[tokio::test]
+async fn agent_list_pages_use_stable_keyset_and_validate_bounds() {
+    let (_dir, engine) = open().await;
+    let mut created = Vec::new();
+    for index in 0..7 {
+        created.push(
+            engine
+                .create_agent(&format!("agent-{index}"))
+                .await
+                .unwrap(),
+        );
+    }
+    // Force identical timestamps so only the id tie-breaker orders the page.
+    sqlx::query("UPDATE agents SET created_at = 500")
+        .execute(&engine.test_db())
+        .await
+        .unwrap();
+    let mut tied: Vec<String> = created.iter().map(|agent| agent.id.clone()).collect();
+    tied.sort();
+
+    let first = engine.list_agents_page(None, 2).await.unwrap();
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .map(|agent| agent.id.clone())
+            .collect::<Vec<_>>(),
+        tied[..2].to_vec()
+    );
+    assert!(first.has_more);
+    let last = first.items.last().unwrap();
+    assert_eq!((last.created_at, last.id.as_str()), (500, tied[1].as_str()));
+
+    // Insert after the first page to prove the cursor is a stable position,
+    // not an offset that would shift the remaining tied rows.
+    let inserted = engine.create_agent("late-agent").await.unwrap();
+    let mut after = Some(ListCursor {
+        at: last.created_at,
+        id: last.id.clone(),
+    });
+    let mut seen = first
+        .items
+        .iter()
+        .map(|agent| agent.id.clone())
+        .collect::<Vec<_>>();
+    let mut pages = 1;
+    while let Some(cursor) = after.take() {
+        let page = engine.list_agents_page(Some(&cursor), 2).await.unwrap();
+        pages += 1;
+        assert!(page.items.len() <= 2);
+        seen.extend(page.items.iter().map(|agent| agent.id.clone()));
+        if page.has_more {
+            let tail = page.items.last().unwrap();
+            after = Some(ListCursor {
+                at: tail.created_at,
+                id: tail.id.clone(),
+            });
+        } else {
+            assert!(!page.has_more);
+        }
+    }
+    assert_eq!(pages, 4);
+    let expected = tied
+        .iter()
+        .cloned()
+        .chain(std::iter::once(inserted.id.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(seen, expected);
+    assert_eq!(seen.iter().collect::<HashSet<_>>().len(), 8);
+
+    for bad in [0, MAX_LIST_PAGE_LIMIT + 1] {
+        let error = engine.list_agents_page(None, bad).await.unwrap_err();
+        assert!(
+            matches!(error, EngineError::Conflict(_)),
+            "{bad}: {error:?}"
+        );
+    }
+    let end = ListCursor {
+        at: inserted.created_at,
+        id: inserted.id.clone(),
+    };
+    let empty = engine.list_agents_page(Some(&end), 2).await.unwrap();
+    assert!(empty.items.is_empty());
+    assert!(!empty.has_more);
+    let all = engine
+        .list_agents_page(None, MAX_LIST_PAGE_LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(all.items.len(), 8);
+    assert!(!all.has_more);
+}
+
+#[tokio::test]
 async fn thread_list_pages_use_a_stable_tie_breaking_keyset() {
     let (_dir, engine) = open().await;
     let agent = engine.create_agent("list agent").await.unwrap();

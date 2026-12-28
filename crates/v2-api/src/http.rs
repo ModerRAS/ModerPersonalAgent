@@ -32,11 +32,12 @@ use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::auth;
 use crate::dto::{
-    AgentDto, ApprovalDto, ApprovalListDto, BudgetOutstandingDto, BudgetReservationDto,
-    BudgetReservationListDto, CreateAgentRequest, CreateThreadRequest, DecideApprovalRequest,
-    HealthDto, ListApprovalsQuery, ListBudgetReservationsQuery, ListMessagesQuery, ListRunsQuery,
-    ListThreadsQuery, MessageListDto, MessageSearchDto, MessageSearchHitDto, ReserveBudgetRequest,
-    RunDto, RunListDto, SearchMessagesQuery, SettleBudgetRequest, SubmitMessageRequest,
+    AgentDto, AgentListDto, ApprovalDto, ApprovalListDto, BudgetOutstandingDto,
+    BudgetReservationDto, BudgetReservationListDto, CreateAgentRequest, CreateThreadRequest,
+    DecideApprovalRequest, HealthDto, ListAgentsQuery, ListApprovalsQuery,
+    ListBudgetReservationsQuery, ListMessagesQuery, ListRunsQuery, ListThreadsQuery,
+    MessageListDto, MessageSearchDto, MessageSearchHitDto, ReserveBudgetRequest, RunDto,
+    RunListDto, SearchMessagesQuery, SettleBudgetRequest, SubmitMessageRequest,
     SubmitMessageResponse, ThreadDto, ThreadListDto, WorkerToolEffectDto, WorkerToolEffectQuery,
     WorkerToolEffectResponse,
 };
@@ -347,7 +348,8 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
                 .post(auth::login_session.layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)))
                 .delete(auth::logout_session),
         )
-        .route("/agents", post(create_agent))
+        .route("/agents", post(create_agent).get(list_agents))
+        .route("/agents/:id", get(get_agent))
         .route("/threads", post(create_thread).get(list_threads))
         .route("/threads/:id", get(get_thread))
         .route(
@@ -598,6 +600,42 @@ async fn create_agent(
     let name = required_field(&request.name, "name")?;
     let agent = service.engine().create_agent(&name).await?;
     Ok((StatusCode::CREATED, Json(AgentDto::from(agent))))
+}
+
+/// `GET /v2/agents?limit=...&cursor=...` -> `AgentListDto`.
+/// Ordered by `(created_at, id)` ascending; keyset cursor pagination with
+/// default limit 100 and max 200.
+async fn list_agents(
+    State(service): State<V2Service>,
+    ApiQuery(query): ApiQuery<ListAgentsQuery>,
+) -> Result<Json<AgentListDto>, ApiError> {
+    let limit = parse_limit(query.limit.as_deref(), MAX_LIST_PAGE_LIMIT)?;
+    let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
+    let page = service
+        .engine()
+        .list_agents_page(after.as_ref(), limit)
+        .await?;
+    let next_cursor = if page.has_more {
+        page.items
+            .last()
+            .map(|agent| encode_cursor(agent.created_at, &agent.id))
+    } else {
+        None
+    };
+    Ok(Json(AgentListDto {
+        agents: page.items.into_iter().map(AgentDto::from).collect(),
+        has_more: page.has_more,
+        next_cursor,
+    }))
+}
+
+/// `GET /v2/agents/{id}` -> `AgentDto`; unknown ids are `404 not_found`.
+async fn get_agent(
+    State(service): State<V2Service>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<AgentDto>, ApiError> {
+    let agent = service.engine().get_agent(&id).await?;
+    Ok(Json(AgentDto::from(agent)))
 }
 
 /// `POST /v2/threads` `{owner_agent_id, purpose?}` -> `201 ThreadDto`.

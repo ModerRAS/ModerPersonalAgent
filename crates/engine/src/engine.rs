@@ -234,6 +234,42 @@ impl Engine {
         .ok_or_else(|| EngineError::NotFound(format!("agent {id}")))
     }
 
+    /// Bounded keyset page of agents ordered by `(created_at, id)` ascending.
+    /// `after` is the position of the last item of the previous page; rows
+    /// strictly after it are returned. At most `limit` items are returned and
+    /// at most `limit + 1` rows are fetched to report `has_more`. `limit` must
+    /// be in `1..=MAX_LIST_PAGE_LIMIT`.
+    pub async fn list_agents_page(
+        &self,
+        after: Option<&ListCursor>,
+        limit: usize,
+    ) -> Result<ListPage<Agent>, EngineError> {
+        validate_list_limit(limit)?;
+        let fetch = (limit + 1) as i64;
+        let rows = match after {
+            Some(cursor) => {
+                sqlx::query_as::<_, Agent>(
+                    "SELECT id, name, status, created_at, updated_at FROM agents WHERE (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT ?",
+                )
+                .bind(cursor.at)
+                .bind(cursor.at)
+                .bind(&cursor.id)
+                .bind(fetch)
+                .fetch_all(&self.inner.db)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, Agent>(
+                    "SELECT id, name, status, created_at, updated_at FROM agents ORDER BY created_at, id LIMIT ?",
+                )
+                .bind(fetch)
+                .fetch_all(&self.inner.db)
+                .await?
+            }
+        };
+        finish_list_page(rows, limit, Ok)
+    }
+
     pub async fn create_thread(
         &self,
         owner_agent_id: &str,

@@ -545,7 +545,7 @@ async fn health_reports_v2_and_database_ok_and_unknown_routes_are_json_404() {
         .contains("/v2/does-not-exist"));
 
     // Wrong method on an existing route is also a JSON error, not an empty body.
-    let (status, body) = request(&app.router, Method::GET, "/v2/agents", None, None).await;
+    let (status, body) = request(&app.router, Method::DELETE, "/v2/agents", None, None).await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(body["error"]["code"], "method_not_allowed");
 }

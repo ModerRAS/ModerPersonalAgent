@@ -87,6 +87,16 @@ pub struct ListThreadsQuery {
     pub cursor: Option<String>,
 }
 
+/// Query for `GET /v2/agents`: decimal page size `1..=200` (default 100) and
+/// an opaque keyset cursor copied from the previous `next_cursor`.
+#[derive(Debug, Deserialize)]
+pub struct ListAgentsQuery {
+    #[serde(default)]
+    pub limit: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
 /// Query for `GET /v2/search/messages`. `owner_agent_id` scopes the search to
 /// that agent's threads; `q` is trimmed and split on whitespace into literal
 /// case-insensitive terms combined with AND. `limit` is decimal `1..=100`,
@@ -232,6 +242,15 @@ impl From<Agent> for AgentDto {
             updated_at: agent.updated_at,
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentListDto {
+    pub agents: Vec<AgentDto>,
+    /// True when at least one further agent exists after this page.
+    pub has_more: bool,
+    /// Opaque cursor for the next page; `null` when `has_more` is false.
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
