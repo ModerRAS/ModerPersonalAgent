@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod support;
+use support::TestStorage;
+
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
@@ -556,7 +559,7 @@ async fn health_remains_available_during_maintenance_and_fails_closed_on_closed_
     drop(maintenance);
 
     // A failed Engine probe is reported as a stable, detail-free 503.
-    app.service.engine().db().close().await;
+    app.service.engine().close().await;
     let (status, body) = request(&app.router, Method::GET, "/healthz", None, None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"]["code"], "unavailable");
@@ -3015,7 +3018,7 @@ async fn sse_engine_read_error_mid_stream_emits_error_event_and_closes() {
     assert_eq!(app.service.active_event_streams(), 1);
 
     // Closing the Engine's SQLite pool makes the next poll fail mid-stream.
-    app.service.engine().db().close().await;
+    app.service.engine().close().await;
     let error_frame = loop {
         match sse.next_frame(Duration::from_secs(5)).await {
             Some(frame) if frame.is_comment_only() => continue,
@@ -3461,7 +3464,7 @@ async fn sse_slow_and_disconnected_clients_do_not_block_model_completion_or_pers
         texts(&messages),
         vec!["slow client".to_owned(), "burst final answer".to_owned()]
     );
-    let log = std::fs::read_to_string(app.service.engine().thread_path(&thread_id)).unwrap();
+    let log = std::fs::read_to_string(app.service.engine().test_thread_path(&thread_id)).unwrap();
     assert!(
         !log.contains("draft burst text"),
         "staged draft deltas must never reach the durable Thread JSONL"
@@ -3569,7 +3572,7 @@ async fn sse_slow_and_disconnected_clients_do_not_block_model_completion_or_pers
             "second final answer".to_owned(),
         ]
     );
-    let log = std::fs::read_to_string(app.service.engine().thread_path(&thread_id)).unwrap();
+    let log = std::fs::read_to_string(app.service.engine().test_thread_path(&thread_id)).unwrap();
     assert!(!log.contains("DRAFT-DISCONNECTED"));
 
     // A fresh connection after both Runs replays only committed state.
@@ -3747,7 +3750,7 @@ async fn sse_unauthorized_stays_json_401_while_authorized_stream_receives_deltas
         .as_deref()
         .unwrap()
         .contains("AUTH-LIVE"));
-    let log = std::fs::read_to_string(app.service.engine().thread_path(&thread_id)).unwrap();
+    let log = std::fs::read_to_string(app.service.engine().test_thread_path(&thread_id)).unwrap();
     assert!(!log.contains("AUTH-LIVE"));
     assert_eq!(app.model.calls(), 1);
 

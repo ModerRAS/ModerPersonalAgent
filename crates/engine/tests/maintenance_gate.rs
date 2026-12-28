@@ -13,7 +13,7 @@ use std::time::Duration;
 use personal_agent_engine::{
     backup_engine, restore_backup, sha256_json, verify_backup, ActorManager, ApprovalStatus,
     BudgetState, EffectKind, EffectOutcome, EffectStatus, Engine, EngineError, EngineOptions,
-    MessageDraft, RunStatus, WaitKind,
+    MaintenanceWriteGuard, MessageDraft, RunStatus, WaitKind,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::Connection;
@@ -103,19 +103,42 @@ async fn lock_database_for_writes(engine: &Engine) -> SqliteConnection {
     connection
 }
 
-/// Observe that the Engine's single pooled connection is checked out by the
-/// eager writer. A writer can only reach this point after acquiring its gate
-/// admission, so this is a deterministic in-flight signal.
-async fn wait_until_engine_connection_is_checked_out(engine: &Engine) {
-    for _ in 0..10_000 {
-        if engine.db().size() == 1 && engine.db().num_idle() == 0 {
-            return;
+async fn wait_for_admitted_writer_to_drain<T>(
+    engine: &Engine,
+    writer: &tokio::task::JoinHandle<T>,
+) -> tokio::task::JoinHandle<Result<MaintenanceWriteGuard, EngineError>> {
+    // Establish the checkpoint with public APIs only. Once the eager writer
+    // owns an admission, begin_maintenance stays pending while it drains.
+    // Before that it returns a guard immediately; drop that probe and yield
+    // the writer. A pending maintenance task is thus the observable evidence
+    // the writer was admitted, without exposing the Engine's connection pool.
+    // (`submit_user_message` also calls internal cold reads; maintenance must
+    // wait rather than let those nested calls deadlock on the gate.)
+    let admission_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let maintenance_engine = engine.clone();
+        let mut candidate =
+            tokio::spawn(async move { maintenance_engine.begin_maintenance().await });
+        match timeout(Duration::from_millis(75), &mut candidate).await {
+            Ok(outcome) => {
+                let guard = outcome
+                    .expect("maintenance probe task panicked")
+                    .expect("maintenance unavailable before the writer was admitted");
+                drop(guard);
+                assert!(
+                    !writer.is_finished(),
+                    "writer finished under the external lock"
+                );
+                assert!(
+                    tokio::time::Instant::now() < admission_deadline,
+                    "writer never acquired gate admission"
+                );
+                tokio::task::yield_now().await;
+            }
+            Err(_) => return candidate,
         }
-        tokio::task::yield_now().await;
     }
-    panic!("the eager writer never checked out the Engine's database connection");
 }
-
 #[tokio::test]
 async fn begin_maintenance_drains_an_admitted_write_and_surfaces_conflict() {
     let (_dir, engine) = open_engine().await;
@@ -129,21 +152,9 @@ async fn begin_maintenance_drains_an_admitted_write_and_surfaces_conflict() {
             .submit_user_message(&writer_thread, "committed before maintenance")
             .await
     });
-    wait_until_engine_connection_is_checked_out(&engine).await;
+    let maintenance = wait_for_admitted_writer_to_drain(&engine, &writer).await;
     assert!(
-        !writer.is_finished(),
-        "writer finished under the external lock"
-    );
-
-    // `submit_user_message` already owns a gate admission. It calls internal
-    // cold reads while it runs; a maintenance claim must wait for it rather
-    // than letting those nested calls deadlock on the gate.
-    let maintenance_engine = engine.clone();
-    let mut maintenance = tokio::spawn(async move { maintenance_engine.begin_maintenance().await });
-    assert!(
-        timeout(Duration::from_millis(75), &mut maintenance)
-            .await
-            .is_err(),
+        !maintenance.is_finished(),
         "begin_maintenance returned before the admitted write completed"
     );
     // The draining maintenance window already owns the claim, so a second
@@ -686,18 +697,14 @@ async fn cancelled_waiters_and_a_cancelled_drain_leave_the_gate_reusable() {
     let mut lock = lock_database_for_writes(&engine).await;
     let writer_engine = engine.clone();
     let mut writer = tokio::spawn(async move { writer_engine.create_agent("during drain").await });
-    wait_until_engine_connection_is_checked_out(&engine).await;
     assert!(
         !writer.is_finished(),
         "writer finished under the external lock"
     );
 
-    let maintenance_engine = engine.clone();
-    let mut maintenance = tokio::spawn(async move { maintenance_engine.begin_maintenance().await });
+    let maintenance = wait_for_admitted_writer_to_drain(&engine, &writer).await;
     assert!(
-        timeout(Duration::from_millis(75), &mut maintenance)
-            .await
-            .is_err(),
+        !maintenance.is_finished(),
         "maintenance returned while a write was still in flight"
     );
     // The first claim is still held; a competing request fails immediately.

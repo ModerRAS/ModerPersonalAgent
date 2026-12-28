@@ -5,6 +5,9 @@ use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 
+mod common;
+use common::TestStorage;
+
 use personal_agent_engine::{
     sha256_json, Engine, EngineError, EngineOptions, ListCursor, MessageDraft, MessageEntry,
     ThreadRecord, MAX_LIST_PAGE_LIMIT, MAX_MESSAGE_PAGE_LIMIT,
@@ -35,7 +38,7 @@ async fn thread_with_messages(engine: &Engine, count: usize) -> (String, Vec<Mes
 fn append_raw(engine: &Engine, thread_id: &str, bytes: &[u8]) {
     let mut file = OpenOptions::new()
         .append(true)
-        .open(engine.thread_path(thread_id))
+        .open(engine.test_thread_path(thread_id))
         .unwrap();
     file.write_all(bytes).unwrap();
     file.sync_all().unwrap();
@@ -363,7 +366,7 @@ async fn thread_list_pages_use_a_stable_tie_breaking_keyset() {
     // Force identical timestamps so only the id tie-breaker orders the page.
     sqlx::query("UPDATE threads SET created_at = 500 WHERE owner_agent_id = ?")
         .bind(&agent.id)
-        .execute(engine.db())
+        .execute(&engine.test_db())
         .await
         .unwrap();
     let all = engine.list_threads(&agent.id).await.unwrap();
@@ -469,7 +472,7 @@ async fn run_and_approval_list_pages_are_bounded_and_stable() {
     // Tie every run timestamp so the id tie-breaker carries the keyset.
     sqlx::query("UPDATE runs SET created_at = 700 WHERE thread_id = ?")
         .bind(&thread.id)
-        .execute(engine.db())
+        .execute(&engine.test_db())
         .await
         .unwrap();
     let runs = engine.list_runs(&thread.id).await.unwrap();
@@ -559,7 +562,7 @@ async fn run_and_approval_list_pages_are_bounded_and_stable() {
     }
     sqlx::query("UPDATE approvals SET requested_at = 800 WHERE run_id = ?")
         .bind(&running.id)
-        .execute(engine.db())
+        .execute(&engine.test_db())
         .await
         .unwrap();
     let approvals = engine.approvals_for_run(&running.id).await.unwrap();

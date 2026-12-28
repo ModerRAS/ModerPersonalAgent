@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod support;
+use support::TestStorage;
+
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
@@ -137,7 +140,7 @@ impl AuthApp {
             other => panic!("unexpected table {other}"),
         };
         sqlx::query_scalar::<_, i64>(sql)
-            .fetch_one(self.service.engine().db())
+            .fetch_one(&self.service.engine().test_db())
             .await
             .expect("count rows")
     }
@@ -1366,7 +1369,7 @@ async fn logout_requires_csrf_revokes_the_session_and_clears_both_cookies() {
     let revoked_at: Option<i64> =
         sqlx::query("SELECT revoked_at FROM v2_operator_sessions WHERE token_hash = ?")
             .bind(sha256_hex_text(&cookies.session))
-            .fetch_one(app.service.engine().db())
+            .fetch_one(&app.service.engine().test_db())
             .await
             .map(|row| row.get::<Option<i64>, _>("revoked_at"))
             .expect("session row exists");
@@ -1462,7 +1465,7 @@ async fn expired_sessions_are_rejected_by_the_injected_clock_and_cleaned_on_next
     let old_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM v2_operator_sessions WHERE token_hash = ?")
             .bind(sha256_hex_text(&cookies.session))
-            .fetch_one(app.service.engine().db())
+            .fetch_one(&app.service.engine().test_db())
             .await
             .unwrap();
     assert_eq!(
@@ -1603,7 +1606,7 @@ async fn session_rows_store_only_hashes_and_sqlite_files_contain_no_plaintext_se
     let row = sqlx::query(
         "SELECT token_hash, csrf_hash, operator, created_at, expires_at, revoked_at FROM v2_operator_sessions",
     )
-    .fetch_one(app.service.engine().db())
+    .fetch_one(&app.service.engine().test_db())
     .await
     .expect("one session row");
     let token_hash: String = row.get("token_hash");
@@ -2085,7 +2088,7 @@ async fn maintenance_guard_blocks_login_schema_and_persistence_until_release() {
     let table_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'v2_operator_sessions'",
     )
-    .fetch_one(engine.db())
+    .fetch_one(&engine.test_db())
     .await
     .unwrap();
     assert_eq!(
@@ -2108,7 +2111,7 @@ async fn maintenance_guard_blocks_login_schema_and_persistence_until_release() {
     // One login persists exactly one row, hashed, after the release.
     let row: (String, String) =
         sqlx::query_as("SELECT token_hash, csrf_hash FROM v2_operator_sessions")
-            .fetch_one(engine.db())
+            .fetch_one(&engine.test_db())
             .await
             .expect("login must persist one session row");
     assert_eq!(row.0, sha256_hex_text(&cookies.session));
@@ -2177,7 +2180,7 @@ async fn maintenance_guard_blocks_logout_revoke_while_session_reads_stay_availab
     let revoked_at: Option<i64> =
         sqlx::query_scalar("SELECT revoked_at FROM v2_operator_sessions WHERE token_hash = ?")
             .bind(&session_hash)
-            .fetch_one(engine.db())
+            .fetch_one(&engine.test_db())
             .await
             .expect("session row exists");
     assert_eq!(
@@ -2201,7 +2204,7 @@ async fn maintenance_guard_blocks_logout_revoke_while_session_reads_stay_availab
     let revoked_at: Option<i64> =
         sqlx::query_scalar("SELECT revoked_at FROM v2_operator_sessions WHERE token_hash = ?")
             .bind(&session_hash)
-            .fetch_one(engine.db())
+            .fetch_one(&engine.test_db())
             .await
             .expect("session row exists");
     assert_eq!(revoked_at, Some(BASE_MS), "logout must persist revocation");

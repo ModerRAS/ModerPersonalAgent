@@ -298,7 +298,8 @@ no wildcard origin or credential-sharing policy is added.
 
 ### Durable sessions and storage
 
-- Sessions live in the V2 SQLite database (`engine.db()`), table
+- Sessions live in the V2 SQLite database, managed through Engine's typed
+  operator-session APIs (no raw Engine database handle is public), table
   `v2_operator_sessions`, created lazily with `CREATE TABLE IF NOT EXISTS` and
   an expiry index on first auth use; no engine schema edit or migration is
   needed. Columns: `token_hash TEXT PRIMARY KEY`, `csrf_hash TEXT NOT NULL`,

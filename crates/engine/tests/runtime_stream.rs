@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::StreamExt;
 use personal_agent_agent_loop::{CancelToken, ModelClient, ModelError, ModelRequest};
+mod common;
+use common::TestStorage;
+
 use personal_agent_engine::{
     DeltaKind, Engine, EngineOptions, EntryStatus, MessageRole, RunDriver, RunStatus,
     RunStreamEvent, RUN_STREAM_CAPACITY,
@@ -197,7 +200,7 @@ fn assert_not_persisted(dir: &Path, sentinel: &str) {
 }
 
 fn assert_jsonl_has_no_delta_records(engine: &Engine, thread_id: &str) {
-    let log = std::fs::read_to_string(engine.thread_path(thread_id)).unwrap();
+    let log = std::fs::read_to_string(engine.test_thread_path(thread_id)).unwrap();
     for line in log.lines() {
         let record: Value = serde_json::from_str(line).unwrap();
         let kind = record["type"].as_str().unwrap_or_default();

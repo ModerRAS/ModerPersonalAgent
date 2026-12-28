@@ -2,6 +2,9 @@ use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+mod common;
+use common::TestStorage;
+
 use personal_agent_engine::ContentPart;
 use personal_agent_engine::{
     backup_engine, collect_garbage, restore_backup, verify_backup, Engine, EngineError,
@@ -68,9 +71,9 @@ async fn backup_verifies_and_restores_database_threads_and_objects() {
         .submit_user_message(&thread_id, "备份里的消息")
         .await
         .unwrap();
-    let leaf = engine.objects().put(b"leaf bytes").unwrap();
+    let leaf = engine.test_objects().put(b"leaf bytes").unwrap();
     let root_object = engine
-        .objects()
+        .test_objects()
         .put_json(&json!({
             "object_schema": OBJECT_GRAPH_SCHEMA,
             "object_refs": [&leaf.sha256],
@@ -80,7 +83,7 @@ async fn backup_verifies_and_restores_database_threads_and_objects() {
     let artifact =
         append_artifact(&engine, &thread_id, &root_object.sha256, root_object.bytes).await;
     let before_messages = engine.read_thread_messages(&thread_id).await.unwrap();
-    let root_object_bytes = engine.objects().get(&root_object.sha256).unwrap();
+    let root_object_bytes = engine.test_objects().get(&root_object.sha256).unwrap();
     let _ = submitted;
 
     let target = root.path().join("backup-a");
@@ -126,9 +129,12 @@ async fn backup_verifies_and_restores_database_threads_and_objects() {
         restored.read_thread_messages(&thread_id).await.unwrap(),
         before_messages
     );
-    assert_eq!(restored.objects().get(&leaf.sha256).unwrap(), b"leaf bytes");
     assert_eq!(
-        restored.objects().get(&root_object.sha256).unwrap(),
+        restored.test_objects().get(&leaf.sha256).unwrap(),
+        b"leaf bytes"
+    );
+    assert_eq!(
+        restored.test_objects().get(&root_object.sha256).unwrap(),
         root_object_bytes
     );
     // The restored data directory is writable and continues from the same head.
@@ -251,9 +257,9 @@ async fn restore_validates_object_graph_and_jsonl_before_publish() {
     let data = root.path().join("data");
     let engine = open_at(&data).await;
     let thread_id = make_thread(&engine).await;
-    let leaf = engine.objects().put(b"referenced leaf").unwrap();
+    let leaf = engine.test_objects().put(b"referenced leaf").unwrap();
     let container = engine
-        .objects()
+        .test_objects()
         .put_json(&json!({"object_schema": OBJECT_GRAPH_SCHEMA, "object_refs": [leaf.sha256]}))
         .unwrap();
     append_artifact(&engine, &thread_id, &container.sha256, container.bytes).await;
@@ -346,17 +352,20 @@ async fn gc_keeps_reachable_graph_extra_roots_and_recent_objects() {
         .submit_user_message(&thread_id, "引用对象")
         .await
         .unwrap();
-    let leaf = engine.objects().put(b"reachable leaf").unwrap();
+    let leaf = engine.test_objects().put(b"reachable leaf").unwrap();
     let container = engine
-        .objects()
+        .test_objects()
         .put_json(&json!({"object_schema": OBJECT_GRAPH_SCHEMA, "object_refs": [leaf.sha256]}))
         .unwrap();
     append_artifact(&engine, &thread_id, &container.sha256, container.bytes).await;
-    let extra = engine.objects().put(b"kept by caller root").unwrap();
-    let orphan_old = engine.objects().put(b"old orphan").unwrap();
-    let orphan_recent = engine.objects().put(b"recent orphan").unwrap();
+    let extra = engine.test_objects().put(b"kept by caller root").unwrap();
+    let orphan_old = engine.test_objects().put(b"old orphan").unwrap();
+    let orphan_recent = engine.test_objects().put(b"recent orphan").unwrap();
     let old = Duration::from_secs(7_200);
-    set_age(&engine.objects().path_for(&orphan_old.sha256).unwrap(), old);
+    set_age(
+        &engine.test_objects().path_for(&orphan_old.sha256).unwrap(),
+        old,
+    );
     let options = GcOptions {
         grace_ms: 3_600_000,
         dry_run: true,
@@ -377,7 +386,7 @@ async fn gc_keeps_reachable_graph_extra_roots_and_recent_objects() {
     );
     assert_eq!(dry.reclaimed_bytes, orphan_old.bytes);
     assert!(engine
-        .objects()
+        .test_objects()
         .path_for(&orphan_old.sha256)
         .unwrap()
         .exists());
@@ -395,16 +404,19 @@ async fn gc_keeps_reachable_graph_extra_roots_and_recent_objects() {
     assert!(!applied.dry_run);
     assert_eq!(applied.deleted_objects, dry.deleted_objects);
     assert!(!engine
-        .objects()
+        .test_objects()
         .path_for(&orphan_old.sha256)
         .unwrap()
         .exists());
     for kept in [&container, &leaf, &extra, &orphan_recent] {
-        assert!(engine.objects().get(&kept.sha256).is_ok());
+        assert!(engine.test_objects().get(&kept.sha256).is_ok());
     }
     // Once the remaining orphan is older than the grace window it is collected.
     set_age(
-        &engine.objects().path_for(&orphan_recent.sha256).unwrap(),
+        &engine
+            .test_objects()
+            .path_for(&orphan_recent.sha256)
+            .unwrap(),
         old,
     );
     let final_pass = collect_garbage(
@@ -434,9 +446,12 @@ async fn gc_refuses_missing_or_corrupt_references_without_deleting_anything() {
     let data = root.path().join("data");
     let engine = open_at(&data).await;
     let thread_id = make_thread(&engine).await;
-    let orphan = engine.objects().put(b"must survive failed GC").unwrap();
+    let orphan = engine
+        .test_objects()
+        .put(b"must survive failed GC")
+        .unwrap();
     set_age(
-        &engine.objects().path_for(&orphan.sha256).unwrap(),
+        &engine.test_objects().path_for(&orphan.sha256).unwrap(),
         Duration::from_secs(7_200),
     );
     let missing = "a".repeat(64);
@@ -452,7 +467,7 @@ async fn gc_refuses_missing_or_corrupt_references_without_deleting_anything() {
     .await
     .unwrap_err();
     assert!(matches!(error, EngineError::Integrity(_)), "{error:?}");
-    assert!(engine.objects().get(&orphan.sha256).is_ok());
+    assert!(engine.test_objects().get(&orphan.sha256).is_ok());
     let bad_root = "not-a-hash".to_string();
     let error = collect_garbage(
         &engine,
@@ -465,26 +480,26 @@ async fn gc_refuses_missing_or_corrupt_references_without_deleting_anything() {
     .await
     .unwrap_err();
     assert!(matches!(error, EngineError::Integrity(_)), "{error:?}");
-    assert!(engine.objects().get(&orphan.sha256).is_ok());
+    assert!(engine.test_objects().get(&orphan.sha256).is_ok());
 
     // Restore the referenced object, then corrupt its bytes (hash no longer matches).
-    let good = engine.objects().put(b"original bytes").unwrap();
+    let good = engine.test_objects().put(b"original bytes").unwrap();
     // The earlier missing ref differs, so use a fresh fixture directory for the corruption case.
     let data2 = root.path().join("data2");
     let engine2 = open_at(&data2).await;
     let thread2 = make_thread(&engine2).await;
-    let stored = engine2.objects().put(b"good object bytes").unwrap();
+    let stored = engine2.test_objects().put(b"good object bytes").unwrap();
     append_artifact(&engine2, &thread2, &stored.sha256, stored.bytes).await;
     let orphan2 = engine2
-        .objects()
+        .test_objects()
         .put(b"must also survive corruption")
         .unwrap();
     set_age(
-        &engine2.objects().path_for(&orphan2.sha256).unwrap(),
+        &engine2.test_objects().path_for(&orphan2.sha256).unwrap(),
         Duration::from_secs(7_200),
     );
     fs::write(
-        engine2.objects().path_for(&stored.sha256).unwrap(),
+        engine2.test_objects().path_for(&stored.sha256).unwrap(),
         b"tampered bytes",
     )
     .unwrap();
@@ -500,7 +515,7 @@ async fn gc_refuses_missing_or_corrupt_references_without_deleting_anything() {
     .unwrap_err();
     assert!(matches!(error, EngineError::Integrity(_)), "{error:?}");
     assert!(engine2
-        .objects()
+        .test_objects()
         .path_for(&orphan2.sha256)
         .unwrap()
         .exists());

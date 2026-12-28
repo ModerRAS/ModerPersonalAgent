@@ -8,6 +8,9 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod support;
+use support::TestStorage;
+
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
@@ -107,7 +110,7 @@ fn ids(body: &Value, key: &str) -> Vec<String> {
 fn append_raw(engine: &Engine, thread_id: &str, bytes: &[u8]) {
     let mut file = OpenOptions::new()
         .append(true)
-        .open(engine.thread_path(thread_id))
+        .open(engine.test_thread_path(thread_id))
         .unwrap();
     file.write_all(bytes).unwrap();
     file.sync_all().unwrap();
@@ -399,7 +402,7 @@ async fn thread_list_is_bounded_and_keyset_paginated() {
     }
     sqlx::query("UPDATE threads SET created_at = 500 WHERE owner_agent_id = ?")
         .bind(&agent.id)
-        .execute(app.engine.db())
+        .execute(&app.engine.test_db())
         .await
         .unwrap();
 
@@ -531,7 +534,7 @@ async fn run_and_approval_lists_are_bounded_and_keyset_paginated() {
     }
     sqlx::query("UPDATE runs SET created_at = 700 WHERE thread_id = ?")
         .bind(&thread.id)
-        .execute(app.engine.db())
+        .execute(&app.engine.test_db())
         .await
         .unwrap();
     let expected_runs: Vec<String> = app
@@ -619,7 +622,7 @@ async fn run_and_approval_lists_are_bounded_and_keyset_paginated() {
     }
     sqlx::query("UPDATE approvals SET requested_at = 800 WHERE run_id = ?")
         .bind(&running.id)
-        .execute(app.engine.db())
+        .execute(&app.engine.test_db())
         .await
         .unwrap();
     let expected_approvals: Vec<String> = app

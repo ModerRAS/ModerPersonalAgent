@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use personal_agent_engine::{
     ContentPart, Engine, EngineOptions, EntryStatus, MaintenanceLease, MessageDraft, MessageEntry,
-    MessageRole,
+    MessageRole, ObjectStore,
 };
 use serde_json::Value;
 
@@ -54,6 +54,12 @@ fn set_age(path: &Path, age: Duration) {
         .unwrap();
 }
 
+/// Test-owned object storage over the persisted directory. This is the public
+/// lower-level store, not an Engine storage handle and not gated by its writes.
+fn fixture_objects(engine: &Engine) -> ObjectStore {
+    ObjectStore::open(engine.data_dir().join("objects")).unwrap()
+}
+
 async fn seed_artifact_thread(engine: &Engine, label: &str) -> (String, String, Vec<MessageEntry>) {
     let agent_name = format!("ops-agent-{label}");
     let purpose = format!("ops-{label}");
@@ -62,8 +68,7 @@ async fn seed_artifact_thread(engine: &Engine, label: &str) -> (String, String, 
         .create_thread(&agent.id, Some(&purpose))
         .await
         .unwrap();
-    let leaf = engine
-        .objects()
+    let leaf = fixture_objects(engine)
         .put(format!("object bytes for {label}").as_bytes())
         .unwrap();
     let draft = MessageDraft {
@@ -167,7 +172,7 @@ async fn backup_verify_restore_round_trip_through_main_binary() {
         messages
     );
     assert_eq!(
-        reopened.objects().get(&leaf_sha).unwrap(),
+        fixture_objects(&reopened).get(&leaf_sha).unwrap(),
         b"object bytes for round-trip"
     );
 
@@ -205,7 +210,8 @@ async fn gc_dry_run_reports_then_deletes_only_old_unreachable_objects() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
     let engine = open(&data).await;
-    let leaf = engine.objects().put(b"reachable leaf bytes").unwrap();
+    let objects = fixture_objects(&engine);
+    let leaf = objects.put(b"reachable leaf bytes").unwrap();
     let agent = engine.create_agent("ops-gc-agent").await.unwrap();
     let thread = engine.create_thread(&agent.id, None).await.unwrap();
     let draft = MessageDraft {
@@ -224,14 +230,14 @@ async fn gc_dry_run_reports_then_deletes_only_old_unreachable_objects() {
         metadata: None,
     };
     engine.append_message(&thread.id, draft).await.unwrap();
-    let orphan_old = engine.objects().put(b"old orphan bytes").unwrap();
-    let extra_old = engine.objects().put(b"caller-root old bytes").unwrap();
-    let orphan_recent = engine.objects().put(b"recent orphan bytes").unwrap();
+    let orphan_old = objects.put(b"old orphan bytes").unwrap();
+    let extra_old = objects.put(b"caller-root old bytes").unwrap();
+    let orphan_recent = objects.put(b"recent orphan bytes").unwrap();
     let old = Duration::from_secs(7200);
-    let orphan_path = engine.objects().path_for(&orphan_old.sha256).unwrap();
-    let extra_path = engine.objects().path_for(&extra_old.sha256).unwrap();
-    let recent_path = engine.objects().path_for(&orphan_recent.sha256).unwrap();
-    let leaf_path = engine.objects().path_for(&leaf.sha256).unwrap();
+    let orphan_path = objects.path_for(&orphan_old.sha256).unwrap();
+    let extra_path = objects.path_for(&extra_old.sha256).unwrap();
+    let recent_path = objects.path_for(&orphan_recent.sha256).unwrap();
+    let leaf_path = objects.path_for(&leaf.sha256).unwrap();
     set_age(&orphan_path, old);
     set_age(&extra_path, old);
     set_age(&leaf_path, old);

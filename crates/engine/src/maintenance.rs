@@ -8,9 +8,10 @@
 //! not acquire that guard themselves, so callers may compose them under one
 //! guard. The guard is in-process only; for other processes or another
 //! `Engine::open` of the same directory, acquire an exclusive
-//! [`crate::MaintenanceLease`] before opening the Engine. Raw `Engine::db()`,
-//! `Engine::objects()` and `Engine::thread_path()` access bypasses the guard
-//! and must not run concurrently. Backups are integrity-protected with
+//! [`crate::MaintenanceLease`] before opening the Engine. Engine exposes no
+//! public raw database, object-store or thread-path handles; access opened
+//! independently of Engine (including via [`Engine::data_dir`]) bypasses the
+//! guard and must not run concurrently. Backups are integrity-protected with
 //! SHA-256 and are not signatures: they do not prove who produced a manifest.
 
 use std::collections::{BTreeMap, BTreeSet};

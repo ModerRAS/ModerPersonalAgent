@@ -46,7 +46,6 @@ pub struct Engine {
 struct EngineInner {
     data_dir: PathBuf,
     db: SqlitePool,
-    objects: ObjectStore,
     thread_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     gate: Arc<WriteGate>,
 }
@@ -59,7 +58,9 @@ impl Engine {
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(data_dir.join("threads"))?;
         std::fs::create_dir_all(data_dir.join("staging"))?;
-        let objects = ObjectStore::open(data_dir.join("objects"))?;
+        // Materialise the canonical directory for controlled maintenance APIs.
+        // Engine deliberately keeps no raw ObjectStore accessor for embedders.
+        ObjectStore::open(data_dir.join("objects"))?;
         let db_path = data_dir.join("agent.db");
         let connect_options = SqliteConnectOptions::new()
             .filename(&db_path)
@@ -90,7 +91,6 @@ impl Engine {
             inner: Arc::new(EngineInner {
                 data_dir,
                 db,
-                objects,
                 thread_locks: Mutex::new(HashMap::new()),
                 gate: Arc::new(WriteGate::new()),
             }),
@@ -103,12 +103,23 @@ impl Engine {
         &self.inner.data_dir
     }
 
-    pub fn objects(&self) -> &ObjectStore {
-        &self.inner.objects
+    /// Raw SQLite pool for trusted engine modules and unit tests only.
+    /// External health checks use [`Engine::health_check`]; persistence uses
+    /// typed Engine methods, and graceful shutdown uses [`Engine::close`].
+    pub(crate) fn db(&self) -> &SqlitePool {
+        &self.inner.db
     }
 
-    pub fn db(&self) -> &SqlitePool {
-        &self.inner.db
+    /// Close the shared SQLite pool for this Engine and all of its clones.
+    ///
+    /// Waits for checked-out connections to return; calling it again is
+    /// harmless. Later database operations, including [`Engine::health_check`],
+    /// fail with [`EngineError::Database`]. This is only a connection lifecycle
+    /// operation: it does not acquire the maintenance write gate, drain an
+    /// [`ActorManager`](crate::ActorManager), cancel Runs, delete data, or close
+    /// callers' independent database or object-store handles.
+    pub async fn close(&self) {
+        self.inner.db.close().await;
     }
 
     /// Perform a read-only liveness probe against this Engine's existing
@@ -156,10 +167,10 @@ impl Engine {
     /// admission, not after they have started writing.
     ///
     /// The gate is in-process only. It does not replace
-    /// [`crate::MaintenanceLease`] for cross-process exclusion, and it does
-    /// not cover raw access through [`Engine::db`], [`Engine::objects`], or
-    /// [`Engine::thread_path`], nor another `Engine::open` of the same
-    /// directory. Hold this guard while calling `backup_engine` or
+    /// [`crate::MaintenanceLease`] for cross-process exclusion. Engine exposes
+    /// no public raw database, object-store or thread-path handles, but a
+    /// second `Engine::open` or files opened independently via
+    /// [`Engine::data_dir`] still bypass it. Hold this guard while calling `backup_engine` or
     /// `collect_garbage` for a live Engine; those functions themselves keep
     /// their existing offline contract and do not take this gate.
     pub async fn begin_maintenance(&self) -> Result<MaintenanceWriteGuard, EngineError> {
@@ -184,7 +195,9 @@ impl Engine {
             .clone()
     }
 
-    pub fn thread_path(&self, thread_id: &str) -> PathBuf {
+    /// Canonical JSONL path for trusted engine modules and unit tests only.
+    /// External readers use [`Engine::read_thread_messages`] or its paged form.
+    pub(crate) fn thread_path(&self, thread_id: &str) -> PathBuf {
         self.inner
             .data_dir
             .join("threads")

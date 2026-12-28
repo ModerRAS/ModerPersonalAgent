@@ -1,3 +1,6 @@
+mod common;
+use common::TestStorage;
+
 use personal_agent_engine::{
     sha256_json, EffectKind, EffectOutcome, EffectStatus, Engine, EngineError, EngineOptions,
     MessageEntry, RunStatus, WaitKind,
@@ -39,7 +42,7 @@ async fn clean_schema_and_user_message_are_durable() {
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].status, RunStatus::Pending);
     assert_eq!(runs[0].base_seq, 1);
-    let raw = std::fs::read(engine.thread_path(&thread_id)).unwrap();
+    let raw = std::fs::read(engine.test_thread_path(&thread_id)).unwrap();
     assert!(raw.ends_with(b"\n"));
     assert!(!String::from_utf8_lossy(&raw).contains("你好，世界") || raw.len() > 100);
     // A normal reopen sees the same committed data and intent history.
@@ -57,7 +60,7 @@ async fn clean_schema_and_user_message_are_durable() {
         "SELECT COUNT(*) FROM log_intents WHERE thread_id = ? AND state = 'committed'",
     )
     .bind(&thread_id)
-    .fetch_one(reopened.db())
+    .fetch_one(&reopened.test_db())
     .await
     .unwrap();
     assert_eq!(committed, 1);
@@ -78,7 +81,7 @@ async fn agent_requires_active_for_threads_and_purpose_is_unique() {
     ));
     sqlx::query("UPDATE agents SET status = 'archived' WHERE id = ?")
         .bind(&agent.id)
-        .execute(engine.db())
+        .execute(&engine.test_db())
         .await
         .unwrap();
     assert!(matches!(
@@ -291,7 +294,7 @@ async fn prepared_intent_rolls_forward_after_append_and_rolls_back_partial_line(
     use personal_agent_engine::{ContentPart, MessageRole, ThreadLog};
     let (_dir, engine) = open().await;
     let (agent_id, thread_id) = active_thread(&engine).await;
-    let log_path = engine.thread_path(&thread_id);
+    let log_path = engine.test_thread_path(&thread_id);
     let log = ThreadLog::attach(&log_path, &thread_id);
     let base_bytes = std::fs::metadata(&log_path).unwrap().len();
     let info = engine.get_thread(&thread_id).await.unwrap();
@@ -321,7 +324,7 @@ async fn prepared_intent_rolls_forward_after_append_and_rolls_back_partial_line(
         .bind(line.len() as i64)
         .bind(1_i64)
         .bind(1_i64)
-        .execute(engine.db())
+        .execute(&engine.test_db())
         .await
         .unwrap();
     // Append completely, then simulate a crash before the DB commit.
@@ -334,7 +337,7 @@ async fn prepared_intent_rolls_forward_after_append_and_rolls_back_partial_line(
     );
     let state: String =
         sqlx::query_scalar("SELECT state FROM log_intents WHERE id = 'intent-roll-forward'")
-            .fetch_one(engine.db())
+            .fetch_one(&engine.test_db())
             .await
             .unwrap();
     assert_eq!(state, "committed");
@@ -372,7 +375,7 @@ async fn prepared_intent_rolls_forward_after_append_and_rolls_back_partial_line(
         .bind(line2.len() as i64)
         .bind(2_i64)
         .bind(2_i64)
-        .execute(engine.db())
+        .execute(&engine.test_db())
         .await
         .unwrap();
     use std::io::Write;
@@ -390,7 +393,7 @@ async fn prepared_intent_rolls_forward_after_append_and_rolls_back_partial_line(
     );
     let state: String =
         sqlx::query_scalar("SELECT state FROM log_intents WHERE id = 'intent-roll-back'")
-            .fetch_one(engine.db())
+            .fetch_one(&engine.test_db())
             .await
             .unwrap();
     assert_eq!(state, "aborted");

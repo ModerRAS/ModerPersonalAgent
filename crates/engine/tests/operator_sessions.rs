@@ -5,6 +5,9 @@
 
 use std::time::Duration;
 
+mod common;
+use common::TestStorage;
+
 use personal_agent_engine::{Engine, EngineError, EngineOptions, OperatorSessionRecord};
 use tokio::time::timeout;
 
@@ -27,7 +30,7 @@ async fn schema_create_find_and_revoke_are_durable_and_idempotent() {
     let index_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_v2_operator_sessions_expires_at'",
     )
-    .fetch_one(engine.db())
+    .fetch_one(&engine.test_db())
     .await
     .unwrap();
     assert_eq!(index_count, 1);
@@ -196,7 +199,7 @@ async fn maintenance_blocks_schema_initialisation_until_release() {
     let table_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'v2_operator_sessions'",
     )
-    .fetch_one(engine.db())
+    .fetch_one(&engine.test_db())
     .await
     .unwrap();
     assert_eq!(table_count, 0);

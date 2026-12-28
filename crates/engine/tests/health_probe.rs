@@ -19,7 +19,9 @@ async fn health_check_reports_a_closed_database_pool() {
     let engine = Engine::open(EngineOptions::new(dir.path())).await.unwrap();
     engine.health_check().await.unwrap();
 
-    engine.db().close().await;
+    engine.close().await;
+    // Closing is idempotent, even though the first call already shut the pool.
+    engine.close().await;
     let error = engine
         .health_check()
         .await

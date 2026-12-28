@@ -10,8 +10,9 @@
 //! This gate is deliberately in-process and advisory with respect to other
 //! processes (or another `Engine::open` handle for the same data directory):
 //! the OS-level [`crate::MaintenanceLease`] remains the cross-process gate.
-//! `Engine::db()`, `Engine::objects()` and `Engine::thread_path()` are raw
-//! accessors that bypass this gate; only supported `Engine` methods are
+//! Engine exposes no public raw database, object-store or thread-path
+//! handles. Another `Engine::open` or files opened independently via
+//! `Engine::data_dir()` bypass this gate; only supported `Engine` methods are
 //! coordinated here.
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -196,9 +197,9 @@ impl Drop for MaintenanceReservation {
 /// second maintenance request fails with [`EngineError::Conflict`]. Dropping
 /// it reopens the gate and wakes waiting writes. The guard owns its claim
 /// (it is not borrowing the engine), so it may be moved across tasks; it is
-/// not `Clone`. It does not coordinate raw `Engine::db()`, `Engine::objects()`
-/// or `Engine::thread_path()` access, other `Engine::open` instances, or other
-/// processes: pair it with an exclusive [`crate::MaintenanceLease`] for those.
+/// not `Clone`. It does not coordinate another `Engine::open` instance or
+/// files opened independently via `Engine::data_dir()`, nor other processes:
+/// pair it with an exclusive [`crate::MaintenanceLease`] for those.
 #[derive(Debug)]
 pub struct MaintenanceWriteGuard {
     gate: Arc<WriteGate>,
