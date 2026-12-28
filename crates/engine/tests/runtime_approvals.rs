@@ -532,9 +532,12 @@ async fn expired_deadline_is_enforced_without_a_decision_and_never_dispatches() 
         Script::Text("model recovered after expiry"),
     ]));
     let backend = Arc::new(ApprovalBackend::new());
-    // Generous slack so creating the Run/wait/approval on a slow CI disk cannot
-    // accidentally cross the deadline before the preliminary assertions.
-    let deadline = now_millis() as i64 + 500;
+    // Generous slack so creating the Run/wait/approval under a loaded machine
+    // (all workspace test binaries and real subprocess fixtures in parallel)
+    // cannot accidentally cross the deadline before the preliminary assertions.
+    // This 5s window is only test setup tolerance; expiry is still exercised by
+    // the real wall clock crossing this durable deadline below.
+    let deadline = now_millis() as i64 + 5_000;
     backend.require("risky", policy().with_expires_at(deadline));
     let d = driver(&engine, model.clone(), backend.clone());
 
@@ -547,7 +550,7 @@ async fn expired_deadline_is_enforced_without_a_decision_and_never_dispatches() 
 
     // No explicit decide_approval call: the wall clock passes expires_at and
     // resume_waiting enforces the deadline itself.
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    tokio::time::sleep(Duration::from_millis(5_100)).await;
     let finished = d.resume_waiting(&run_id).await.unwrap().unwrap();
     assert_eq!(finished.run.status, RunStatus::Completed);
     assert_eq!(

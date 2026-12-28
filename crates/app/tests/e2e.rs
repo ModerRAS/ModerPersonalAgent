@@ -16,6 +16,7 @@ use personal_agent_database::repo::{
 use personal_agent_database::{Database, DatabaseSettings};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 /// Cold-compiled Windows runners and CI can take well beyond 15 seconds to
 /// start all concurrent app processes and finish their first SQLite WAL setup.
@@ -774,6 +775,44 @@ async fn cancel_while_the_model_call_is_still_running() {
     }
     let running_id =
         running_id.unwrap_or_else(|| panic!("没有观察到 running Run\n{}", server.logs()));
+
+    // `GET /runs` exposes Running as soon as the runtime claims the run, before
+    // it inserts the model request or enters the provider. Reproduce the
+    // intended checkpoint deterministically: only cancel after the durable
+    // `model_requests` row has entered `started`, which happens immediately
+    // before the provider call and stays so throughout the 3s mock delay.
+    // Reading the WAL through a separate read-only pool does not change the
+    // server or the request; without this wait a loaded machine can cancel in
+    // the preparation window and correctly receive `assistant_message: null`.
+    let observer = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(server.db_path())
+                .read_only(true)
+                .busy_timeout(Duration::from_secs(2)),
+        )
+        .await
+        .expect("open read-only model-request observer");
+    let model_started_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let started: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM model_requests WHERE agent_run_id = ?1 AND status = 'started'",
+        )
+        .bind(&running_id)
+        .fetch_one(&observer)
+        .await
+        .expect("query in-flight model request");
+        if started == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < model_started_deadline,
+            "model request never entered started; last count {started}\n{}",
+            server.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let (status, cancelled, _) = send(
         &client,
         "POST",
@@ -789,6 +828,15 @@ async fn cancel_while_the_model_call_is_still_running() {
     let outcome: Value = response.json().await.unwrap();
     assert_eq!(outcome["run"]["status"], "cancelled");
     assert_eq!(outcome["assistant_message"]["content"], "echo: 请取消");
+    let model_request: (String, Option<String>) =
+        sqlx::query_as("SELECT status, error_json FROM model_requests WHERE agent_run_id = ?1")
+            .bind(&running_id)
+            .fetch_one(&observer)
+            .await
+            .expect("settled model request after cancellation");
+    assert_eq!(model_request.0, "succeeded");
+    assert_eq!(model_request.1, None);
+    observer.close().await;
     let _ = server;
 }
 
