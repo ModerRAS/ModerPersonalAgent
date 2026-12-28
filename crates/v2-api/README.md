@@ -82,6 +82,7 @@ The `200` JSON object is `{"effect_key": ..., "status": "not_enqueued" | "non_te
 | GET | `/v2/threads/{id}/runs?limit=&cursor=` | optional `limit`, opaque `cursor` | `200 {thread_id, runs, has_more, next_cursor}` ordered by `(created_at, id)`; see Pagination |
 | GET | `/v2/threads/{id}/events` | optional `?after_seq=<seq>`; optional `Last-Event-ID` header | `200 text/event-stream`: committed `message`/`run` events plus ephemeral, non-replayed `delta`/`delta_gap` events (see below) |
 | GET | `/v2/runs/{id}` | — | `200 RunDto` |
+| GET | `/v2/budgets/outstanding` | — | `200 {reserved_micros, settled_micros}`: authenticated, read-only global sums of the durable Engine budget ledger (unresolved holds vs final charges); does not reserve, settle or release |
 | POST | `/v2/runs/{id}/cancel` | — | `200 RunDto` (durable cancel + live driver token via the thread actor) |
 | GET | `/v2/runs/{id}/approvals?limit=&cursor=` | optional `limit`, opaque `cursor` | `200 {run_id, approvals, has_more, next_cursor}` ordered by `(requested_at, id)`; see Pagination |
 | GET | `/v2/approvals/{id}` | — | `200 ApprovalDto` |
@@ -545,13 +546,13 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **78 tests** in the current
-package run: 16 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
+`cargo test --offline -p personal-agent-v2-api` — **80 tests** in the current
+package run: 17 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
 allowlist/approval/error/timeout/extreme-boundary/artifact-delivery/
-deterministic-effect-id pure-mapping tests + 1 DTO serialization contract + 1 production-http storage-boundary source guard), 28
+deterministic-effect-id pure-mapping tests + 2 DTO serialization contracts for worker-effect and budget snapshots + 1 production-http storage-boundary source guard), 29
 real-HTTP/SSE tests in `tests/api.rs`, 18 real-HTTP session-auth tests in
 `tests/auth.rs`, 7 pagination tests in `tests/pagination.rs`, and 9 real Brain
-gRPC / router integration tests in `tests/worker_tools.rs`. The real-HTTP suite includes `/healthz` returning 200 while the in-process maintenance gate is held, then the stable, detail-free 503 `unavailable` response after the Engine SQLite pool is closed. The direct-process test uses the actual Worker runner
+gRPC / router integration tests in `tests/worker_tools.rs`. The real-HTTP suite includes `/healthz` returning 200 while the in-process maintenance gate is held, then the stable, detail-free 503 `unavailable` response after the Engine SQLite pool is closed. `budget_outstanding_reflects_durable_ledger_states_but_never_changes_them` drives real durable Engine runs and holds on two threads, then verifies bearer protection, zero sums, unresolved holds versus settled charges, partial and idempotent settlement, release of an uncharged hold, and unchanged ledgers after public GETs; it also checks the fail-closed internal error after closing the Engine pool. The direct-process test uses the actual Worker runner
 and OS processes for inline success (zero exit), definitive failure (nonzero
 exit), and cancellation only after confirmed process exit; it also checks the
 `Arc<dyn ToolBackend>` injection type. Four tests drive a real Engine

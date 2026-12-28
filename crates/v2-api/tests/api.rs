@@ -567,6 +567,144 @@ async fn health_remains_available_during_maintenance_and_fails_closed_on_closed_
 }
 
 #[tokio::test]
+async fn budget_outstanding_reflects_durable_ledger_states_but_never_changes_them() {
+    const TOKEN: &str = "budget-observer-token";
+    let app = setup(Vec::new(), None, Some(TOKEN)).await;
+    let engine = app.service.engine();
+
+    // The read model is protected like every other /v2 route.
+    let (status, body) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+
+    let (status, body) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"reserved_micros": 0, "settled_micros": 0}));
+
+    // Seed the real durable Engine ledger without starting an Actor. The HTTP
+    // read model must reflect each committed transition and never perform one.
+    let agent = engine.create_agent("budget-observer").await.unwrap();
+    let thread = engine.create_thread(&agent.id, None).await.unwrap();
+    let first = engine
+        .submit_user_message(&thread.id, "first budgeted run")
+        .await
+        .unwrap();
+    let first_run = engine
+        .begin_next_run(&thread.id, "budget-observer-test", 30_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_run.id, first.run_id);
+    let first_hold = engine
+        .reserve_budget(&first.run_id, None, "pricing-v1", 60, 100)
+        .await
+        .unwrap();
+
+    let (status, body) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"reserved_micros": 60, "settled_micros": 0}));
+
+    // A settled hold moves to settled_micros once; an identical retry is
+    // idempotent and must not inflate the aggregate. Reading it via HTTP also
+    // leaves the Engine ledger query unchanged.
+    engine.settle_budget(&first_hold.id, 35).await.unwrap();
+    engine.settle_budget(&first_hold.id, 35).await.unwrap();
+    let ledger_before = engine.budget_outstanding().await.unwrap();
+    for _ in 0..2 {
+        let (status, body) = request(
+            &app.router,
+            Method::GET,
+            "/v2/budgets/outstanding",
+            None,
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"reserved_micros": 0, "settled_micros": 35}));
+    }
+    assert_eq!(engine.budget_outstanding().await.unwrap(), ledger_before);
+
+    // A concurrent second Run's hold is counted alongside the first Run's
+    // settled charge, and explicit release of that uncharged hold clears only
+    // its reserved component.
+    let second_thread = engine
+        .create_thread(&agent.id, Some("budget-observer-second"))
+        .await
+        .unwrap();
+    let second = engine
+        .submit_user_message(&second_thread.id, "second budgeted run")
+        .await
+        .unwrap();
+    engine
+        .begin_next_run(&second_thread.id, "budget-observer-test", 30_000)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_hold = engine
+        .reserve_budget(&second.run_id, None, "pricing-v2", 20, 100)
+        .await
+        .unwrap();
+    let (status, body) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"reserved_micros": 20, "settled_micros": 35}));
+
+    engine.release_budget(&second_hold.id).await.unwrap();
+    let (status, body) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"reserved_micros": 0, "settled_micros": 35}));
+
+    // Failure uses the existing detail-free Engine error contract; the client
+    // cannot learn SQL, file paths or connection details from this read model.
+    engine.close().await;
+    let (status, body) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body["error"]["code"], "internal_error");
+    assert_eq!(body["error"]["message"], "internal engine error");
+}
+
+#[tokio::test]
 async fn agents_and_threads_create_list_get_and_invalid_owner_maps_to_404() {
     let app = setup(Vec::new(), None, None).await;
     let agent_a = create_agent(&app.router, "agent-a", None).await;
@@ -1334,6 +1472,7 @@ async fn static_bearer_token_protects_v2_routes_but_health_stays_open() {
         (Method::GET, "/v2/runs/any", None),
         (Method::POST, "/v2/runs/any/cancel", None),
         (Method::GET, "/v2/approvals/any", None),
+        (Method::GET, "/v2/budgets/outstanding", None),
     ];
     for (method, uri, body) in &protected {
         let (status, response) =

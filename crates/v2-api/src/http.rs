@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth;
 use crate::dto::{
-    AgentDto, ApprovalDto, ApprovalListDto, CreateAgentRequest, CreateThreadRequest,
-    DecideApprovalRequest, HealthDto, ListApprovalsQuery, ListMessagesQuery, ListRunsQuery,
-    ListThreadsQuery, MessageListDto, RunDto, RunListDto, SubmitMessageRequest,
+    AgentDto, ApprovalDto, ApprovalListDto, BudgetOutstandingDto, CreateAgentRequest,
+    CreateThreadRequest, DecideApprovalRequest, HealthDto, ListApprovalsQuery, ListMessagesQuery,
+    ListRunsQuery, ListThreadsQuery, MessageListDto, RunDto, RunListDto, SubmitMessageRequest,
     SubmitMessageResponse, ThreadDto, ThreadListDto, WorkerToolEffectDto, WorkerToolEffectQuery,
     WorkerToolEffectResponse,
 };
@@ -264,7 +264,8 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         .route("/runs/:id/cancel", post(cancel_run))
         .route("/runs/:id/approvals", get(list_run_approvals))
         .route("/approvals/:id", get(get_approval))
-        .route("/approvals/:id/decide", post(decide_approval));
+        .route("/approvals/:id/decide", post(decide_approval))
+        .route("/budgets/outstanding", get(get_budget_outstanding));
     if service.has_worker_effect_probe() {
         v2 = v2.route("/worker-tool-effects", get(probe_worker_tool_effect));
     }
@@ -318,6 +319,16 @@ async fn healthz(State(service): State<V2Service>) -> Result<Json<HealthDto>, Ap
             Err(ApiError::unavailable("database health check failed"))
         }
     }
+}
+
+/// `GET /v2/budgets/outstanding` — authenticated, read-only global ledger
+/// snapshot. This reports exposure only; it neither reserves nor settles
+/// budget and is not an admission or spending-limit API.
+async fn get_budget_outstanding(
+    State(service): State<V2Service>,
+) -> Result<Json<BudgetOutstandingDto>, ApiError> {
+    let (reserved_micros, settled_micros) = service.engine().budget_outstanding().await?;
+    Ok(Json((reserved_micros, settled_micros).into()))
 }
 
 /// `POST /v2/agents` `{name}` -> `201 AgentDto`.

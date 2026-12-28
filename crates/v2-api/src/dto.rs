@@ -93,6 +93,24 @@ pub struct HealthDto {
     pub version: &'static str,
 }
 
+/// Operator read-model of the Engine budget ledger, in millionths of a unit.
+/// `reserved_micros` are still-unsettled holds; `settled_micros` are final
+/// charges. Successful settlements are not double-counted in either field.
+#[derive(Debug, Serialize)]
+pub struct BudgetOutstandingDto {
+    pub reserved_micros: i64,
+    pub settled_micros: i64,
+}
+
+impl From<(i64, i64)> for BudgetOutstandingDto {
+    fn from((reserved_micros, settled_micros): (i64, i64)) -> Self {
+        Self {
+            reserved_micros,
+            settled_micros,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct AgentDto {
     pub id: String,
@@ -379,6 +397,20 @@ impl From<WorkerToolEffectProbe> for WorkerToolEffectDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_outstanding_dto_names_both_ledger_sums_and_keeps_zeroes() {
+        let idle = serde_json::to_value(BudgetOutstandingDto::from((0, 0))).unwrap();
+        assert_eq!(
+            idle,
+            serde_json::json!({"reserved_micros": 0, "settled_micros": 0})
+        );
+        let mixed = serde_json::to_value(BudgetOutstandingDto::from((60, 35))).unwrap();
+        assert_eq!(
+            mixed,
+            serde_json::json!({"reserved_micros": 60, "settled_micros": 35})
+        );
+    }
 
     #[test]
     fn worker_effect_dto_keeps_all_probe_states_and_outcomes_explicit() {
