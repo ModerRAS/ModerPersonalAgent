@@ -2,6 +2,8 @@
 //! 未知副作用不会自动重试，也不会继续启动新的步骤。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use personal_agent_common::{AppError, RunStatus, Uuid};
 use personal_agent_database::repo::{
@@ -38,6 +40,88 @@ pub struct TaskView {
     pub task: TaskRecord,
     pub steps: Vec<StepRecord>,
     pub replayed: bool,
+}
+
+/// In-process coordination for tasks whose cancellation is being committed.
+///
+/// Cancellation writes runs and steps before the task itself becomes
+/// Cancelled. A drive loop can observe one of those earlier writes and fail
+/// with a transition Conflict before the task row is updated. Registering the
+/// cancellation before any write lets such a drive wait for cleanup to finish
+/// and then report the committed cancelled view. This is process-local, like
+/// the V1 runtime that owns these rows.
+#[derive(Clone, Default)]
+pub(crate) struct TaskCancellationRegistry {
+    inner: Arc<Mutex<HashMap<Uuid, Arc<TaskCancellation>>>>,
+}
+
+pub(crate) struct TaskCancellation {
+    finished: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl TaskCancellation {
+    fn new() -> Self {
+        Self {
+            finished: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn wait(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.finished.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+pub(crate) struct TaskCancellationGuard {
+    registry: TaskCancellationRegistry,
+    task_id: Uuid,
+    signal: Arc<TaskCancellation>,
+}
+
+impl Drop for TaskCancellationGuard {
+    fn drop(&mut self) {
+        self.signal.finished.store(true, Ordering::Release);
+        self.registry
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.task_id);
+        self.signal.notify.notify_waiters();
+    }
+}
+
+impl TaskCancellationRegistry {
+    pub(crate) fn begin(
+        &self,
+        task_id: Uuid,
+    ) -> Result<TaskCancellationGuard, Arc<TaskCancellation>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = inner.get(&task_id) {
+            return Err(Arc::clone(existing));
+        }
+        let signal = Arc::new(TaskCancellation::new());
+        inner.insert(task_id, Arc::clone(&signal));
+        Ok(TaskCancellationGuard {
+            registry: self.clone(),
+            task_id,
+            signal,
+        })
+    }
+
+    fn active(&self, task_id: Uuid) -> Option<Arc<TaskCancellation>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&task_id)
+            .cloned()
+    }
 }
 
 impl AgentRuntime {
@@ -96,6 +180,24 @@ impl AgentRuntime {
     }
 
     pub async fn cancel_task(&self, task_id: Uuid) -> Result<TaskView, AppError> {
+        let task = get_task(self.db(), task_id).await?;
+        if task.status == RunStatus::Cancelled {
+            return self.view(task_id, false).await;
+        }
+        if !personal_agent_common::can_transition_run(task.status, RunStatus::Cancelled) {
+            return Err(AppError::Conflict {
+                message: format!("任务状态为 {}，不能取消", task.status.as_str()),
+            });
+        }
+        let _cancellation = match self.task_cancellations.begin(task_id) {
+            Ok(guard) => guard,
+            Err(existing) => {
+                existing.wait().await;
+                return self.view(task_id, false).await;
+            }
+        };
+        // Re-read after registering: a concurrent drive or an earlier
+        // cancellation may have changed the task since the first check.
         let task = get_task(self.db(), task_id).await?;
         if task.status == RunStatus::Cancelled {
             return self.view(task_id, false).await;
@@ -230,13 +332,19 @@ impl AgentRuntime {
     ) -> Result<TaskView, AppError> {
         match result {
             Ok(view) => Ok(view),
-            Err(error) => {
-                if get_task(self.db(), task_id).await?.status == RunStatus::Cancelled {
-                    self.view(task_id, false).await
-                } else {
-                    Err(error)
+            Err(error) => loop {
+                if let Some(cancellation) = self.task_cancellations.active(task_id) {
+                    cancellation.wait().await;
+                    continue;
                 }
-            }
+                if get_task(self.db(), task_id).await?.status == RunStatus::Cancelled {
+                    return self.view(task_id, false).await;
+                }
+                if self.task_cancellations.active(task_id).is_some() {
+                    continue;
+                }
+                return Err(error);
+            },
         }
     }
 

@@ -1649,6 +1649,33 @@ async fn cancel_during_a_task_step_keeps_the_task_cancelled() {
         .unwrap();
     assert_eq!(after_cancel_conflict.task.status, RunStatus::Cancelled);
     assert_eq!(after_cancel_conflict.steps[0].status, "cancelled");
+    let cancellation = match runtime.task_cancellations.begin(task_id) {
+        Ok(guard) => guard,
+        Err(_) => panic!("no cancellation should be registered before the test"),
+    };
+    let mut waiting = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .finish_drive_result(
+                    task_id,
+                    Err(AppError::Conflict {
+                        message: "simulated conflict while cancellation is committing".into(),
+                    }),
+                )
+                .await
+        }
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), &mut waiting)
+            .await
+            .is_err(),
+        "drive must wait while cancellation is being committed"
+    );
+    drop(cancellation);
+    let waited = waiting.await.unwrap().unwrap();
+    assert_eq!(waited.task.status, RunStatus::Cancelled);
+    assert_eq!(waited.steps[0].status, "cancelled");
     let non_cancelled_error = runtime
         .finish_drive_result(
             Uuid::now_v7(),

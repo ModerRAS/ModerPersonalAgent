@@ -152,6 +152,7 @@ pub struct AgentRuntime {
     model_limit: Arc<Semaphore>,
     tools: ToolGateway,
     job_notify: Arc<tokio::sync::Notify>,
+    task_cancellations: tasks::TaskCancellationRegistry,
 }
 
 impl AgentRuntime {
@@ -169,6 +170,7 @@ impl AgentRuntime {
         let job_notify = Arc::new(tokio::sync::Notify::new());
         let tools = ToolGateway::new(db.clone(), clock.clone(), Arc::clone(&job_notify));
         let model_limit = Arc::new(Semaphore::new(config.model_requests_limit.max(1)));
+        let task_cancellations = tasks::TaskCancellationRegistry::default();
         Self {
             db,
             provider,
@@ -178,6 +180,7 @@ impl AgentRuntime {
             model_limit,
             tools,
             job_notify,
+            task_cancellations,
         }
     }
 
