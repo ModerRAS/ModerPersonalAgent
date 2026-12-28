@@ -50,6 +50,7 @@ pub mod model;
 pub mod objects;
 pub mod operator_session;
 pub mod runtime;
+mod search;
 pub mod thread;
 pub mod tools;
 

@@ -621,6 +621,10 @@ pub const MAX_LIST_PAGE_LIMIT: usize = 200;
 pub const MAX_MESSAGE_PAGE_LIMIT: usize = 200;
 /// Default `limit` applied by the V2 HTTP API when the query omits it.
 pub const DEFAULT_PAGE_LIMIT: usize = 100;
+/// Hard upper bound for one transcript-search result set.
+pub const MAX_SEARCH_LIMIT: usize = 100;
+/// Default result count for transcript search when the caller omits `limit`.
+pub const DEFAULT_SEARCH_LIMIT: usize = 20;
 
 /// One bounded page of committed transcript messages in ascending `seq` order.
 #[derive(Debug, Clone, PartialEq)]
@@ -646,4 +650,27 @@ pub struct ListPage<T> {
 pub struct ListCursor {
     pub at: i64,
     pub id: String,
+}
+
+/// One committed transcript message matching every queried literal term.
+/// Only visible text blocks are searched; the snippet is a bounded Unicode
+/// excerpt of that message's searchable text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSearchHit {
+    pub thread_id: String,
+    pub owner_agent_id: String,
+    pub entry_id: String,
+    pub seq: u64,
+    pub timestamp: i64,
+    pub role: MessageRole,
+    pub run_id: Option<String>,
+    pub snippet: String,
+}
+
+/// One bounded, streaming search result. Hits are ordered by the owning
+/// thread's stable (created_at, id) order and then by message seq.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSearchPage {
+    pub messages: Vec<ThreadSearchHit>,
+    pub has_more: bool,
 }

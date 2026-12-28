@@ -20,7 +20,8 @@ use personal_agent_agent_loop::{
     CancelToken, ModelClient, ModelError, ModelIdentity, ModelRequest, ToolInvocation,
 };
 use personal_agent_engine::{
-    ApprovalRequirement, Engine, EngineOptions, Run, RunStatus, ToolBackend, ToolExecutionResult,
+    ApprovalRequirement, ContentPart, Engine, EngineOptions, EntryStatus, MessageDraft, Run,
+    RunStatus, ToolBackend, ToolExecutionResult,
 };
 use personal_agent_pi_ai::{
     now_millis, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ContentBlock,
@@ -4712,6 +4713,268 @@ async fn budget_reservation_list_is_authenticated_paginated_filterable_and_read_
         Some(TOKEN),
     )
     .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{closed}");
+    assert_eq!(closed["error"]["code"], "internal_error");
+    assert_eq!(closed["error"]["message"], "internal engine error");
+}
+
+#[tokio::test]
+async fn message_search_is_authenticated_owner_scoped_bounded_and_read_only() {
+    const TOKEN: &str = "message-search-token";
+    let app = setup(Vec::new(), None, Some(TOKEN)).await;
+    let engine = app.service.engine();
+    let alpha = engine.create_agent("search-http-alpha").await.unwrap();
+    let beta = engine.create_agent("search-http-beta").await.unwrap();
+    let t1 = engine.create_thread(&alpha.id, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let t2 = engine.create_thread(&alpha.id, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let beta_thread = engine.create_thread(&beta.id, None).await.unwrap();
+    let greeting = engine
+        .append_message(&t1.id, MessageDraft::user("Hello WORLD greeting"))
+        .await
+        .unwrap();
+    let rich = engine
+        .append_message(
+            &t1.id,
+            MessageDraft::assistant(
+                "run-search-http",
+                vec![
+                    ContentPart::Text {
+                        text: "Alpha RUST 搜索结果：你好，世界".into(),
+                    },
+                    ContentPart::Thinking {
+                        text: "thinking-token secret thought".into(),
+                        signature: None,
+                        redacted: None,
+                    },
+                    ContentPart::ToolCall {
+                        id: "call-http".into(),
+                        name: "local_shell".into(),
+                        arguments: json!({"cmd": "secret-command", "hidden": "hidden-json"}),
+                    },
+                    ContentPart::ToolResult {
+                        tool_call_id: "call-http".into(),
+                        tool_name: "local_shell".into(),
+                        content: vec![ContentPart::Text {
+                            text: "工具输出：ÜBER Straße 搜索".into(),
+                        }],
+                        is_error: false,
+                        outcome: None,
+                        details: Some(json!({"secret": "secret"})),
+                    },
+                    ContentPart::Json {
+                        value: json!({"hidden": "hidden-json"}),
+                    },
+                ],
+                EntryStatus::Complete,
+            ),
+        )
+        .await
+        .unwrap();
+    let second = engine
+        .append_message(&t2.id, MessageDraft::user("Second thread RUST note"))
+        .await
+        .unwrap();
+    let beta_entry = engine
+        .append_message(&beta_thread.id, MessageDraft::user("Beta shared marker"))
+        .await
+        .unwrap();
+    for index in 0..22 {
+        engine
+            .append_message(
+                &t2.id,
+                MessageDraft::user(format!("bulkterm entry {index}")),
+            )
+            .await
+            .unwrap();
+    }
+    let t1_before = engine.read_thread_messages(&t1.id).await.unwrap();
+    let t2_before = engine.read_thread_messages(&t2.id).await.unwrap();
+
+    for token in [None, Some("wrong-token")] {
+        let uri = format!("/v2/search/messages?owner_agent_id={}&q=RUST", alpha.id);
+        let (status, body) = request(&app.router, Method::GET, &uri, None, token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"]["code"], "unauthorized");
+    }
+
+    let uri = format!("/v2/search/messages?owner_agent_id={}&q=RUST", alpha.id);
+    let (status, body) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["owner_agent_id"], alpha.id);
+    assert_eq!(body["query"], "RUST");
+    assert_eq!(body["has_more"], false);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    let hit = &body["messages"][0];
+    assert_eq!(hit["thread_id"], t1.id);
+    assert_eq!(hit["owner_agent_id"], alpha.id);
+    assert_eq!(hit["entry_id"], rich.id);
+    assert_eq!(hit["seq"], rich.seq);
+    assert_eq!(hit["timestamp"], rich.timestamp);
+    assert_eq!(hit["role"], "assistant");
+    assert_eq!(hit["run_id"], "run-search-http");
+    let snippet = hit["snippet"].as_str().unwrap();
+    assert!(snippet.contains("Alpha RUST"), "{snippet}");
+    assert!(snippet.contains("ÜBER Straße"), "{snippet}");
+    assert_eq!(body["messages"][1]["entry_id"], second.id);
+    assert_eq!(body["messages"][1]["thread_id"], t2.id);
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert!(body["messages"][1]["run_id"].is_null());
+
+    let uri = format!("/v2/search/messages?owner_agent_id={}&q=world", alpha.id);
+    let (status, lowercase) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{lowercase}");
+    assert_eq!(lowercase["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(lowercase["messages"][0]["entry_id"], greeting.id);
+    assert_eq!(lowercase["messages"][0]["role"], "user");
+    assert!(lowercase["messages"][0]["run_id"].is_null());
+    assert!(lowercase["messages"][0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("Hello WORLD"));
+
+    // Trimmed Unicode query terms are case-insensitive and ANDed across the
+    // visible text blocks of one message.
+    let uri = format!(
+        "/v2/search/messages?owner_agent_id={}&q=%20%C3%BCber%20%E6%90%9C%E7%B4%A2%20",
+        alpha.id
+    );
+    let (status, unicode) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{unicode}");
+    assert_eq!(unicode["query"], "über 搜索");
+    assert_eq!(unicode["has_more"], false);
+    assert_eq!(unicode["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(unicode["messages"][0]["entry_id"], rich.id);
+    assert!(unicode["messages"][0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("ÜBER"));
+
+    // Hidden thinking, tool-call arguments, structured JSON and metadata are
+    // not searched and never appear in a snippet.
+    for hidden in ["secret", "thinking-token", "local_shell", "hidden-json"] {
+        let uri = format!("/v2/search/messages?owner_agent_id={}&q={hidden}", alpha.id);
+        let (status, body) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["messages"].as_array().unwrap().is_empty(),
+            "{hidden}: {body}"
+        );
+    }
+
+    // Owner scope is enforced before files are scanned; beta's matching text
+    // is invisible to alpha and vice versa.
+    let uri = format!(
+        "/v2/search/messages?owner_agent_id={}&q=shared%20beta",
+        alpha.id
+    );
+    let (status, scoped) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{scoped}");
+    assert!(scoped["messages"].as_array().unwrap().is_empty());
+    let uri = format!(
+        "/v2/search/messages?owner_agent_id={}&q=shared%20beta",
+        beta.id
+    );
+    let (status, scoped) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{scoped}");
+    assert_eq!(scoped["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["messages"][0]["entry_id"], beta_entry.id);
+    assert_eq!(scoped["messages"][0]["thread_id"], beta_thread.id);
+
+    // Default limit is 20, explicit limits are capped at 100, and has_more
+    // reports additional hits beyond the retained result set.
+    let uri = format!("/v2/search/messages?owner_agent_id={}&q=bulkterm", alpha.id);
+    let (status, body) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 20);
+    assert_eq!(body["has_more"], true);
+    let uri = format!(
+        "/v2/search/messages?owner_agent_id={}&q=bulkterm&limit=100",
+        alpha.id
+    );
+    let (status, body) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 22);
+    assert_eq!(body["has_more"], false);
+    let uri = format!(
+        "/v2/search/messages?owner_agent_id={}&q=rust&limit=1",
+        alpha.id
+    );
+    let (status, body) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(body["messages"][0]["entry_id"], rich.id);
+    assert_eq!(body["has_more"], true);
+
+    for (uri, expected) in [
+        (
+            "/v2/search/messages?q=rust".to_string(),
+            "owner_agent_id query parameter is required",
+        ),
+        (
+            "/v2/search/messages?owner_agent_id=&q=rust".to_string(),
+            "owner_agent_id query parameter is required",
+        ),
+        (
+            format!("/v2/search/messages?owner_agent_id={}&q=", alpha.id),
+            "q query parameter is required",
+        ),
+        (
+            format!("/v2/search/messages?owner_agent_id={}&q=%20%20", alpha.id),
+            "q query parameter is required",
+        ),
+        (
+            format!(
+                "/v2/search/messages?owner_agent_id={}&q=rust&limit=0",
+                alpha.id
+            ),
+            "limit must be between 1 and 100",
+        ),
+        (
+            format!(
+                "/v2/search/messages?owner_agent_id={}&q=rust&limit=101",
+                alpha.id
+            ),
+            "limit must be between 1 and 100",
+        ),
+        (
+            format!(
+                "/v2/search/messages?owner_agent_id={}&q=rust&limit=x",
+                alpha.id
+            ),
+            "limit must be a decimal integer between 1 and 100",
+        ),
+        (
+            format!(
+                "/v2/search/messages?owner_agent_id={}&q=rust&limit=",
+                alpha.id
+            ),
+            "limit must be a decimal integer between 1 and 100",
+        ),
+    ] {
+        let (status, body) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_query", "{uri}: {body}");
+        assert_eq!(body["error"]["message"], expected, "{uri}: {body}");
+    }
+    let uri = "/v2/search/messages?owner_agent_id=missing-owner&q=rust";
+    let (status, unknown) = request(&app.router, Method::GET, uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(unknown["error"]["code"], "not_found");
+
+    // Repeated searches and validation failures are read-only observations.
+    assert_eq!(
+        engine.read_thread_messages(&t1.id).await.unwrap(),
+        t1_before
+    );
+    assert_eq!(
+        engine.read_thread_messages(&t2.id).await.unwrap(),
+        t2_before
+    );
+    engine.close().await;
+    let uri = format!("/v2/search/messages?owner_agent_id={}&q=rust", alpha.id);
+    let (status, closed) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{closed}");
     assert_eq!(closed["error"]["code"], "internal_error");
     assert_eq!(closed["error"]["message"], "internal engine error");

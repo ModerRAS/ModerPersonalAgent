@@ -2,7 +2,8 @@
 //! explicit wire shapes so internal schema changes do not silently leak.
 
 use personal_agent_engine::{
-    Agent, Approval, BudgetReservation, MessageEntry, Run, ThreadInfo, ToolExecutionResult,
+    Agent, Approval, BudgetReservation, MessageEntry, Run, ThreadInfo, ThreadSearchHit,
+    ToolExecutionResult,
 };
 use personal_agent_pi_ai::ContentBlock;
 use personal_agent_worker_v2::routing::AttemptState;
@@ -84,6 +85,20 @@ pub struct ListThreadsQuery {
     /// Opaque keyset cursor copied from a previous `next_cursor`.
     #[serde(default)]
     pub cursor: Option<String>,
+}
+
+/// Query for `GET /v2/search/messages`. `owner_agent_id` scopes the search to
+/// that agent's threads; `q` is trimmed and split on whitespace into literal
+/// case-insensitive terms combined with AND. `limit` is decimal `1..=100`,
+/// default 20; this bounded search surface has no cursor.
+#[derive(Debug, Deserialize)]
+pub struct SearchMessagesQuery {
+    #[serde(default)]
+    pub owner_agent_id: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<String>,
 }
 
 /// Query for `GET /v2/threads/{id}/runs`.
@@ -252,6 +267,46 @@ pub struct ThreadListDto {
     pub has_more: bool,
     /// Opaque cursor for the next page; `null` when `has_more` is false.
     pub next_cursor: Option<String>,
+}
+
+/// One committed transcript hit with a bounded text snippet. Only visible
+/// Text blocks (including nested tool-result text) participate in matching.
+#[derive(Debug, Serialize)]
+pub struct MessageSearchHitDto {
+    pub thread_id: String,
+    pub owner_agent_id: String,
+    pub entry_id: String,
+    pub seq: u64,
+    pub timestamp: i64,
+    pub role: &'static str,
+    pub run_id: Option<String>,
+    pub snippet: String,
+}
+
+impl From<ThreadSearchHit> for MessageSearchHitDto {
+    fn from(value: ThreadSearchHit) -> Self {
+        Self {
+            thread_id: value.thread_id,
+            owner_agent_id: value.owner_agent_id,
+            entry_id: value.entry_id,
+            seq: value.seq,
+            timestamp: value.timestamp,
+            role: value.role.as_str(),
+            run_id: value.run_id,
+            snippet: value.snippet,
+        }
+    }
+}
+
+/// Bounded, owner-scoped transcript search result. `messages` follows the
+/// owning threads' stable `(created_at, id)` order and message `seq`;
+/// `has_more` reports additional matches without returning them.
+#[derive(Debug, Serialize)]
+pub struct MessageSearchDto {
+    pub owner_agent_id: String,
+    pub query: String,
+    pub messages: Vec<MessageSearchHitDto>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

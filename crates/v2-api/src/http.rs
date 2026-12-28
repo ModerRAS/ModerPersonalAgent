@@ -22,7 +22,8 @@ use axum::routing::{get, post};
 use axum::Extension;
 use axum::{Json, Router};
 use personal_agent_engine::{
-    BudgetState, ListCursor, DEFAULT_PAGE_LIMIT, MAX_LIST_PAGE_LIMIT, MAX_MESSAGE_PAGE_LIMIT,
+    BudgetState, ListCursor, DEFAULT_PAGE_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_LIST_PAGE_LIMIT,
+    MAX_MESSAGE_PAGE_LIMIT, MAX_SEARCH_LIMIT,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -32,9 +33,10 @@ use crate::dto::{
     AgentDto, ApprovalDto, ApprovalListDto, BudgetOutstandingDto, BudgetReservationDto,
     BudgetReservationListDto, CreateAgentRequest, CreateThreadRequest, DecideApprovalRequest,
     HealthDto, ListApprovalsQuery, ListBudgetReservationsQuery, ListMessagesQuery, ListRunsQuery,
-    ListThreadsQuery, MessageListDto, ReserveBudgetRequest, RunDto, RunListDto,
-    SettleBudgetRequest, SubmitMessageRequest, SubmitMessageResponse, ThreadDto, ThreadListDto,
-    WorkerToolEffectDto, WorkerToolEffectQuery, WorkerToolEffectResponse,
+    ListThreadsQuery, MessageListDto, MessageSearchDto, MessageSearchHitDto, ReserveBudgetRequest,
+    RunDto, RunListDto, SearchMessagesQuery, SettleBudgetRequest, SubmitMessageRequest,
+    SubmitMessageResponse, ThreadDto, ThreadListDto, WorkerToolEffectDto, WorkerToolEffectQuery,
+    WorkerToolEffectResponse,
 };
 use crate::error::ApiError;
 use crate::events::{stream_thread_events, SseConfig};
@@ -199,6 +201,16 @@ fn parse_limit(raw: Option<&str>, max: usize) -> Result<usize, ApiError> {
     Ok(limit)
 }
 
+/// Parse the bounded message-search `limit`: missing selects
+/// [`DEFAULT_SEARCH_LIMIT`] (20), while any supplied value goes through the
+/// same strict decimal validation with a hard maximum of [`MAX_SEARCH_LIMIT`].
+fn parse_search_limit(raw: Option<&str>) -> Result<usize, ApiError> {
+    match raw {
+        None => Ok(DEFAULT_SEARCH_LIMIT),
+        Some(_) => parse_limit(raw, MAX_SEARCH_LIMIT),
+    }
+}
+
 /// Parse an optional `after_seq` query value strictly as a decimal u64.
 /// Empty, negative, signed, non-numeric and out-of-range values are 400
 /// `invalid_query`; missing means start from the first message (`None`).
@@ -290,6 +302,7 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         )
         .route("/threads/:id/runs", get(list_runs))
         .route("/threads/:id/events", get(stream_thread_events))
+        .route("/search/messages", get(search_messages))
         .route("/runs/:id", get(get_run))
         .route("/runs/:id/cancel", post(cancel_run))
         .route("/runs/:id/approvals", get(list_run_approvals))
@@ -539,6 +552,51 @@ async fn create_thread(
         .create_thread(&owner, purpose.as_deref())
         .await?;
     Ok((StatusCode::CREATED, Json(ThreadDto::from(thread))))
+}
+
+/// `GET /v2/search/messages?owner_agent_id=&q=&limit=` — authenticated,
+/// read-only streaming scan over committed transcript entries of one owner's
+/// threads. `q` is trimmed and split on whitespace into literal Unicode
+/// case-insensitive terms combined with AND. `limit` is 1..=100 (default 20).
+/// Unknown owner -> 404; missing/blank filters or invalid limit -> 400
+/// `invalid_query`; malformed committed transcript -> detail-free 500
+/// `integrity_error`. Never builds an index or writes/repairs any row or file.
+async fn search_messages(
+    State(service): State<V2Service>,
+    ApiQuery(query): ApiQuery<SearchMessagesQuery>,
+) -> Result<Json<MessageSearchDto>, ApiError> {
+    let Some(owner) = query
+        .owner_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|owner| !owner.is_empty())
+    else {
+        return Err(ApiError::bad_request(
+            "invalid_query",
+            "owner_agent_id query parameter is required",
+        ));
+    };
+    let Some(q) = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) else {
+        return Err(ApiError::bad_request(
+            "invalid_query",
+            "q query parameter is required",
+        ));
+    };
+    let limit = parse_search_limit(query.limit.as_deref())?;
+    let page = service
+        .engine()
+        .search_thread_messages(owner, q, limit)
+        .await?;
+    Ok(Json(MessageSearchDto {
+        owner_agent_id: owner.to_owned(),
+        query: q.to_owned(),
+        messages: page
+            .messages
+            .into_iter()
+            .map(MessageSearchHitDto::from)
+            .collect(),
+        has_more: page.has_more,
+    }))
 }
 
 /// `GET /v2/threads?owner_agent_id=...&limit=...&cursor=...` -> `ThreadListDto`.
