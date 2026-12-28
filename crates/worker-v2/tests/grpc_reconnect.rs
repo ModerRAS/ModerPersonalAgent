@@ -133,22 +133,68 @@ async fn bind_loopback(addr: SocketAddr) -> std::io::Result<TcpListener> {
 async fn reserve_loopback_addr() -> SocketAddr {
     // These tests need a fixed address that can be re-bound after a Brain
     // restart. Asking the OS for an ephemeral port and immediately dropping
-    // the socket is racy when tests run in parallel on Linux: the kernel can
-    // hand the just-released port to another test's `bind(":0")` before the
-    // intended test re-binds it (observed as EADDRINUSE on Ubuntu CI). Pick
-    // from a private sequential range below common ephemeral ranges instead;
-    // every call gets a distinct port and the probe checks it is bindable.
+    // the socket is racy when tests run in parallel: the kernel can hand the
+    // just-released port to another test's `bind(":0")` or outgoing connect
+    // before the intended test re-binds it. Select from a private sequential
+    // block outside the host's actual ephemeral range instead; the CI runner
+    // may configure that range to include 20000..32000.
     static NEXT_PORT: AtomicU32 = AtomicU32::new(0);
+    let (base, end) = test_loopback_port_range();
+    let span = u32::from(end - base) + 1;
     for _ in 0..12_000 {
-        let slot = NEXT_PORT.fetch_add(1, Ordering::Relaxed) % 12_000;
-        let addr = SocketAddr::from(([127, 0, 0, 1], 20_000 + slot as u16));
+        let slot = NEXT_PORT.fetch_add(1, Ordering::Relaxed) % span;
+        let addr = SocketAddr::from(([127, 0, 0, 1], base + slot as u16));
         let socket = tokio::net::TcpSocket::new_v4().expect("create loopback socket");
         if socket.set_reuseaddr(true).is_ok() && socket.bind(addr).is_ok() {
             drop(socket);
             return addr;
         }
     }
-    panic!("no free loopback port in the private 20000..32000 test range");
+    panic!("no free loopback port in the private {base}..={end} test range");
+}
+
+/// Choose a block of unprivileged loopback test ports disjoint from Linux's
+/// configured ephemeral range. Falls back to the historical 20000..32000 block
+/// on other platforms or when `/proc` is unavailable.
+fn test_loopback_port_range() -> (u16, u16) {
+    const PREFERRED_LOW: u16 = 20_000;
+    const PREFERRED_HIGH: u16 = 31_999;
+    let ephemeral: Option<(u16, u16)> = {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+                .ok()
+                .and_then(|text| {
+                    let mut fields = text.split_whitespace();
+                    let low = fields.next()?.parse::<u16>().ok()?;
+                    let high = fields.next()?.parse::<u16>().ok()?;
+                    (low <= high).then_some((low, high))
+                })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    };
+    let Some((low, high)) = ephemeral else {
+        return (PREFERRED_LOW, PREFERRED_HIGH);
+    };
+    if high < PREFERRED_LOW || low > PREFERRED_HIGH {
+        return (PREFERRED_LOW, PREFERRED_HIGH);
+    }
+    if low > PREFERRED_LOW {
+        return (PREFERRED_LOW, low - 1);
+    }
+    if high < PREFERRED_HIGH {
+        return (high + 1, PREFERRED_HIGH);
+    }
+    if low > 10_000 {
+        return (10_000, low - 1);
+    }
+    if high < 65_535 {
+        return (high + 1, 65_535);
+    }
+    (PREFERRED_LOW, PREFERRED_HIGH)
 }
 
 /// A tiny non-Brain loopback endpoint that accepts every TCP dial, records

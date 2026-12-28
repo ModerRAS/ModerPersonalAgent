@@ -14,6 +14,8 @@
 //! graceful Ctrl-C handling is exercised through the same injectable shutdown
 //! future the binaries pass to `tokio::signal::ctrl_c`.
 
+mod common;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::net::SocketAddr;
@@ -202,18 +204,20 @@ fn stderr_does_not_contain(child: &NodeChild, forbidden: &str) {
 }
 
 fn free_loopback_port() -> u16 {
-    // See node_tls.rs: reserve fixed-rebind test addresses from a private
-    // non-ephemeral range instead of releasing an OS ephemeral port to racers.
+    // Reserve fixed-rebind test addresses outside the host's ephemeral range
+    // instead of releasing an OS ephemeral port or assuming 20000..32000 is safe.
     static NEXT_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let (base, end) = common::test_loopback_port_range();
+    let span = u32::from(end - base) + 1;
     for _ in 0..12_000 {
-        let slot = NEXT_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 12_000;
-        let port = 20_000 + slot as u16;
+        let slot = NEXT_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % span;
+        let port = base + slot as u16;
         if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
             drop(listener);
             return port;
         }
     }
-    panic!("no free loopback port in the private 20000..32000 test range");
+    panic!("no free loopback port in the private {base}..={end} test range");
 }
 
 fn worker_url(addr: SocketAddr) -> String {

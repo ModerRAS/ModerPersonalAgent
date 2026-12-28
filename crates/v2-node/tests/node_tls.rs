@@ -10,6 +10,8 @@
 //!   PKI to enqueue a real OS command job for the already-running Worker.
 //! * Every spawned child has bounded waits and is killed/reaped by Drop.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -252,18 +254,20 @@ fn online_event(worker_id: &str) -> String {
 fn free_loopback_port() -> u16 {
     // Do not hand out an OS ephemeral port only to drop the listener: when
     // tests run in parallel the kernel can reissue that port before the child
-    // Brain binds it. Use distinct slots in a private range below the common
-    // Linux/Windows ephemeral ranges; tests in this binary run in one process.
+    // Brain binds it. Use a private block disjoint from the host's actual
+    // ephemeral range instead of assuming 20000..32000 is always safe.
     static NEXT_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let (base, end) = common::test_loopback_port_range();
+    let span = u32::from(end - base) + 1;
     for _ in 0..12_000 {
-        let slot = NEXT_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 12_000;
-        let port = 20_000 + slot as u16;
+        let slot = NEXT_PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % span;
+        let port = base + slot as u16;
         if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
             drop(listener);
             return port;
         }
     }
-    panic!("no free loopback port in the private 20000..32000 test range");
+    panic!("no free loopback port in the private {base}..={end} test range");
 }
 
 fn path_text(path: &Path) -> String {
