@@ -22,7 +22,7 @@ use axum::routing::{get, post};
 use axum::Extension;
 use axum::{Json, Router};
 use personal_agent_engine::{
-    ListCursor, DEFAULT_PAGE_LIMIT, MAX_LIST_PAGE_LIMIT, MAX_MESSAGE_PAGE_LIMIT,
+    BudgetState, ListCursor, DEFAULT_PAGE_LIMIT, MAX_LIST_PAGE_LIMIT, MAX_MESSAGE_PAGE_LIMIT,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -30,10 +30,11 @@ use serde::{Deserialize, Serialize};
 use crate::auth;
 use crate::dto::{
     AgentDto, ApprovalDto, ApprovalListDto, BudgetOutstandingDto, BudgetReservationDto,
-    CreateAgentRequest, CreateThreadRequest, DecideApprovalRequest, HealthDto, ListApprovalsQuery,
-    ListMessagesQuery, ListRunsQuery, ListThreadsQuery, MessageListDto, ReserveBudgetRequest,
-    RunDto, RunListDto, SettleBudgetRequest, SubmitMessageRequest, SubmitMessageResponse,
-    ThreadDto, ThreadListDto, WorkerToolEffectDto, WorkerToolEffectQuery, WorkerToolEffectResponse,
+    BudgetReservationListDto, CreateAgentRequest, CreateThreadRequest, DecideApprovalRequest,
+    HealthDto, ListApprovalsQuery, ListBudgetReservationsQuery, ListMessagesQuery, ListRunsQuery,
+    ListThreadsQuery, MessageListDto, ReserveBudgetRequest, RunDto, RunListDto,
+    SettleBudgetRequest, SubmitMessageRequest, SubmitMessageResponse, ThreadDto, ThreadListDto,
+    WorkerToolEffectDto, WorkerToolEffectQuery, WorkerToolEffectResponse,
 };
 use crate::error::ApiError;
 use crate::events::{stream_thread_events, SseConfig};
@@ -295,7 +296,10 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         .route("/approvals/:id", get(get_approval))
         .route("/approvals/:id/decide", post(decide_approval))
         .route("/budgets/outstanding", get(get_budget_outstanding))
-        .route("/budgets/reservations", post(create_budget_reservation))
+        .route(
+            "/budgets/reservations",
+            get(list_budget_reservations).post(create_budget_reservation),
+        )
         .route(
             "/budgets/reservations/:id",
             get(get_budget_reservation_by_id),
@@ -371,6 +375,61 @@ async fn get_budget_outstanding(
 ) -> Result<Json<BudgetOutstandingDto>, ApiError> {
     let (reserved_micros, settled_micros) = service.engine().budget_outstanding().await?;
     Ok(Json((reserved_micros, settled_micros).into()))
+}
+
+/// GET /v2/budgets/reservations?run_id=&state=&limit=&cursor= — authenticated,
+/// read-only keyset page ordered by (created_at, id). Optional run_id and
+/// state filters are combined with AND; limit is decimal 1..=200 (default
+/// 100), cursor is opaque from next_cursor. Unknown run_id is 404; invalid
+/// filters/limit/cursor are 400 invalid_query. No row is created or changed.
+async fn list_budget_reservations(
+    State(service): State<V2Service>,
+    ApiQuery(query): ApiQuery<ListBudgetReservationsQuery>,
+) -> Result<Json<BudgetReservationListDto>, ApiError> {
+    let run_id = match query.run_id.as_deref() {
+        Some("") => {
+            return Err(invalid_pagination("run_id must not be empty"));
+        }
+        other => other,
+    };
+    if let Some(run_id) = run_id {
+        service.engine().get_run(run_id).await?;
+    }
+    let state = match query.state.as_deref() {
+        None => None,
+        Some("reserved") => Some(BudgetState::Reserved),
+        Some("settled") => Some(BudgetState::Settled),
+        Some("released") => Some(BudgetState::Released),
+        Some(_) => {
+            return Err(invalid_pagination(
+                "state must be one of reserved, settled, released",
+            ));
+        }
+    };
+    let limit = parse_limit(query.limit.as_deref(), MAX_LIST_PAGE_LIMIT)?;
+    let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
+    let page = service
+        .engine()
+        .list_budget_reservations_page(run_id, state, after.as_ref(), limit)
+        .await?;
+    let next_cursor = if page.has_more {
+        page.items
+            .last()
+            .map(|row| encode_cursor(row.created_at, &row.id))
+    } else {
+        None
+    };
+    Ok(Json(BudgetReservationListDto {
+        run_id: run_id.map(str::to_owned),
+        state: state.map(BudgetState::as_str),
+        reservations: page
+            .items
+            .into_iter()
+            .map(BudgetReservationDto::from)
+            .collect(),
+        has_more: page.has_more,
+        next_cursor,
+    }))
 }
 
 /// POST /v2/budgets/reservations with Idempotency-Key header and

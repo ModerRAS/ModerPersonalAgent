@@ -4534,3 +4534,185 @@ async fn budget_reservation_lookup_is_authenticated_readonly_and_reflects_curren
     assert_eq!(closed["error"]["code"], "internal_error");
     assert_eq!(closed["error"]["message"], "internal engine error");
 }
+
+#[tokio::test]
+async fn budget_reservation_list_is_authenticated_paginated_filterable_and_read_only() {
+    const TOKEN: &str = "budget-list-token";
+    let app = setup(Vec::new(), None, Some(TOKEN)).await;
+    let engine = app.service.engine();
+    let mut runs = Vec::new();
+    for name in ["budget-list-a", "budget-list-b"] {
+        let agent = engine.create_agent(name).await.unwrap();
+        let thread = engine.create_thread(&agent.id, None).await.unwrap();
+        let submitted = engine
+            .submit_user_message(&thread.id, "list these holds")
+            .await
+            .unwrap();
+        engine
+            .begin_next_run(&thread.id, "budget-list-http", 30_000)
+            .await
+            .unwrap()
+            .unwrap();
+        runs.push(submitted.run_id);
+    }
+    let mut expected = Vec::new();
+    for (run, amount) in [(&runs[0], 60), (&runs[0], 10), (&runs[1], 20)] {
+        expected.push(
+            engine
+                .reserve_budget(run, None, "pricing-v1", amount, 1_000)
+                .await
+                .unwrap(),
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    expected.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    let as_json = |row: &personal_agent_engine::BudgetReservation| {
+        serde_json::to_value(BudgetReservationDto::from(row.clone())).unwrap()
+    };
+
+    for token in [None, Some("wrong-token")] {
+        let (status, body) = request(
+            &app.router,
+            Method::GET,
+            "/v2/budgets/reservations",
+            None,
+            token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"]["code"], "unauthorized");
+    }
+
+    let (status, body) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/reservations?limit=2",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["run_id"].is_null());
+    assert!(body["state"].is_null());
+    assert_eq!(body["has_more"], true);
+    assert_eq!(
+        body["reservations"],
+        json!([as_json(&expected[0]), as_json(&expected[1])])
+    );
+    let first_cursor = body["next_cursor"].as_str().unwrap().to_owned();
+    let second_uri = format!("/v2/budgets/reservations?limit=2&cursor={first_cursor}");
+    let (status, second) = request(&app.router, Method::GET, &second_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["has_more"], false);
+    assert!(second["next_cursor"].is_null());
+    assert_eq!(second["reservations"], json!([as_json(&expected[2])]));
+    assert_ne!(
+        second["reservations"][0]["id"],
+        body["reservations"][0]["id"]
+    );
+    assert_ne!(
+        second["reservations"][0]["id"],
+        body["reservations"][1]["id"]
+    );
+
+    let (status, by_run) = request(
+        &app.router,
+        Method::GET,
+        &format!("/v2/budgets/reservations?run_id={}", runs[0]),
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{by_run}");
+    assert_eq!(by_run["run_id"], runs[0]);
+    assert!(by_run["state"].is_null());
+    assert_eq!(by_run["has_more"], false);
+    assert_eq!(
+        by_run["reservations"],
+        json!([as_json(&expected[0]), as_json(&expected[1])])
+    );
+
+    let settled = engine.settle_budget(&expected[0].id, 35).await.unwrap();
+    let released = engine.release_budget(&expected[1].id).await.unwrap();
+    for (state, wanted) in [
+        ("reserved", as_json(&expected[2])),
+        ("settled", as_json(&settled)),
+        ("released", as_json(&released)),
+    ] {
+        let (status, filtered) = request(
+            &app.router,
+            Method::GET,
+            &format!("/v2/budgets/reservations?state={state}"),
+            None,
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        assert_eq!(filtered["state"], state);
+        assert_eq!(filtered["has_more"], false);
+        assert_eq!(filtered["reservations"], json!([wanted]));
+        assert_eq!(filtered["reservations"][0]["state"], state);
+    }
+    assert_eq!(settled.settled_micros, Some(35));
+    assert_eq!(released.settled_micros, None);
+    let (status, combined) = request(
+        &app.router,
+        Method::GET,
+        &format!("/v2/budgets/reservations?run_id={}&state=released", runs[0]),
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{combined}");
+    assert_eq!(combined["reservations"], json!([as_json(&released)]));
+    assert_eq!(combined["has_more"], false);
+    for stored in [&expected[2], &settled, &released] {
+        assert_eq!(
+            engine.get_budget_reservation(&stored.id).await.unwrap(),
+            *stored
+        );
+    }
+
+    for suffix in [
+        "state=pending",
+        "run_id=",
+        "limit=0",
+        "limit=201",
+        "limit=not-a-number",
+        "cursor=not-a-cursor",
+    ] {
+        let (status, bad) = request(
+            &app.router,
+            Method::GET,
+            &format!("/v2/budgets/reservations?{suffix}"),
+            None,
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{suffix}: {bad}");
+        assert_eq!(bad["error"]["code"], "invalid_query", "{suffix}: {bad}");
+    }
+    let (status, unknown) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/reservations?run_id=missing-run",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(unknown["error"]["code"], "not_found");
+
+    engine.close().await;
+    let (status, closed) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/reservations",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{closed}");
+    assert_eq!(closed["error"]["code"], "internal_error");
+    assert_eq!(closed["error"]["message"], "internal engine error");
+}

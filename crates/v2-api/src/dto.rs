@@ -59,6 +59,21 @@ pub struct ReserveBudgetRequest {
     pub budget_limit_micros: i64,
 }
 
+/// Query for GET /v2/budgets/reservations. Filters are optional and combined
+/// with AND. limit is decimal 1..=200 (default 100); cursor is the opaque
+/// next_cursor from the preceding page.
+#[derive(Debug, Deserialize)]
+pub struct ListBudgetReservationsQuery {
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub limit: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListThreadsQuery {
     #[serde(default)]
@@ -166,6 +181,17 @@ impl From<BudgetReservation> for BudgetReservationDto {
             updated_at: value.updated_at,
         }
     }
+}
+
+/// One bounded keyset page of durable budget reservations, ordered by
+/// (created_at, id) ascending. run_id and state echo normalized filters.
+#[derive(Debug, Serialize)]
+pub struct BudgetReservationListDto {
+    pub run_id: Option<String>,
+    pub state: Option<&'static str>,
+    pub reservations: Vec<BudgetReservationDto>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

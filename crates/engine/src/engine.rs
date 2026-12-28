@@ -1815,6 +1815,40 @@ impl Engine {
         row.into_reservation()
     }
 
+    /// Bounded keyset page of budget reservations ordered by
+    /// (created_at, id) ascending. Optional run_id and state filters are
+    /// combined with AND; None means no filter for that dimension. after is
+    /// the last item of the previous page and only rows strictly after it are
+    /// returned. limit must be in 1..=MAX_LIST_PAGE_LIMIT. This is a
+    /// read-only observation: it never checks out a write admission or
+    /// changes timestamps, states or amounts.
+    pub async fn list_budget_reservations_page(
+        &self,
+        run_id: Option<&str>,
+        state: Option<BudgetState>,
+        after: Option<&ListCursor>,
+        limit: usize,
+    ) -> Result<ListPage<BudgetReservation>, EngineError> {
+        validate_list_limit(limit)?;
+        let fetch = (limit + 1) as i64;
+        let sql = format!(
+            "SELECT {BUDGET_COLUMNS} FROM budget_reservations
+             WHERE (?1 IS NULL OR run_id = ?1)
+               AND (?2 IS NULL OR state = ?2)
+               AND (?3 IS NULL OR created_at > ?3 OR (created_at = ?3 AND id > ?4))
+             ORDER BY created_at, id LIMIT ?5"
+        );
+        let rows = sqlx::query_as::<_, BudgetRow>(&sql)
+            .bind(run_id)
+            .bind(state.map(BudgetState::as_str))
+            .bind(after.map(|cursor| cursor.at))
+            .bind(after.map(|cursor| cursor.id.as_str()))
+            .bind(fetch)
+            .fetch_all(&self.inner.db)
+            .await?;
+        finish_list_page(rows, limit, BudgetRow::into_reservation)
+    }
+
     /// Settle a reservation with actual usage. Repeated identical settlement is
     /// idempotent; a released or differently settled reservation conflicts.
     pub async fn settle_budget(
