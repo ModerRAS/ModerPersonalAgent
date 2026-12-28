@@ -192,9 +192,15 @@ All failures use `{"error":{"code":"...","message":"..."}}`:
   or a login password over 1024 bytes.
 - `400 invalid_cursor` — non-unsigned-base-10 or overflowing `?after_seq=` / `Last-Event-ID` on `/events`.
 - `405 method_not_allowed` — JSON envelope, not an empty body.
-- `413 payload_too_large`; `503 unavailable` — `/healthz` DB probe failed.
+- `413 payload_too_large` — request body above the route limit (for example the
+  4096-byte login limit). `503 unavailable` — `/healthz` DB probe failed.
 - `500 internal_error` / `integrity_error` — `EngineError::Integrity` and all other engine
   errors; internal details are logged with `tracing` and never echoed to clients.
+- `500 internal_error` — a panic in a synchronous handler or middleware is caught
+  by the router boundary and becomes the fixed, detail-free JSON envelope
+  `{"error":{"code":"internal_error","message":"internal server error"}}`.
+  Panics raised later while polling a response body (for example an SSE stream)
+  are outside this boundary and are not converted into a second response.
 
 
 ## Operator session authentication (optional, single operator)

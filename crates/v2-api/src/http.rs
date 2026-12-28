@@ -18,6 +18,7 @@ use axum::handler::Handler;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Extension;
 use axum::{Json, Router};
@@ -27,6 +28,7 @@ use personal_agent_engine::{
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::auth;
 use crate::dto::{
@@ -387,12 +389,23 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         ))
         .layer(Extension(sse));
 
-    Router::new()
-        .route("/healthz", get(healthz))
-        .nest("/v2", v2)
-        .fallback(not_found)
-        .method_not_allowed_fallback(method_not_allowed)
-        .with_state(service)
+    panic_boundary(
+        Router::new()
+            .route("/healthz", get(healthz))
+            .nest("/v2", v2)
+            .fallback(not_found)
+            .method_not_allowed_fallback(method_not_allowed)
+            .with_state(service),
+    )
+}
+
+/// Catch panics from synchronous handlers and middleware and return the stable,
+/// detail-free JSON 500 envelope. Panics raised while polling a response body
+/// (for example inside a long-lived SSE stream) are outside this boundary.
+fn panic_boundary(router: Router) -> Router {
+    router.layer(CatchPanicLayer::custom(|_| {
+        ApiError::internal("internal_error", "internal server error").into_response()
+    }))
 }
 
 /// Build the router while overriding the service's static bearer token.
@@ -919,6 +932,8 @@ async fn decide_approval(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// Keep the HTTP surface on Engine's supported operations. In particular,
     /// the health probe must go through `Engine::health_check`, not reach into
     /// the SQLite pool or object/JSONL pathways owned by the Engine.
@@ -934,5 +949,32 @@ mod tests {
                 "production HTTP code bypasses Engine via {forbidden}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn panics_in_sync_handlers_become_detail_free_json_500() {
+        async fn panicking_handler() -> StatusCode {
+            panic!("sensitive panic detail")
+        }
+        let app = panic_boundary(Router::new().route("/secret-panic", get(panicking_handler)));
+        let response = tower::ServiceExt::oneshot(
+            app,
+            axum::http::Request::builder()
+                .uri("/secret-panic")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"error": {"code": "internal_error", "message": "internal server error"}})
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("sensitive panic detail"));
     }
 }
