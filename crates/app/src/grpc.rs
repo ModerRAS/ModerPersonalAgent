@@ -1,11 +1,13 @@
 //! Worker 双向 gRPC。只接受已经通过环回地址检查的绑定。
 #![allow(clippy::result_large_err)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
+use personal_agent_common::Uuid;
 use personal_agent_runtime::{AgentRuntime, WorkerHello, WorkerJobView};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -22,6 +24,42 @@ use worker_pb::{
 pub struct WorkerTlsFiles {
     pub cert_path: String,
     pub key_path: String,
+}
+
+/// Serializes Worker Hello admission with session registration and assigns a
+/// monotonic generation. The map keys are worker ids; values are generations.
+#[derive(Debug, Default)]
+struct WorkerSessions {
+    next_generation: u64,
+    current: HashMap<Uuid, u64>,
+}
+
+impl WorkerSessions {
+    fn register(&mut self, worker_id: Uuid) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.current.insert(worker_id, generation);
+        generation
+    }
+}
+
+/// Only the newest admitted connection for a worker may mark it offline.
+/// A stale stream that ends after a credential reconnect is ignored: its
+/// delayed disconnect must not clobber the replacement session.
+async fn retire_worker_session(
+    runtime: &AgentRuntime,
+    sessions: &Mutex<WorkerSessions>,
+    worker_id: Uuid,
+    generation: u64,
+) {
+    // Hold the admission lock across disconnect so a new Hello cannot register
+    // between the generation check and the offline write.
+    let mut current = sessions.lock().await;
+    if current.current.get(&worker_id).copied() != Some(generation) {
+        return;
+    }
+    let _ = runtime.worker_disconnected(worker_id).await;
+    current.current.remove(&worker_id);
 }
 
 pub async fn serve(
@@ -49,9 +87,13 @@ pub async fn serve(
             .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
             .map_err(|err| anyhow::anyhow!("Worker TLS 配置无效：{err}"))?;
     }
+    let worker_sessions = Arc::new(Mutex::new(WorkerSessions::default()));
     tokio::spawn(async move {
         if let Err(err) = builder
-            .add_service(WorkerServiceServer::new(WorkerGrpc { runtime }))
+            .add_service(WorkerServiceServer::new(WorkerGrpc {
+                runtime,
+                worker_sessions,
+            }))
             .serve_with_incoming(incoming)
             .await
         {
@@ -63,6 +105,7 @@ pub async fn serve(
 
 struct WorkerGrpc {
     runtime: AgentRuntime,
+    worker_sessions: Arc<Mutex<WorkerSessions>>,
 }
 
 #[tonic::async_trait]
@@ -83,6 +126,7 @@ impl WorkerService for WorkerGrpc {
             Some(worker_frame::Body::Hello(hello)) => hello,
             _ => return Err(Status::invalid_argument("第一帧必须是 Hello")),
         };
+        let mut sessions = self.worker_sessions.lock().await;
         let session = self
             .runtime
             .accept_worker_hello(WorkerHello {
@@ -96,8 +140,11 @@ impl WorkerService for WorkerGrpc {
             })
             .await
             .map_err(status_from_app)?;
+        let generation = sessions.register(session.worker_id);
+        drop(sessions);
         let (tx, rx) = mpsc::channel(32);
         let runtime = self.runtime.clone();
+        let worker_sessions = Arc::clone(&self.worker_sessions);
         let worker_id = session.worker_id;
         let credential = session.credential;
         let credential_hash = session.credential_hash;
@@ -109,7 +156,7 @@ impl WorkerService for WorkerGrpc {
                 })),
             };
             if tx.send(Ok(ack)).await.is_err() {
-                let _ = runtime.worker_disconnected(worker_id).await;
+                retire_worker_session(&runtime, &worker_sessions, worker_id, generation).await;
                 return;
             }
             let notify = runtime.job_notify();
@@ -129,7 +176,7 @@ impl WorkerService for WorkerGrpc {
                     let _ = tx
                         .send(Ok(error_frame(status_from_app(err).message())))
                         .await;
-                    let _ = runtime.worker_disconnected(worker_id).await;
+                    retire_worker_session(&runtime, &worker_sessions, worker_id, generation).await;
                     return;
                 }
                 tracing::warn!(error = %err, "领取 Worker 任务失败");
@@ -161,7 +208,7 @@ impl WorkerService for WorkerGrpc {
                     }
                 }
             }
-            let _ = runtime.worker_disconnected(worker_id).await;
+            retire_worker_session(&runtime, &worker_sessions, worker_id, generation).await;
         });
         Ok(Response::new(ReceiverStream::new(rx)))
     }
