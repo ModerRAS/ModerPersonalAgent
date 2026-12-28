@@ -22,8 +22,8 @@ use axum::routing::{get, post};
 use axum::Extension;
 use axum::{Json, Router};
 use personal_agent_engine::{
-    BudgetState, ListCursor, DEFAULT_PAGE_LIMIT, DEFAULT_SEARCH_LIMIT, MAX_LIST_PAGE_LIMIT,
-    MAX_MESSAGE_PAGE_LIMIT, MAX_SEARCH_LIMIT,
+    BudgetState, ListCursor, ThreadSearchCursor, DEFAULT_PAGE_LIMIT, DEFAULT_SEARCH_LIMIT,
+    MAX_LIST_PAGE_LIMIT, MAX_MESSAGE_PAGE_LIMIT, MAX_SEARCH_LIMIT,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -174,6 +174,15 @@ struct CursorPayload {
     id: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchCursorPayload {
+    v: u8,
+    at: i64,
+    id: String,
+    seq: u64,
+}
+
 fn invalid_pagination(message: impl Into<String>) -> ApiError {
     ApiError::bad_request("invalid_query", message)
 }
@@ -264,6 +273,49 @@ fn decode_cursor(raw: &str) -> Result<ListCursor, ApiError> {
     Ok(ListCursor {
         at: payload.at,
         id: payload.id,
+    })
+}
+
+/// Encode a transcript-search keyset position as an opaque lowercase-hex JSON
+/// cursor; clients must only replay `next_cursor` unchanged.
+fn encode_search_cursor(cursor: &ThreadSearchCursor) -> String {
+    let payload = SearchCursorPayload {
+        v: CURSOR_VERSION,
+        at: cursor.thread_created_at,
+        id: cursor.thread_id.clone(),
+        seq: cursor.seq,
+    };
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    hex::encode(bytes)
+}
+
+/// Strictly decode a search cursor: bounded even-length ASCII hex, exact JSON
+/// fields (unknown/missing rejected), matching version, positive seq, non-empty
+/// bounded thread id and non-negative thread timestamp. Any failure is 400
+/// `invalid_query`.
+fn decode_search_cursor(raw: &str) -> Result<ThreadSearchCursor, ApiError> {
+    let invalid = || invalid_pagination("cursor is not a valid pagination cursor");
+    if raw.is_empty()
+        || raw.len() > MAX_CURSOR_BYTES
+        || raw.len() % 2 != 0
+        || !raw.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(invalid());
+    }
+    let bytes = hex::decode(raw).map_err(|_| invalid())?;
+    let payload: SearchCursorPayload = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if payload.v != CURSOR_VERSION
+        || payload.at < 0
+        || payload.id.is_empty()
+        || payload.id.len() > 128
+        || payload.seq == 0
+    {
+        return Err(invalid());
+    }
+    Ok(ThreadSearchCursor {
+        thread_created_at: payload.at,
+        thread_id: payload.id,
+        seq: payload.seq,
     })
 }
 
@@ -554,13 +606,15 @@ async fn create_thread(
     Ok((StatusCode::CREATED, Json(ThreadDto::from(thread))))
 }
 
-/// `GET /v2/search/messages?owner_agent_id=&q=&limit=` — authenticated,
+/// `GET /v2/search/messages?owner_agent_id=&q=&limit=&cursor=` — authenticated,
 /// read-only streaming scan over committed transcript entries of one owner's
 /// threads. `q` is trimmed and split on whitespace into literal Unicode
-/// case-insensitive terms combined with AND. `limit` is 1..=100 (default 20).
-/// Unknown owner -> 404; missing/blank filters or invalid limit -> 400
-/// `invalid_query`; malformed committed transcript -> detail-free 500
-/// `integrity_error`. Never builds an index or writes/repairs any row or file.
+/// case-insensitive terms combined with AND. `limit` is 1..=100 (default 20);
+/// `cursor` is the opaque keyset position from a preceding `next_cursor` and
+/// selects hits strictly after it. Unknown owner -> 404; missing/blank filters
+/// or invalid limit/cursor -> 400 `invalid_query`; malformed committed
+/// transcript -> detail-free 500 `integrity_error`. Never builds an index or
+/// writes/repairs any row or file.
 async fn search_messages(
     State(service): State<V2Service>,
     ApiQuery(query): ApiQuery<SearchMessagesQuery>,
@@ -583,10 +637,16 @@ async fn search_messages(
         ));
     };
     let limit = parse_search_limit(query.limit.as_deref())?;
+    let after = query
+        .cursor
+        .as_deref()
+        .map(decode_search_cursor)
+        .transpose()?;
     let page = service
         .engine()
-        .search_thread_messages(owner, q, limit)
+        .search_thread_messages_page(owner, q, after.as_ref(), limit)
         .await?;
+    let next_cursor = page.next_cursor.as_ref().map(encode_search_cursor);
     Ok(Json(MessageSearchDto {
         owner_agent_id: owner.to_owned(),
         query: q.to_owned(),
@@ -596,6 +656,7 @@ async fn search_messages(
             .map(MessageSearchHitDto::from)
             .collect(),
         has_more: page.has_more,
+        next_cursor,
     }))
 }
 

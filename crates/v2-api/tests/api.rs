@@ -4889,6 +4889,25 @@ async fn message_search_is_authenticated_owner_scoped_bounded_and_read_only() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["messages"].as_array().unwrap().len(), 20);
     assert_eq!(body["has_more"], true);
+    let bulk_cursor = body["next_cursor"].as_str().unwrap().to_owned();
+    let uri = format!(
+        "/v2/search/messages?owner_agent_id={}&q=bulkterm&cursor={bulk_cursor}",
+        alpha.id
+    );
+    let (status, second_bulk) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{second_bulk}");
+    assert_eq!(second_bulk["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(second_bulk["has_more"], false);
+    assert!(second_bulk["next_cursor"].is_null());
+    let first_ids = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["entry_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    for hit in second_bulk["messages"].as_array().unwrap() {
+        assert!(!first_ids.contains(&hit["entry_id"].as_str().unwrap()));
+    }
     let uri = format!(
         "/v2/search/messages?owner_agent_id={}&q=bulkterm&limit=100",
         alpha.id
@@ -4897,6 +4916,7 @@ async fn message_search_is_authenticated_owner_scoped_bounded_and_read_only() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["messages"].as_array().unwrap().len(), 22);
     assert_eq!(body["has_more"], false);
+    assert!(body["next_cursor"].is_null());
     let uri = format!(
         "/v2/search/messages?owner_agent_id={}&q=rust&limit=1",
         alpha.id
@@ -4906,6 +4926,17 @@ async fn message_search_is_authenticated_owner_scoped_bounded_and_read_only() {
     assert_eq!(body["messages"].as_array().unwrap().len(), 1);
     assert_eq!(body["messages"][0]["entry_id"], rich.id);
     assert_eq!(body["has_more"], true);
+    let rust_cursor = body["next_cursor"].as_str().unwrap().to_owned();
+    let uri = format!(
+        "/v2/search/messages?owner_agent_id={}&q=rust&limit=1&cursor={rust_cursor}",
+        alpha.id
+    );
+    let (status, second_rust) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{second_rust}");
+    assert_eq!(second_rust["messages"].as_array().unwrap().len(), 1);
+    assert_ne!(second_rust["messages"][0]["entry_id"], rich.id);
+    assert_eq!(second_rust["has_more"], false);
+    assert!(second_rust["next_cursor"].is_null());
 
     for (uri, expected) in [
         (
@@ -4951,6 +4982,27 @@ async fn message_search_is_authenticated_owner_scoped_bounded_and_read_only() {
                 alpha.id
             ),
             "limit must be a decimal integer between 1 and 100",
+        ),
+        (
+            format!(
+                "/v2/search/messages?owner_agent_id={}&q=rust&cursor=",
+                alpha.id
+            ),
+            "cursor is not a valid pagination cursor",
+        ),
+        (
+            format!(
+                "/v2/search/messages?owner_agent_id={}&q=rust&cursor=zz",
+                alpha.id
+            ),
+            "cursor is not a valid pagination cursor",
+        ),
+        (
+            format!(
+                "/v2/search/messages?owner_agent_id={}&q=rust&cursor=00",
+                alpha.id
+            ),
+            "cursor is not a valid pagination cursor",
         ),
     ] {
         let (status, body) = request(&app.router, Method::GET, &uri, None, Some(TOKEN)).await;

@@ -667,10 +667,23 @@ pub struct ThreadSearchHit {
     pub snippet: String,
 }
 
+/// Keyset position of the last search hit: the owning thread's stable
+/// `(created_at, id)` position plus the committed message `seq` within it.
+/// Only messages strictly after this position in search order are returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSearchCursor {
+    pub thread_created_at: i64,
+    pub thread_id: String,
+    pub seq: u64,
+}
+
 /// One bounded, streaming search result. Hits are ordered by the owning
 /// thread's stable (created_at, id) order and then by message seq.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadSearchPage {
     pub messages: Vec<ThreadSearchHit>,
     pub has_more: bool,
+    /// Position of the last returned hit when more matches exist; pass it back
+    /// to continue strictly after that hit. `None` means this page is final.
+    pub next_cursor: Option<ThreadSearchCursor>,
 }

@@ -311,3 +311,188 @@ async fn search_ignores_incomplete_tail_and_reports_malformed_committed_records(
     assert_eq!(fs::read(&path).unwrap(), corrupt);
     engine.close().await;
 }
+
+#[tokio::test]
+async fn search_pages_advance_strictly_across_threads_and_reject_invalid_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(EngineOptions::new(dir.path())).await.unwrap();
+    let alpha = engine.create_agent("search-pages").await.unwrap();
+    let first_thread = engine.create_thread(&alpha.id, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let second_thread = engine.create_thread(&alpha.id, None).await.unwrap();
+    let first_match = engine
+        .append_message(&first_thread.id, MessageDraft::user("needle one"))
+        .await
+        .unwrap();
+    engine
+        .append_message(&first_thread.id, MessageDraft::user("unrelated bridge"))
+        .await
+        .unwrap();
+    let first_second_match = engine
+        .append_message(&first_thread.id, MessageDraft::user("needle three"))
+        .await
+        .unwrap();
+    let second_first_match = engine
+        .append_message(&second_thread.id, MessageDraft::user("needle four"))
+        .await
+        .unwrap();
+    let second_second_match = engine
+        .append_message(&second_thread.id, MessageDraft::user("needle five"))
+        .await
+        .unwrap();
+    let expected = [
+        first_match.id.as_str(),
+        first_second_match.id.as_str(),
+        second_first_match.id.as_str(),
+        second_second_match.id.as_str(),
+    ];
+
+    let first_page = engine
+        .search_thread_messages_page(&alpha.id, "needle", None, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        first_page
+            .messages
+            .iter()
+            .map(|hit| hit.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        expected[..2]
+    );
+    assert!(first_page.has_more);
+    let first_cursor = first_page
+        .next_cursor
+        .clone()
+        .expect("more pages need a cursor");
+    assert_eq!(first_cursor.thread_id, first_thread.id);
+    assert_eq!(first_cursor.thread_created_at, first_thread.created_at);
+    assert_eq!(first_cursor.seq, first_second_match.seq);
+
+    // Replaying the same page and cursor is deterministic and does not mutate
+    // threads, cursor fields or message ordering.
+    let first_page_again = engine
+        .search_thread_messages_page(&alpha.id, "needle", None, 2)
+        .await
+        .unwrap();
+    assert_eq!(first_page_again, first_page);
+    let second_page = engine
+        .search_thread_messages_page(&alpha.id, "needle", Some(&first_cursor), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        second_page
+            .messages
+            .iter()
+            .map(|hit| hit.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        expected[2..]
+    );
+    assert!(!second_page.has_more);
+    assert!(second_page.next_cursor.is_none());
+    assert_eq!(second_page.messages[0].thread_id, second_thread.id);
+    assert_eq!(second_page.messages[1].thread_id, second_thread.id);
+    assert_eq!(second_page.messages[0].owner_agent_id, alpha.id);
+
+    // A cursor strictly inside a thread skips every earlier sequence (including
+    // non-matching bridge entries) and never returns the first hit again.
+    let after_first = engine
+        .search_thread_messages_page(
+            &alpha.id,
+            "needle",
+            Some(&personal_agent_engine::ThreadSearchCursor {
+                thread_created_at: first_thread.created_at,
+                thread_id: first_thread.id.clone(),
+                seq: first_match.seq,
+            }),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_first.messages[0].entry_id, first_second_match.id);
+    assert!(after_first.has_more);
+    let after_second = engine
+        .search_thread_messages_page(&alpha.id, "needle", after_first.next_cursor.as_ref(), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_second
+            .messages
+            .iter()
+            .map(|hit| hit.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        expected[2..]
+    );
+    assert!(!after_second.has_more);
+    assert!(after_second.next_cursor.is_none());
+
+    // A page boundary can fall between threads; the cursor still resumes at the
+    // first matching message of the following thread.
+    let across = engine
+        .search_thread_messages_page(&alpha.id, "needle", None, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        across
+            .messages
+            .iter()
+            .map(|hit| hit.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        expected[..3]
+    );
+    let tail = across.next_cursor.as_ref().expect("one hit remains");
+    assert_eq!(tail.thread_id, second_thread.id);
+    assert_eq!(tail.seq, second_first_match.seq);
+    let tail_page = engine
+        .search_thread_messages_page(&alpha.id, "needle", Some(tail), 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        tail_page
+            .messages
+            .iter()
+            .map(|hit| hit.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        expected[3..]
+    );
+    assert!(!tail_page.has_more);
+
+    // Position of the last matching hit in a thread continues with later
+    // threads; no match remains in that thread and the page still validates.
+    let at_thread_end = engine
+        .search_thread_messages_page(
+            &alpha.id,
+            "needle",
+            Some(&personal_agent_engine::ThreadSearchCursor {
+                thread_created_at: first_thread.created_at,
+                thread_id: first_thread.id.clone(),
+                seq: first_second_match.seq,
+            }),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        at_thread_end
+            .messages
+            .iter()
+            .map(|hit| hit.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        expected[2..]
+    );
+    assert!(!at_thread_end.has_more);
+    assert!(at_thread_end.next_cursor.is_none());
+
+    for limit in [0, MAX_SEARCH_LIMIT + 1] {
+        let error = engine
+            .search_thread_messages_page(&alpha.id, "needle", None, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, EngineError::Conflict(_)), "{error:?}");
+    }
+    let unknown = engine
+        .search_thread_messages_page("missing-owner", "needle", None, 2)
+        .await
+        .unwrap_err();
+    assert!(matches!(unknown, EngineError::NotFound(_)), "{unknown:?}");
+    engine.close().await;
+}

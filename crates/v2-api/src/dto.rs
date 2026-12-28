@@ -90,7 +90,8 @@ pub struct ListThreadsQuery {
 /// Query for `GET /v2/search/messages`. `owner_agent_id` scopes the search to
 /// that agent's threads; `q` is trimmed and split on whitespace into literal
 /// case-insensitive terms combined with AND. `limit` is decimal `1..=100`,
-/// default 20; this bounded search surface has no cursor.
+/// default 20; `cursor` is the opaque `next_cursor` from the preceding page and
+/// only hits strictly after that position are returned.
 #[derive(Debug, Deserialize)]
 pub struct SearchMessagesQuery {
     #[serde(default)]
@@ -99,6 +100,9 @@ pub struct SearchMessagesQuery {
     pub q: Option<String>,
     #[serde(default)]
     pub limit: Option<String>,
+    /// Opaque keyset cursor copied from a previous `next_cursor`.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// Query for `GET /v2/threads/{id}/runs`.
@@ -300,13 +304,15 @@ impl From<ThreadSearchHit> for MessageSearchHitDto {
 
 /// Bounded, owner-scoped transcript search result. `messages` follows the
 /// owning threads' stable `(created_at, id)` order and message `seq`;
-/// `has_more` reports additional matches without returning them.
+/// `has_more` reports additional matches beyond this page and `next_cursor`
+/// is the opaque position of the last returned hit when more exist.
 #[derive(Debug, Serialize)]
 pub struct MessageSearchDto {
     pub owner_agent_id: String,
     pub query: String,
     pub messages: Vec<MessageSearchHitDto>,
     pub has_more: bool,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

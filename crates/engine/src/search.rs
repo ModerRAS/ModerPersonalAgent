@@ -7,7 +7,8 @@
 use crate::engine::Engine;
 use crate::error::EngineError;
 use crate::model::{
-    ListCursor, ThreadSearchHit, ThreadSearchPage, MAX_LIST_PAGE_LIMIT, MAX_SEARCH_LIMIT,
+    ListCursor, ThreadSearchCursor, ThreadSearchHit, ThreadSearchPage, MAX_LIST_PAGE_LIMIT,
+    MAX_SEARCH_LIMIT,
 };
 use crate::thread::{ContentPart, MessageEntry, ThreadLog};
 
@@ -18,7 +19,21 @@ const MAX_SNIPPET_CHARS: usize = 160;
 const SNIPPET_BEFORE_CHARS: usize = 48;
 
 impl Engine {
-    /// Search committed transcript messages owned by `owner_agent_id`.
+    /// Search the first page of committed transcript messages owned by
+    /// `owner_agent_id`. Equivalent to calling
+    /// [`Engine::search_thread_messages_page`] with `after = None`.
+    pub async fn search_thread_messages(
+        &self,
+        owner_agent_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<ThreadSearchPage, EngineError> {
+        self.search_thread_messages_page(owner_agent_id, query, None, limit)
+            .await
+    }
+
+    /// Search committed transcript messages owned by `owner_agent_id` starting
+    /// strictly after the optional `after` keyset position.
     ///
     /// `query` is trimmed and split on Unicode whitespace into literal terms.
     /// Every term must occur in at least one visible text block of the same
@@ -34,18 +49,23 @@ impl Engine {
     /// joined with a newline before term matching.
     ///
     /// Hits are ordered by the owning thread's stable `(created_at, id)` order
-    /// and then by ascending message `seq`. At most `limit` hits are retained
-    /// while every selected log is scanned to EOF for integrity validation;
-    /// `has_more` reports whether additional matching messages exist beyond
-    /// that limit. This read-only call never appends, repairs or truncates a
-    /// transcript and takes no durable lifecycle snapshot.
+    /// and then by ascending message `seq`. When `after` is supplied, threads
+    /// before its thread key and messages at or before its `seq` in that thread
+    /// are skipped; later threads start from their first message. At most
+    /// `limit` hits are retained while every selected log is scanned to EOF for
+    /// integrity validation; `has_more` reports whether additional matching
+    /// messages exist beyond that limit and `next_cursor` is the last returned
+    /// hit's position to continue strictly after it. This read-only call never
+    /// appends, repairs or truncates a transcript and takes no durable
+    /// lifecycle snapshot.
     ///
     /// `limit` must be in `1..=MAX_SEARCH_LIMIT`. An unknown owner reports
     /// NotFound; a blank query (no terms) reports Conflict before scanning.
-    pub async fn search_thread_messages(
+    pub async fn search_thread_messages_page(
         &self,
         owner_agent_id: &str,
         query: &str,
+        after: Option<&ThreadSearchCursor>,
         limit: usize,
     ) -> Result<ThreadSearchPage, EngineError> {
         if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {
@@ -67,15 +87,31 @@ impl Engine {
 
         let mut messages = Vec::new();
         let mut has_more = false;
-        let mut after: Option<ListCursor> = None;
+        let mut last_cursor = None;
+        let mut thread_after: Option<ListCursor> = None;
+        let after_thread =
+            after.map(|cursor| (cursor.thread_created_at, cursor.thread_id.as_str()));
         loop {
             let page = self
-                .list_threads_page(owner_agent_id, after.as_ref(), MAX_LIST_PAGE_LIMIT)
+                .list_threads_page(owner_agent_id, thread_after.as_ref(), MAX_LIST_PAGE_LIMIT)
                 .await?;
             for info in &page.items {
+                if let Some((at, id)) = after_thread {
+                    if (info.created_at, info.id.as_str()) < (at, id) {
+                        continue;
+                    }
+                }
+                let after_seq = after
+                    .filter(|cursor| {
+                        cursor.thread_created_at == info.created_at && cursor.thread_id == info.id
+                    })
+                    .map(|cursor| cursor.seq);
                 let log = ThreadLog::attach(self.thread_path(&info.id), &info.id);
                 log.scan_committed_messages(|message| {
                     if has_more {
+                        return Ok(());
+                    }
+                    if after_seq.is_some_and(|seq| message.seq <= seq) {
                         return Ok(());
                     }
                     let Some(text) = searchable_text(&message) else {
@@ -90,6 +126,11 @@ impl Engine {
                         return Ok(());
                     }
                     let snippet = make_snippet(&text, &lowered, &terms);
+                    last_cursor = Some(ThreadSearchCursor {
+                        thread_created_at: info.created_at,
+                        thread_id: info.id.clone(),
+                        seq: message.seq,
+                    });
                     messages.push(ThreadSearchHit {
                         thread_id: info.id.clone(),
                         owner_agent_id: info.owner_agent_id.clone(),
@@ -106,12 +147,17 @@ impl Engine {
             if !page.has_more {
                 break;
             }
-            after = page.items.last().map(|thread| ListCursor {
+            thread_after = page.items.last().map(|thread| ListCursor {
                 at: thread.created_at,
                 id: thread.id.clone(),
             });
         }
-        Ok(ThreadSearchPage { messages, has_more })
+        let next_cursor = if has_more { last_cursor } else { None };
+        Ok(ThreadSearchPage {
+            messages,
+            has_more,
+            next_cursor,
+        })
     }
 }
 
