@@ -26,6 +26,7 @@ use personal_agent_pi_ai::{
     now_millis, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ContentBlock,
     DoneReason, ErrorReason, MemoryEnv, StopReason, ToolDefinition, Usage,
 };
+use personal_agent_v2_api::BudgetReservationDto;
 use personal_agent_v2_api::{
     build_provider_with_env, router, router_with_sse_config, serve_with_shutdown, ProviderSettings,
     SseConfig, V2Config, V2ServerConfig, V2Service, DEFAULT_BIND,
@@ -4423,4 +4424,113 @@ async fn budget_reservation_creation_idempotency_auth_replay_and_ledger_contract
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["error"]["code"], "internal_error");
     assert_eq!(body["error"]["message"], "internal engine error");
+}
+
+#[tokio::test]
+async fn budget_reservation_lookup_is_authenticated_readonly_and_reflects_current_state() {
+    const TOKEN: &str = "budget-lookup-token";
+    let app = setup(Vec::new(), None, Some(TOKEN)).await;
+    let engine = app.service.engine();
+    let agent = engine.create_agent("budget-lookup-test").await.unwrap();
+    let thread = engine.create_thread(&agent.id, None).await.unwrap();
+    let submitted = engine
+        .submit_user_message(&thread.id, "inspect my holds")
+        .await
+        .unwrap();
+    engine
+        .begin_next_run(&thread.id, "budget-lookup-test", 30_000)
+        .await
+        .unwrap()
+        .unwrap();
+    let reserved = engine
+        .reserve_budget(&submitted.run_id, None, "pricing-v1", 60, 200)
+        .await
+        .unwrap();
+    let other = engine
+        .reserve_budget(&submitted.run_id, None, "pricing-v2", 30, 200)
+        .await
+        .unwrap();
+    let reserved_uri = format!("/v2/budgets/reservations/{}", reserved.id);
+
+    for token in [None, Some("wrong-budget-token")] {
+        let (status, body) = request(&app.router, Method::GET, &reserved_uri, None, token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"]["code"], "unauthorized");
+    }
+
+    let expected_reserved =
+        serde_json::to_value(BudgetReservationDto::from(reserved.clone())).unwrap();
+    let (status, first) = request(&app.router, Method::GET, &reserved_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first, expected_reserved);
+    assert_eq!(first["state"], "reserved");
+    assert_eq!(first["reserved_micros"], 60);
+    assert!(first["settled_micros"].is_null());
+    let (status, repeated) =
+        request(&app.router, Method::GET, &reserved_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!(
+        repeated, first,
+        "GET must not change the stored representation"
+    );
+    assert_eq!(
+        engine.get_budget_reservation(&reserved.id).await.unwrap(),
+        reserved
+    );
+
+    let settled = engine.settle_budget(&reserved.id, 35).await.unwrap();
+    let expected_settled =
+        serde_json::to_value(BudgetReservationDto::from(settled.clone())).unwrap();
+    let (status, after_settle) =
+        request(&app.router, Method::GET, &reserved_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{after_settle}");
+    assert_eq!(after_settle, expected_settled);
+    assert_eq!(after_settle["state"], "settled");
+    assert_eq!(after_settle["settled_micros"], 35);
+    assert_eq!(after_settle["updated_at"], settled.updated_at);
+
+    let other_uri = format!("/v2/budgets/reservations/{}", other.id);
+    let (status, before_release) =
+        request(&app.router, Method::GET, &other_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{before_release}");
+    assert_eq!(before_release["state"], "reserved");
+    let released = engine.release_budget(&other.id).await.unwrap();
+    let expected_released =
+        serde_json::to_value(BudgetReservationDto::from(released.clone())).unwrap();
+    let (status, after_release) =
+        request(&app.router, Method::GET, &other_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{after_release}");
+    assert_eq!(after_release, expected_released);
+    assert_eq!(after_release["state"], "released");
+    assert!(after_release["settled_micros"].is_null());
+    assert_eq!(
+        engine.get_budget_reservation(&other.id).await.unwrap(),
+        released
+    );
+
+    let (status, missing) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/reservations/missing-budget-hold",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert_eq!(missing["error"]["code"], "not_found");
+    assert_eq!(
+        engine.get_budget_reservation(&reserved.id).await.unwrap(),
+        settled
+    );
+    assert_eq!(
+        engine.get_budget_reservation(&other.id).await.unwrap(),
+        released
+    );
+
+    engine.close().await;
+    let (status, closed) =
+        request(&app.router, Method::GET, &reserved_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{closed}");
+    assert_eq!(closed["error"]["code"], "internal_error");
+    assert_eq!(closed["error"]["message"], "internal engine error");
 }

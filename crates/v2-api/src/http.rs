@@ -297,6 +297,10 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         .route("/budgets/outstanding", get(get_budget_outstanding))
         .route("/budgets/reservations", post(create_budget_reservation))
         .route(
+            "/budgets/reservations/:id",
+            get(get_budget_reservation_by_id),
+        )
+        .route(
             "/budgets/reservations/:id/settle",
             post(settle_budget_reservation),
         )
@@ -401,6 +405,19 @@ async fn create_budget_reservation(
         StatusCode::OK
     };
     Ok((status, Json(reservation.into())))
+}
+
+/// GET /v2/budgets/reservations/{id} -> 200 BudgetReservationDto.
+///
+/// Authenticated read-only lookup of one durable Engine reservation in its
+/// current state. It does not create, settle, release or refresh timestamps;
+/// unknown ids are 404 and a closed/unavailable pool is a detail-free 500.
+async fn get_budget_reservation_by_id(
+    State(service): State<V2Service>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<BudgetReservationDto>, ApiError> {
+    let reservation = service.engine().get_budget_reservation(&id).await?;
+    Ok(Json(reservation.into()))
 }
 
 /// `POST /v2/budgets/reservations/{id}/settle` `{actual_micros}` -> `200 BudgetReservationDto`.
