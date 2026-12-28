@@ -1778,8 +1778,10 @@ async fn event_webhook_and_schedule_run_without_a_model_key() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}\n{}", server.logs());
+    let event_id = created["event"]["id"].as_str().unwrap().to_owned();
+    let created = wait_for_event_processed(&server, &event_id).await;
+    assert_eq!(created["event"]["id"].as_str(), Some(event_id.as_str()));
     assert_eq!(created["replayed"], false);
-    assert_eq!(created["event"]["status"], "processed");
     assert!(created["runs"][0]["id"].is_string());
     let thread_id = created["runs"][0]["thread_id"].as_str().unwrap();
     let (status, messages, _) = send(
@@ -2838,6 +2840,38 @@ async fn approve_pending(server: &Server) {
     }
 }
 
+/// 事件交付可能在创建响应时仍为 `processing`，由后台 reconcile 推进到终态。
+/// 在断言事件成功处理前有界等待持久状态，不改变服务器或 outbox 行为。
+async fn wait_for_event_processed(server: &Server, event_id: &str) -> Value {
+    let client = http_client();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let response = client
+            .get(format!("{}/events/{event_id}", server.base))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let event = response.json::<Value>().await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "读取事件失败：{event}\n{}",
+            server.logs()
+        );
+        match event["event"]["status"].as_str() {
+            Some("processed") => return event,
+            Some("failed" | "ignored") => {
+                panic!("事件未成功处理：{event}\n{}", server.logs())
+            }
+            _ => {}
+        }
+        if Instant::now() > deadline {
+            panic!("等待事件 processed 超时：{event}\n{}", server.logs());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
 #[tokio::test]
 async fn worker_over_tls_runs_local_echo() {
     let cert_dir = std::env::temp_dir().join(format!("pa-cert-{}", new_id()));
