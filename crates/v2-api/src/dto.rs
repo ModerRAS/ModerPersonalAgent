@@ -1,7 +1,9 @@
 //! JSON request/response DTOs. Engine domain types are mapped into stable,
 //! explicit wire shapes so internal schema changes do not silently leak.
 
-use personal_agent_engine::{Agent, Approval, MessageEntry, Run, ThreadInfo, ToolExecutionResult};
+use personal_agent_engine::{
+    Agent, Approval, BudgetReservation, MessageEntry, Run, ThreadInfo, ToolExecutionResult,
+};
 use personal_agent_pi_ai::ContentBlock;
 use personal_agent_worker_v2::routing::AttemptState;
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,14 @@ pub struct SubmitMessageRequest {
 pub struct DecideApprovalRequest {
     pub approve: bool,
     pub decided_by: String,
+}
+
+/// Request body for `POST /v2/budgets/reservations/{id}/settle`.
+/// `actual_micros` is the final charge, in millionths of a currency unit;
+/// it is the non-negative actual usage already accepted by the Engine ledger.
+#[derive(Debug, Deserialize)]
+pub struct SettleBudgetRequest {
+    pub actual_micros: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +117,40 @@ impl From<(i64, i64)> for BudgetOutstandingDto {
         Self {
             reserved_micros,
             settled_micros,
+        }
+    }
+}
+
+/// One durable Engine budget reservation after a settlement/release transition.
+/// The identifiers and amounts are explicit; `state` is `reserved`, `settled`
+/// or `released`, and `settled_micros` is present only once settled.
+#[derive(Debug, Serialize)]
+pub struct BudgetReservationDto {
+    pub id: String,
+    pub run_id: String,
+    pub attempt_id: Option<String>,
+    pub category: String,
+    pub pricing_version: String,
+    pub reserved_micros: i64,
+    pub settled_micros: Option<i64>,
+    pub state: &'static str,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl From<BudgetReservation> for BudgetReservationDto {
+    fn from(value: BudgetReservation) -> Self {
+        Self {
+            id: value.id,
+            run_id: value.run_id,
+            attempt_id: value.attempt_id,
+            category: value.category,
+            pricing_version: value.pricing_version,
+            reserved_micros: value.reserved_micros,
+            settled_micros: value.settled_micros,
+            state: value.state.as_str(),
+            created_at: value.created_at,
+            updated_at: value.updated_at,
         }
     }
 }
@@ -410,6 +454,68 @@ mod tests {
             mixed,
             serde_json::json!({"reserved_micros": 60, "settled_micros": 35})
         );
+    }
+
+    #[test]
+    fn budget_reservation_dto_pins_state_nullability_and_all_ledger_fields() {
+        let reserved = BudgetReservation {
+            id: "hold-reserved".into(),
+            run_id: "run-1".into(),
+            attempt_id: None,
+            category: "model".into(),
+            pricing_version: "catalog-v1".into(),
+            reserved_micros: 60,
+            settled_micros: None,
+            state: personal_agent_engine::BudgetState::Reserved,
+            created_at: 10,
+            updated_at: 11,
+        };
+        assert_eq!(
+            serde_json::to_value(BudgetReservationDto::from(reserved)).unwrap(),
+            serde_json::json!({
+                "id": "hold-reserved",
+                "run_id": "run-1",
+                "attempt_id": null,
+                "category": "model",
+                "pricing_version": "catalog-v1",
+                "reserved_micros": 60,
+                "settled_micros": null,
+                "state": "reserved",
+                "created_at": 10,
+                "updated_at": 11,
+            })
+        );
+
+        for (state, expected, settled_micros) in [
+            (
+                personal_agent_engine::BudgetState::Settled,
+                "settled",
+                Some(35),
+            ),
+            (
+                personal_agent_engine::BudgetState::Released,
+                "released",
+                None,
+            ),
+        ] {
+            let view = BudgetReservationDto::from(BudgetReservation {
+                id: "hold-final".into(),
+                run_id: "run-2".into(),
+                attempt_id: Some("attempt-1".into()),
+                category: "model".into(),
+                pricing_version: "catalog-v2".into(),
+                reserved_micros: 60,
+                settled_micros,
+                state,
+                created_at: 20,
+                updated_at: 21,
+            });
+            let json = serde_json::to_value(view).unwrap();
+            assert_eq!(json["state"], expected);
+            assert_eq!(json["attempt_id"], "attempt-1");
+            assert_eq!(json["settled_micros"], serde_json::json!(settled_micros));
+            assert_eq!(json.as_object().unwrap().len(), 10);
+        }
     }
 
     #[test]

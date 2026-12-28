@@ -705,6 +705,310 @@ async fn budget_outstanding_reflects_durable_ledger_states_but_never_changes_the
 }
 
 #[tokio::test]
+async fn budget_reservation_settlement_and_release_are_authenticated_idempotent_and_conflict_safe()
+{
+    const TOKEN: &str = "budget-control-token";
+    let app = setup(Vec::new(), None, Some(TOKEN)).await;
+    let engine = app.service.engine();
+
+    // Seed two durable reservations through the public Engine API. HTTP may
+    // settle or release these existing holds, but cannot create new budget.
+    let agent = engine.create_agent("budget-control").await.unwrap();
+    let settle_thread = engine.create_thread(&agent.id, None).await.unwrap();
+    let settle_submission = engine
+        .submit_user_message(&settle_thread.id, "settle this hold")
+        .await
+        .unwrap();
+    engine
+        .begin_next_run(&settle_thread.id, "budget-control-test", 30_000)
+        .await
+        .unwrap()
+        .unwrap();
+    let settle_hold = engine
+        .reserve_budget(&settle_submission.run_id, None, "pricing-v1", 60, 100)
+        .await
+        .unwrap();
+    let release_thread = engine.create_thread(&agent.id, None).await.unwrap();
+    let release_submission = engine
+        .submit_user_message(&release_thread.id, "release this hold")
+        .await
+        .unwrap();
+    engine
+        .begin_next_run(&release_thread.id, "budget-control-test", 30_000)
+        .await
+        .unwrap()
+        .unwrap();
+    let release_hold = engine
+        .reserve_budget(&release_submission.run_id, None, "pricing-v2", 20, 100)
+        .await
+        .unwrap();
+
+    let settle_uri = format!("/v2/budgets/reservations/{}/settle", settle_hold.id);
+    let release_uri = format!("/v2/budgets/reservations/{}/release", release_hold.id);
+    let settle_uri_of = |id: &str| format!("/v2/budgets/reservations/{id}/settle");
+    let release_uri_of = |id: &str| format!("/v2/budgets/reservations/{id}/release");
+    let (status, body) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"reserved_micros": 80, "settled_micros": 0}));
+
+    // Missing credentials and a wrong bearer must not reach either write.
+    let (status, body) = request(
+        &app.router,
+        Method::POST,
+        &settle_uri,
+        Some(json!({"actual_micros": 35})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+    let (status, body) = request(
+        &app.router,
+        Method::POST,
+        &release_uri,
+        None,
+        Some("wrong-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(
+        engine
+            .get_budget_reservation(&settle_hold.id)
+            .await
+            .unwrap(),
+        settle_hold
+    );
+    assert_eq!(
+        engine
+            .get_budget_reservation(&release_hold.id)
+            .await
+            .unwrap(),
+        release_hold
+    );
+
+    // Engine validation and conditional transitions are preserved verbatim.
+    let (status, body) = request(
+        &app.router,
+        Method::POST,
+        &settle_uri,
+        Some(json!({"actual_micros": -1})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "conflict");
+    assert_eq!(
+        engine
+            .get_budget_reservation(&settle_hold.id)
+            .await
+            .unwrap(),
+        settle_hold
+    );
+
+    let settle_body = json!({"actual_micros": 35});
+    let (status, settled) = request(
+        &app.router,
+        Method::POST,
+        &settle_uri,
+        Some(settle_body.clone()),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    let stored = engine
+        .get_budget_reservation(&settle_hold.id)
+        .await
+        .unwrap();
+    assert_eq!(settled["state"], "settled");
+    assert!(stored.updated_at >= settle_hold.updated_at);
+    assert_eq!(
+        settled,
+        json!({
+            "id": settle_hold.id,
+            "run_id": settle_hold.run_id,
+            "attempt_id": null,
+            "category": "model",
+            "pricing_version": "pricing-v1",
+            "reserved_micros": 60,
+            "settled_micros": 35,
+            "state": "settled",
+            "created_at": settle_hold.created_at,
+            "updated_at": stored.updated_at,
+        })
+    );
+    // The same amount is an idempotent replay with the original timestamps.
+    let (status, replay) = request(
+        &app.router,
+        Method::POST,
+        &settle_uri,
+        Some(settle_body),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, settled);
+    assert_eq!(
+        engine
+            .get_budget_reservation(&settle_hold.id)
+            .await
+            .unwrap(),
+        stored
+    );
+
+    let (status, body) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"reserved_micros": 20, "settled_micros": 35}));
+
+    // A different amount cannot rewrite a settled reservation, and settled
+    // holds cannot be released or settled as a different outcome.
+    let (status, body) = request(
+        &app.router,
+        Method::POST,
+        &settle_uri,
+        Some(json!({"actual_micros": 36})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "conflict");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&settle_hold.id),
+        "{body}"
+    );
+    let (status, body) = request(
+        &app.router,
+        Method::POST,
+        &release_uri_of(&settle_hold.id),
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "conflict");
+    assert_eq!(
+        engine
+            .get_budget_reservation(&settle_hold.id)
+            .await
+            .unwrap(),
+        stored
+    );
+
+    let (status, released) =
+        request(&app.router, Method::POST, &release_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    let stored_release = engine
+        .get_budget_reservation(&release_hold.id)
+        .await
+        .unwrap();
+    assert!(stored_release.updated_at >= release_hold.updated_at);
+    assert_eq!(
+        released,
+        json!({
+            "id": release_hold.id,
+            "run_id": release_hold.run_id,
+            "attempt_id": null,
+            "category": "model",
+            "pricing_version": "pricing-v2",
+            "reserved_micros": 20,
+            "settled_micros": null,
+            "state": "released",
+            "created_at": release_hold.created_at,
+            "updated_at": stored_release.updated_at,
+        })
+    );
+    let (status, replay) =
+        request(&app.router, Method::POST, &release_uri, None, Some(TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, released);
+    let (status, body) = request(
+        &app.router,
+        Method::POST,
+        &settle_uri_of(&release_hold.id),
+        Some(json!({"actual_micros": 0})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "conflict");
+    assert_eq!(
+        engine
+            .get_budget_reservation(&release_hold.id)
+            .await
+            .unwrap(),
+        stored_release
+    );
+
+    let (status, body) = request(
+        &app.router,
+        Method::GET,
+        "/v2/budgets/outstanding",
+        None,
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"reserved_micros": 0, "settled_micros": 35}));
+
+    // Unknown ids are safe 404s and do not create anything.
+    for request_body in [Some(json!({"actual_micros": 0})), None] {
+        let (status, body) = request(
+            &app.router,
+            Method::POST,
+            "/v2/budgets/reservations/no-such-budget-id/release",
+            request_body,
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "not_found");
+    }
+    let (status, body) = request(
+        &app.router,
+        Method::POST,
+        "/v2/budgets/reservations/no-such-budget-id/settle",
+        Some(json!({"actual_micros": 0})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+
+    // Closed storage keeps the detail-free Engine error mapping.
+    engine.close().await;
+    let (status, body) = request(
+        &app.router,
+        Method::POST,
+        &settle_uri,
+        Some(json!({"actual_micros": 35})),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        body,
+        json!({"error": {"code": "internal_error", "message": "internal engine error"}})
+    );
+}
+
+#[tokio::test]
 async fn agents_and_threads_create_list_get_and_invalid_owner_maps_to_404() {
     let app = setup(Vec::new(), None, None).await;
     let agent_a = create_agent(&app.router, "agent-a", None).await;

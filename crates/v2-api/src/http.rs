@@ -29,11 +29,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth;
 use crate::dto::{
-    AgentDto, ApprovalDto, ApprovalListDto, BudgetOutstandingDto, CreateAgentRequest,
-    CreateThreadRequest, DecideApprovalRequest, HealthDto, ListApprovalsQuery, ListMessagesQuery,
-    ListRunsQuery, ListThreadsQuery, MessageListDto, RunDto, RunListDto, SubmitMessageRequest,
-    SubmitMessageResponse, ThreadDto, ThreadListDto, WorkerToolEffectDto, WorkerToolEffectQuery,
-    WorkerToolEffectResponse,
+    AgentDto, ApprovalDto, ApprovalListDto, BudgetOutstandingDto, BudgetReservationDto,
+    CreateAgentRequest, CreateThreadRequest, DecideApprovalRequest, HealthDto, ListApprovalsQuery,
+    ListMessagesQuery, ListRunsQuery, ListThreadsQuery, MessageListDto, RunDto, RunListDto,
+    SettleBudgetRequest, SubmitMessageRequest, SubmitMessageResponse, ThreadDto, ThreadListDto,
+    WorkerToolEffectDto, WorkerToolEffectQuery, WorkerToolEffectResponse,
 };
 use crate::error::ApiError;
 use crate::events::{stream_thread_events, SseConfig};
@@ -265,7 +265,15 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         .route("/runs/:id/approvals", get(list_run_approvals))
         .route("/approvals/:id", get(get_approval))
         .route("/approvals/:id/decide", post(decide_approval))
-        .route("/budgets/outstanding", get(get_budget_outstanding));
+        .route("/budgets/outstanding", get(get_budget_outstanding))
+        .route(
+            "/budgets/reservations/:id/settle",
+            post(settle_budget_reservation),
+        )
+        .route(
+            "/budgets/reservations/:id/release",
+            post(release_budget_reservation),
+        );
     if service.has_worker_effect_probe() {
         v2 = v2.route("/worker-tool-effects", get(probe_worker_tool_effect));
     }
@@ -329,6 +337,39 @@ async fn get_budget_outstanding(
 ) -> Result<Json<BudgetOutstandingDto>, ApiError> {
     let (reserved_micros, settled_micros) = service.engine().budget_outstanding().await?;
     Ok(Json((reserved_micros, settled_micros).into()))
+}
+
+/// `POST /v2/budgets/reservations/{id}/settle` `{actual_micros}` -> `200 BudgetReservationDto`.
+///
+/// Authenticated conditional write against an existing Engine reservation.
+/// Repeated settlement with the same actual amount is idempotent; a different
+/// amount, a released reservation or an already settled reservation conflicts.
+/// Negative actual usage is rejected by the Engine with `409 conflict`. This
+/// route can only settle an existing reservation; it cannot create or resize one.
+async fn settle_budget_reservation(
+    State(service): State<V2Service>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(request): ApiJson<SettleBudgetRequest>,
+) -> Result<Json<BudgetReservationDto>, ApiError> {
+    let reservation = service
+        .engine()
+        .settle_budget(&id, request.actual_micros)
+        .await?;
+    Ok(Json(reservation.into()))
+}
+
+/// `POST /v2/budgets/reservations/{id}/release` -> `200 BudgetReservationDto`.
+///
+/// Authenticated conditional write against an existing Engine reservation.
+/// Releasing a released reservation is idempotent; a settled reservation
+/// conflicts. Release means the caller has proven no charge occurred; an
+/// unknown charge must remain reserved. This route cannot create a reservation.
+async fn release_budget_reservation(
+    State(service): State<V2Service>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<BudgetReservationDto>, ApiError> {
+    let reservation = service.engine().release_budget(&id).await?;
+    Ok(Json(reservation.into()))
 }
 
 /// `POST /v2/agents` `{name}` -> `201 AgentDto`.
