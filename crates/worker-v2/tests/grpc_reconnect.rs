@@ -228,7 +228,9 @@ async fn start_initial_durable(path: &Path, config: BrainGrpcConfig) -> TestBrai
 /// restarted Brain can lose its recorded port to an unrelated `:0` bind.
 fn test_loopback_port_range() -> (u16, u16) {
     const PREFERRED_LOW: u16 = 20_000;
-    const PREFERRED_HIGH: u16 = 31_999;
+    const PREFERRED_HIGH: u16 = 24_999;
+    const FALLBACK_LOW: u16 = 10_000;
+    const FALLBACK_HIGH: u16 = 14_999;
     let ephemeral: Option<(u16, u16)> = {
         #[cfg(target_os = "linux")]
         {
@@ -258,13 +260,7 @@ fn test_loopback_port_range() -> (u16, u16) {
     if high < PREFERRED_HIGH {
         return (high + 1, PREFERRED_HIGH);
     }
-    if low > 10_000 {
-        return (10_000, low - 1);
-    }
-    if high < 65_535 {
-        return (high + 1, 65_535);
-    }
-    (PREFERRED_LOW, PREFERRED_HIGH)
+    (FALLBACK_LOW, FALLBACK_HIGH)
 }
 
 async fn start_durable_with_listener(

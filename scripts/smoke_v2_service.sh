@@ -11,6 +11,7 @@ set -euo pipefail
 IMAGE="personal-agent-v2:ci"
 WORKER_IMAGE="personal-agent-v2-worker:ci"
 PROJECT="pa-v2-prod-smoke-${GITHUB_RUN_ID:-local}-$$"
+export PA_V2_DATA_VOLUME="${PROJECT}_v2-brain-data"
 SERVICE_ENV="deploy/v2/service.env"
 TOOLS_FILE="deploy/v2/worker-tools.json"
 JAR=""
@@ -26,6 +27,7 @@ TLS_SERVER_CSR="${TLS_DIR}/smoke-server.csr"
 TLS_EXT="${TLS_DIR}/smoke-server.ext"
 TLS_MARKER="${TLS_DIR}/smoke-ca.srl"
 TLS_CREATED=0
+BACKUP_DIR=""
 
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 section() { printf '\n== %s ==\n' "$*"; }
@@ -45,6 +47,7 @@ cleanup() {
   if [[ -n "$JAR" ]]; then rm -f "$JAR"; fi
   if [[ -n "$HEALTH_BODY" ]]; then rm -f "$HEALTH_BODY"; fi
   if [[ -n "$CRED_DIR" ]]; then rm -rf "$CRED_DIR"; fi
+  if [[ -n "$BACKUP_DIR" ]]; then rm -rf "$BACKUP_DIR"; fi
   if [[ "$TLS_CREATED" == 1 ]]; then
     rm -f "$TLS_CA_CERT" "$TLS_CA_KEY" "$TLS_SERVER_CERT" "$TLS_SERVER_KEY" "$TLS_SERVER_CSR" "$TLS_EXT" "$TLS_MARKER"
   fi
@@ -226,4 +229,23 @@ for _ in $(seq 1 30); do
 done
 [[ "$running" == false && "$exit_code" == 0 ]] || die "brain graceful stop failed (running=$running exit=$exit_code)"
 
-printf '\nPASS: production V2 service image, Caddy proxy, auth boundary, embedded Worker gateway TLS and pairing credential OK\n'
+section 'offline backup and verify inside service image'
+BACKUP_DIR="$(mktemp -d)"
+chmod 0777 "$BACKUP_DIR"
+compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup" brain --help >/dev/null
+compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup" brain v2-backup --data-dir /data --dest /backup/smoke-backup --json > "$BACKUP_DIR/backup.json"
+compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup" brain v2-verify --backup /backup/smoke-backup --json > "$BACKUP_DIR/verify.json"
+python3 - "$BACKUP_DIR/backup.json" "$BACKUP_DIR/verify.json" <<'PY'
+import json
+import sys
+
+backup = json.load(open(sys.argv[1], encoding="utf-8"))
+verify = json.load(open(sys.argv[2], encoding="utf-8"))
+assert backup.get("command") == "v2-backup", backup
+assert verify.get("command") == "v2-verify", verify
+manifest = backup.get("report", {}).get("manifest", {})
+assert manifest.get("files"), backup
+assert verify.get("manifest") == manifest, "verify manifest differs from backup manifest"
+PY
+
+printf '\nPASS: production V2 service image, Caddy proxy, auth boundary, embedded Worker gateway TLS and pairing credential, offline backup/verify OK\n'

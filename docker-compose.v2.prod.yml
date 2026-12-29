@@ -75,5 +75,6 @@ services:
 
 volumes:
   v2-brain-data:
+    name: ${PA_V2_DATA_VOLUME:-personal-agent-v2-prod_v2-brain-data}
   v2-caddy-data:
   v2-caddy-config:

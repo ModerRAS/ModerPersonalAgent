@@ -375,7 +375,7 @@ async fn maintenance_cli_rejects_bad_arguments_and_damaged_backup() {
 
     let help = run(root.path(), &["v2-backup", "--help"]);
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("用法: personal-agent v2-backup"));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("用法: v2-backup"));
 
     failed(
         &run(root.path(), &["v2-backup", "--data-dir", "data"]),

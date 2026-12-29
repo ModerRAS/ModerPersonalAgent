@@ -1,12 +1,13 @@
-//! Offline V2 maintenance commands exposed by the main binary.
+//! Offline V2 maintenance commands shared by `personal-agent` and the
+//! production maintenance binary `personal-agent-v2-ops`.
 //!
 //! These commands call the engine's real backup/verify/restore/GC primitives.
 //! They intentionally do not start an HTTP server. Every mutating command
 //! acquires the same OS-level exclusive data-directory lease held by the main
-//! `PA_RUNTIME=v2` process, so a running runtime or a concurrent maintenance
-//! command is rejected instead of racing. Direct library writers and the
-//! standalone `personal-agent-v2` binary do not acquire this lease yet and
-//! must still be stopped by the operator.
+//! `PA_RUNTIME=v2` or `personal-agent-v2-ops` process, so a running runtime or
+//! a concurrent maintenance command is rejected instead of racing. Direct
+//! library writers and the standalone `personal-agent-v2` HTTP binary do not
+//! acquire this lease yet and must still be stopped by the operator.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -24,19 +25,19 @@ const OFFLINE_WARNING: &str = "离线操作：本命令已获取数据目录的�
 pub fn usage(command: &str) -> &'static str {
     match command {
         "v2-backup" => {
-            "用法: personal-agent v2-backup --data-dir <DIR> --dest <DIR> [--json]\n\
+            "用法: v2-backup --data-dir <DIR> --dest <DIR> [--json]\n\
              离线备份 V2 数据目录（SQLite、线程 JSONL、对象与 manifest）。需独占维护租约（先停止 V2 服务）；目标必须不存在或为空。"
         }
         "v2-verify" => {
-            "用法: personal-agent v2-verify --backup <DIR> [--json]\n\
+            "用法: v2-verify --backup <DIR> [--json]\n\
              只读校验 V2 备份的 manifest、哈希、SQLite 完整性、JSONL 连续性与对象引用。"
         }
         "v2-restore" => {
-            "用法: personal-agent v2-restore --backup <DIR> --dest <DIR> [--json]\n\
+            "用法: v2-restore --backup <DIR> --dest <DIR> [--json]\n\
              校验备份后恢复到不存在或为空的目标目录；获取目标目录独占维护租约；目标绝不覆盖，失败不发布半成品。"
         }
         "v2-gc" => {
-            "用法: personal-agent v2-gc --data-dir <DIR> [--grace-ms <MS>] [--dry-run] [--extra-root <SHA256>]... [--json]\n\
+            "用法: v2-gc --data-dir <DIR> [--grace-ms <MS>] [--dry-run] [--extra-root <SHA256>]... [--json]\n\
              需独占维护租约（先停止 V2 服务）；删除线程 ArtifactRef 与额外 roots 不可达且超过宽限期的对象；默认宽限 3600000 ms。"
         }
         _ => "",

@@ -166,6 +166,7 @@ pub mod events;
 pub mod http;
 pub mod provider;
 pub mod service;
+pub mod v2_ops;
 mod web;
 pub mod worker_gateway;
 pub mod worker_tools;

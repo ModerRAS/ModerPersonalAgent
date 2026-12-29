@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "personal-agent-v2"
 path = "src/main.rs"
 
+[[bin]]
+name = "personal-agent-v2-ops"
+path = "src/bin/v2_ops.rs"
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true

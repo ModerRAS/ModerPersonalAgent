@@ -221,12 +221,12 @@ sudo systemctl enable --now personal-agent-v2-brain.service personal-agent-v2-wo
 
 | 路径 | 作用 |
 | --- | --- |
-| `Dockerfile.v2.service` / `Dockerfile.v2.service.dockerignore` | 只构建并运行 `personal-agent-v2`（`v2-api` crate：HTTP API/控制台 + 可选内嵌 Worker gRPC 网关），运行镜像包含 curl 供健康检查、tini、ca-certificates，非 root UID 10002 |
+| `Dockerfile.v2.service` / `Dockerfile.v2.service.dockerignore` | 构建并运行 `personal-agent-v2`（`v2-api` crate：HTTP API/控制台 + 可选内嵌 Worker gRPC 网关）与随镜像提供的离线运维二进制 `personal-agent-v2-ops`；运行镜像包含 curl 供健康检查、tini、ca-certificates，非 root UID 10002 |
 | `docker-compose.v2.prod.yml` | 单机生产 Compose：`brain`（HTTP 仅容器网络，发布 gRPC 50071，持久卷 `/data`，只读根，cap-drop ALL，健康检查）+ `proxy`（Caddy 终止 HTTPS，反代 8080，SSE 不缓冲） |
 | `deploy/v2/Caddyfile` | Caddy 站点配置，`PA_V2_SITE_ADDRESS` 为公网域名时自动申请 HTTPS；`flush_interval -1` 保证 `/v2/threads/{id}/events` SSE 流式转发 |
 | `deploy/v2/service.env.example` | 复制为 `deploy/v2/service.env`：模型 Provider/API key、单操作员登录密码、Worker 配对码、gRPC TLS 文件路径；gitignored |
-| `deploy/v2/prod.env.example` | 复制为 `deploy/v2/prod.env`：`PA_V2_IMAGE`、`PA_V2_SITE_ADDRESS`、HTTP/HTTPS/gRPC 发布端口、Caddy 镜像；gitignored |
-| `scripts/smoke_v2_service.sh` | CI 真实构建 `personal-agent-v2:ci` 后运行：Compose 启动 brain+proxy、经代理访问 `/healthz` 验证 `runtime=v2`、验证未认证 401 与登录 200、检查内嵌网关监听日志、生成临时 CA 与服务端证书挂载到 Brain，内嵌网关以 TLS 监听；真实 Worker 用 `https://` + CA 校验完成配对并校验凭据文件、SIGINT 优雅停机退出 0 |
+| `deploy/v2/prod.env.example` | 复制为 `deploy/v2/prod.env`：`PA_V2_IMAGE`、`PA_V2_SITE_ADDRESS`、HTTP/HTTPS/gRPC 发布端口、Caddy 镜像、可选 `PA_V2_DATA_VOLUME`（恢复后的数据卷切换/回滚）；gitignored |
+| `scripts/smoke_v2_service.sh` | CI 真实构建 `personal-agent-v2:ci` 后运行：Compose 启动 brain+proxy、经代理访问 `/healthz` 验证 `runtime=v2`、验证未认证 401 与登录 200、检查内嵌网关监听日志、生成临时 CA 与服务端证书挂载到 Brain，内嵌网关以 TLS 监听；真实 Worker 用 `https://` + CA 校验完成配对并校验凭据文件、SIGINT 优雅停机退出 0，并在停机后用镜像内 `personal-agent-v2-ops` 完成 `v2-backup` 与 `v2-verify` |
 
 ### 启动（单台 Linux 服务器）
 
@@ -253,6 +253,52 @@ curl -fsS https://<PA_V2_SITE_ADDRESS>/healthz   # 期望 runtime=v2
 3. 浏览器打开 `https://<PA_V2_SITE_ADDRESS>/`，用 `service.env` 中的 `PA_V2_AUTH_PASSWORD` 登录单操作员控制台。首次成功后从 `service.env` 删除或轮换已消费的配对码；`PA_V2_BRAIN_PAIRING_CODE` 是单次使用，Brain 只持久化其哈希/消费状态。
 4. 远端 Worker（Linux/Windows 二进制或 Linux 容器）显式配置：`PA_V2_WORKER_BRAIN_URL=https://<domain>:50071`、`PA_V2_WORKER_TLS_CA_FILE`（如用自签/私有 CA）、`PA_V2_WORKER_ID=worker-1`、`PA_V2_WORKER_PAIRING_CODE`、`PA_V2_WORKER_CREDENTIAL_FILE`（挂到受保护持久卷；重启复用凭据）。Worker 主动连出，不需要 Brain 反向连接 Worker；`worker-tools.json` 中工具的 `target_worker_id` 必须与 Worker ID 一致。
 5. 回滚/停止：`docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml down`（不加 `-v` 保留数据卷）；恢复时用相同卷和镜像重新 `up -d`。
+
+### 备份、校验、恢复与回滚（生产运维）
+
+生产服务镜像同时包含 `personal-agent-v2-ops`，支持离线 `v2-backup` / `v2-verify` / `v2-restore` / `v2-gc`。这些命令必须先停止 `brain`（释放数据目录独占维护租约）；只停止 `proxy` 无效。真实 CI 冒烟已验证镜像内 `v2-backup` 与 `v2-verify`。
+
+```bash
+COMPOSE="docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml"
+BACKUP_DIR="$PWD/backups/$(date +%Y%m%d%H%M%S)"
+sudo install -d -o 10002 -g 10002 -m 700 "$BACKUP_DIR"
+
+# 1) 停止 brain（保留 proxy 和所有卷）
+$COMPOSE stop -t 30 brain
+
+# 2) 备份到宿主目录；容器内路径 /backup/data
+$COMPOSE run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops \
+  -v "$BACKUP_DIR:/backup" brain \
+  v2-backup --data-dir /data --dest /backup/data --json > "$BACKUP_DIR/backup.json"
+
+# 3) 只读校验备份（可随时执行）
+$COMPOSE run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops \
+  -v "$BACKUP_DIR:/backup:ro" brain \
+  v2-verify --backup /backup/data --json > "$BACKUP_DIR/verify.json"
+
+# 4) 重新启动服务
+$COMPOSE up -d brain proxy
+$COMPOSE ps
+curl -fsS "https://<PA_V2_SITE_ADDRESS>/healthz"
+```
+
+**从已验证备份恢复（不覆盖原卷）**：
+
+1. 停止 `brain`，再创建一个空命名卷作为恢复目标（不要用 `down -v`）：
+
+```bash
+NEW_VOLUME="personal-agent-v2-restored-$(date +%Y%m%d%H%M%S)"
+docker volume create "$NEW_VOLUME"
+$COMPOSE run --rm --no-deps --user root --entrypoint sh \
+  -v "$NEW_VOLUME:/restore" brain -c 'chown 10002:10002 /restore && chmod 700 /restore'
+$COMPOSE run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops \
+  -v "$BACKUP_DIR:/backup:ro" -v "$NEW_VOLUME:/restore" brain \
+  v2-restore --backup /backup/data --dest /restore --json > "$BACKUP_DIR/restore.json"
+```
+
+2. 在 `deploy/v2/prod.env` 设置 `PA_V2_DATA_VOLUME=$NEW_VOLUME`，启动 `brain proxy` 并检查 `/healthz` 与核心读写流程。旧数据卷保持不动；若新卷验证失败，把 `PA_V2_DATA_VOLUME` 改回旧卷名（默认 `personal-agent-v2-prod_v2-brain-data`）后重新 `up -d`。
+
+**应用版本回滚**：自动发布工作流在健康检查失败时会把 `PA_V2_IMAGE` 回退到运行前的上一镜像并再次 `compose up`；手工回滚时把 `prod.env` 的 `PA_V2_IMAGE` 设置为上一 GHCR 镜像 tag/sha，执行 `$COMPOSE up -d --no-build brain proxy`。数据迁移前先做上面的备份；回滚应用版本不会回退数据卷，若数据也已切换，需同时把 `PA_V2_DATA_VOLUME` 指回旧卷。
 
 ### 当前安全/运维边界（必须知道）
 

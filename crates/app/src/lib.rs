@@ -1,7 +1,7 @@
 //! 把配置、数据库、模型和运行时组装成一个进程。
 
 pub mod grpc;
-pub mod v2_ops;
+pub use personal_agent_v2_api::v2_ops;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

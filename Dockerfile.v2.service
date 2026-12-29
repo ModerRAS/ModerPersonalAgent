@@ -4,7 +4,8 @@
 # Build from the repository root:
 #   docker build -f Dockerfile.v2.service -t personal-agent-v2:local .
 #
-# Final runtime holds only personal-agent-v2 plus Debian slim,
+# Final runtime holds personal-agent-v2 and the offline maintenance binary
+# personal-agent-v2-ops plus Debian slim,
 # ca-certificates, curl (healthcheck) and tini. No Worker binary, no Chromium,
 # no cargo. BuildKit is required (cache mounts and the per-Dockerfile ignore
 # file Dockerfile.v2.service.dockerignore).
@@ -34,9 +35,10 @@ COPY web/dist ./web/dist
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p personal-agent-v2-api --bin personal-agent-v2 \
+    cargo build --release --locked -p personal-agent-v2-api \
+    --bin personal-agent-v2 --bin personal-agent-v2-ops \
     && install -d /out \
-    && cp target/release/personal-agent-v2 /out/personal-agent-v2
+    && cp target/release/personal-agent-v2 target/release/personal-agent-v2-ops /out/
 
 FROM ${RUNTIME_IMAGE} AS runtime
 ARG PA_V2_UID=10002
@@ -54,6 +56,7 @@ RUN apt-get update \
     && chown "${PA_V2_UID}:${PA_V2_GID}" /config/worker-tools.json
 
 COPY --from=builder /out/personal-agent-v2 /usr/local/bin/personal-agent-v2
+COPY --from=builder /out/personal-agent-v2-ops /usr/local/bin/personal-agent-v2-ops
 
 USER ${PA_V2_UID}:${PA_V2_GID}
 WORKDIR /data
