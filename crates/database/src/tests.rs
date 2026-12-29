@@ -3,14 +3,15 @@ use personal_agent_common::{new_id, AgentStatus, RunStatus, Uuid};
 use crate::repo::{
     append_memory, append_memory_for_viewer, archive_thread, create_task, ensure_builtin_tools,
     ensure_defaults, fts_match_query, get_agent, get_run, get_thread, grant_memory, insert_agent,
-    insert_agent_message, insert_agent_version, insert_message, insert_model_request, insert_run,
-    insert_snapshot, insert_thread, insert_tool_call, list_agent_messages, list_agent_versions,
-    list_messages, list_tool_calls, list_transitions, list_visible_memories,
-    recover_incomplete_runs, save_memory, search_messages, search_visible_memories,
-    set_agent_status, set_memory_status, settle_model_request, transition_run, AgentProfilePatch,
-    MemoryViewer, ModelSettlement, NewAgent, NewAgentMessage, NewAgentVersion, NewMemory,
-    NewMessage, NewModelRequest, NewRun, NewSnapshot, NewTask, NewTaskStep, NewThread, NewToolCall,
-    SeedDefaults, Transition, DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
+    insert_agent_message, insert_agent_version, insert_message, insert_model_request,
+    insert_operator_session, insert_run, insert_snapshot, insert_thread, insert_tool_call,
+    list_agent_messages, list_agent_versions, list_messages, list_tool_calls, list_transitions,
+    list_visible_memories, recover_incomplete_runs, revoke_operator_session, save_memory,
+    search_messages, search_visible_memories, set_agent_status, set_memory_status,
+    settle_model_request, transition_run, AgentProfilePatch, MemoryViewer, ModelSettlement,
+    NewAgent, NewAgentMessage, NewAgentVersion, NewMemory, NewMessage, NewModelRequest, NewRun,
+    NewSnapshot, NewTask, NewTaskStep, NewThread, NewToolCall, SeedDefaults, Transition,
+    DEFAULT_PROFILE_NAME, DEFAULT_ROUTER_PROMPT,
 };
 use crate::{Database, DatabaseSettings, DbError};
 
@@ -1296,4 +1297,71 @@ async fn writer_drains_queued_jobs_in_one_cycle_without_merging_them() {
     let _ = std::fs::remove_file(&limited);
     let _ = std::fs::remove_file(format!("{}-wal", limited.display()));
     let _ = std::fs::remove_file(format!("{}-shm", limited.display()));
+}
+
+#[tokio::test]
+async fn operator_session_insert_prunes_only_expired_rows() {
+    let (db, path) = setup().await;
+    insert_operator_session(&db, "hash-active", "csrf-a", "operator", 2_000, 500)
+        .await
+        .unwrap();
+    insert_operator_session(
+        &db,
+        "hash-revoked-active",
+        "csrf-ra",
+        "operator",
+        3_000,
+        500,
+    )
+    .await
+    .unwrap();
+    revoke_operator_session(&db, "hash-revoked-active", 600)
+        .await
+        .unwrap();
+    insert_operator_session(&db, "hash-expired", "csrf-e", "operator", 1_000, 500)
+        .await
+        .unwrap();
+    insert_operator_session(&db, "hash-revoked-expired", "csrf-re", "operator", 700, 500)
+        .await
+        .unwrap();
+    revoke_operator_session(&db, "hash-revoked-expired", 600)
+        .await
+        .unwrap();
+    let id = insert_operator_session(&db, "hash-fresh", "csrf-f", "operator", 5_000, 1_000)
+        .await
+        .unwrap();
+    assert!(!id.is_nil());
+    let hashes: Vec<String> =
+        sqlx::query_scalar("SELECT token_hash FROM operator_sessions ORDER BY token_hash")
+            .fetch_all(db.read_pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        hashes,
+        vec!["hash-active", "hash-fresh", "hash-revoked-active"]
+    );
+    shutdown(db, path).await;
+}
+
+#[tokio::test]
+async fn operator_session_prune_rolls_back_when_insert_fails() {
+    let (db, path) = setup().await;
+    insert_operator_session(&db, "hash-expired", "csrf-e", "operator", 1_000, 500)
+        .await
+        .unwrap();
+    insert_operator_session(&db, "hash-keep", "csrf-k", "operator", 5_000, 500)
+        .await
+        .unwrap();
+    let error =
+        insert_operator_session(&db, "hash-keep", "csrf-duplicate", "operator", 9_000, 1_000)
+            .await
+            .expect_err("duplicate token hash must fail");
+    assert!(!error.to_string().is_empty());
+    let hashes: Vec<String> =
+        sqlx::query_scalar("SELECT token_hash FROM operator_sessions ORDER BY token_hash")
+            .fetch_all(db.read_pool())
+            .await
+            .unwrap();
+    assert_eq!(hashes, vec!["hash-expired", "hash-keep"]);
+    shutdown(db, path).await;
 }

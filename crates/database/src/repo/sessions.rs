@@ -1,7 +1,7 @@
 //! 操作者会话。令牌和 CSRF 只存哈希。
 
 use personal_agent_common::{new_id, AppError, Uuid};
-use sqlx::Row;
+use sqlx::{Connection, Row};
 
 use super::util::row_uuid;
 use crate::{Database, DbError};
@@ -27,7 +27,12 @@ pub async fn insert_operator_session(
     let csrf_hash = csrf_hash.to_string();
     let operator_name = operator_name.to_string();
     db.write(move |mut conn| async move {
-        let result = async {
+        let result: Result<Uuid, DbError> = async {
+            let mut tx = conn.begin().await?;
+            sqlx::query("DELETE FROM operator_sessions WHERE expires_at <= ?1")
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query(
                 "INSERT INTO operator_sessions (
                     id, token_hash, csrf_hash, operator_name, created_at, expires_at, revoked_at
@@ -39,8 +44,9 @@ pub async fn insert_operator_session(
             .bind(&operator_name)
             .bind(now_ms)
             .bind(expires_at)
-            .execute(&mut conn)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             Ok(id)
         }
         .await;
