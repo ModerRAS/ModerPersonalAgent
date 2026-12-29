@@ -1,0 +1,79 @@
+# Production V2 Brain on one Linux host: HTTP API/console + embedded Worker
+# gRPC gateway behind Caddy TLS. Run with:
+#   docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml up -d --build
+# Secrets: deploy/v2/service.env (container env), deploy/v2/worker-tools.json,
+# deploy/v2/secrets/ (TLS PEMs). See deploy/v2/README.md.
+name: personal-agent-v2-prod
+
+services:
+  brain:
+    image: ${PA_V2_IMAGE:-personal-agent-v2:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.v2.service
+    env_file:
+      - deploy/v2/service.env
+    environment:
+      PA_V2_DATA_DIR: /data
+      PA_V2_BIND: 0.0.0.0:8080
+      PA_V2_WORKER_GATEWAY: "1"
+      PA_V2_WORKER_TOOLS_FILE: /config/worker-tools.json
+      PA_V2_BRAIN_DB: /data/brain.sqlite3
+      PA_V2_BRAIN_BIND: 0.0.0.0:50071
+    ports:
+      - "${PA_V2_GRPC_BIND:-0.0.0.0}:${PA_V2_GRPC_PORT:-50071}:50071"
+    volumes:
+      - v2-brain-data:/data
+      - ./deploy/v2/worker-tools.json:/config/worker-tools.json:ro
+      - ./deploy/v2/secrets:/run/secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    restart: unless-stopped
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    pids_limit: 512
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  proxy:
+    image: ${PA_V2_CADDY_IMAGE:-caddy:2.10-alpine}
+    depends_on:
+      brain:
+        condition: service_healthy
+    environment:
+      PA_V2_SITE_ADDRESS: ${PA_V2_SITE_ADDRESS:?Set PA_V2_SITE_ADDRESS in deploy/v2/prod.env}
+    ports:
+      - "${PA_V2_HTTP_PORT:-80}:80"
+      - "${PA_V2_HTTPS_PORT:-443}:443"
+      - "${PA_V2_HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./deploy/v2/Caddyfile:/etc/caddy/Caddyfile:ro
+      - v2-caddy-data:/data
+      - v2-caddy-config:/config
+    security_opt:
+      - "no-new-privileges:true"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  v2-brain-data:
+  v2-caddy-data:
+  v2-caddy-config:

@@ -1,0 +1,64 @@
+# syntax=docker/dockerfile:1
+# Production V2 Brain service image: HTTP API/console plus the optional
+# embedded Worker gRPC gateway (enabled by docker-compose.v2.prod.yml).
+# Build from the repository root:
+#   docker build -f Dockerfile.v2.service -t personal-agent-v2:local .
+#
+# Final runtime holds only personal-agent-v2 plus Debian slim,
+# ca-certificates, curl (healthcheck) and tini. No Worker binary, no Chromium,
+# no cargo. BuildKit is required (cache mounts and the per-Dockerfile ignore
+# file Dockerfile.v2.service.dockerignore).
+
+ARG RUST_IMAGE=rust:1-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
+ENV CARGO_TERM_COLOR=always \
+    CARGO_INCREMENTAL=0
+
+# worker-v2's build script runs tonic-build, which invokes protoc.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# Match the root Dockerfile: use the toolchain baked into RUST_IMAGE instead
+# of letting rust-toolchain.toml install another floating stable.
+RUN rm -f rust-toolchain.toml
+# Cargo.lock covers the whole workspace, so --locked requires every workspace
+# member's manifest to stay present. The per-Dockerfile ignore file allowlists
+# only the manifests, crate sources and embedded web/dist assets.
+COPY crates ./crates
+COPY web/dist ./web/dist
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p personal-agent-v2-api --bin personal-agent-v2 \
+    && install -d /out \
+    && cp target/release/personal-agent-v2 /out/personal-agent-v2
+
+FROM ${RUNTIME_IMAGE} AS runtime
+ARG PA_V2_UID=10002
+ARG PA_V2_GID=10002
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid "${PA_V2_GID}" pa-v2 \
+    && useradd --uid "${PA_V2_UID}" --gid "${PA_V2_GID}" \
+        --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin pa-v2 \
+    && install -d -o "${PA_V2_UID}" -g "${PA_V2_GID}" -m 0700 /data /config \
+    && install -d -m 0500 /run/secrets \
+    && touch /config/worker-tools.json \
+    && chown "${PA_V2_UID}:${PA_V2_GID}" /config/worker-tools.json
+
+COPY --from=builder /out/personal-agent-v2 /usr/local/bin/personal-agent-v2
+
+USER ${PA_V2_UID}:${PA_V2_GID}
+WORKDIR /data
+EXPOSE 8080 50071
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+    CMD curl -fsS http://127.0.0.1:8080/healthz >/dev/null || exit 1
+STOPSIGNAL SIGINT
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/personal-agent-v2"]

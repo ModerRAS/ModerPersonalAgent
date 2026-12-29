@@ -1,0 +1,17 @@
+# BuildKit picks up <Dockerfile>.dockerignore automatically for
+#   docker build -f Dockerfile.v2.service .
+# Allowlist: workspace manifests, crate sources and the tracked web/dist
+# assets embedded by v2-api. Everything else stays out of the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!crates/**
+crates/**/tests/
+crates/**/*.md
+crates/**/.gitignore
+!web/
+web/*
+!web/dist/
+!web/dist/**

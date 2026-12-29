@@ -212,3 +212,51 @@ sudo systemctl enable --now personal-agent-v2-brain.service personal-agent-v2-wo
 * **未启动/测试 systemd unit 或 cgroup 委派**：环境为 Windows，且可选 drop-in 本身标注为 host-specific 未实测。
 * **仍未执行：** Worker 容器实际连接并执行真实 Job（独立 Brain 无 admin/enqueue，Compose 冒烟只验证认证注册与在线）、容器内 TLS/mTLS 或真实密钥轮换、systemd unit 与可选 cgroup 委派 drop-in、容器内 cgroup 委派/资源限额、GHCR amd64/arm64 发布、Compose 健康检查/升级回滚演练、生产高可用。真实 run 覆盖两镜像构建、元数据/内容/`--help`、Brain 内存模式只读容器 ready→SIGINT→exit 0，以及上述 Compose/卷/注册路径；静态校验只检查文件结构/allowlist/配置引用与源码头，不能替代这些未执行验收。
 * `crates/v2-node/README.md` 已同步注明：crate 自身不发布服务单元或镜像；根目录与 `deploy/v2/` 是实验性适配资产，虽然镜像与 Compose 注册/持久卷路径已由 CI 真实跑通，仍不等于生产硬化或完整部署，也不改变该 crate 的非生产支持声明。
+
+## 9. 生产 V2 服务镜像与单机 Compose（HTTP API/控制台 + 内嵌 Worker 网关 + Caddy TLS）
+
+> 这是在上述实验性节点镜像之外新增的**生产目标部署形态**，但仍需完成完整安全验收、Linux/Windows Worker 发布包与 GitHub 自动部署后才算生产就绪；不要把本节等同于已完成生产验收。
+
+新增资产：
+
+| 路径 | 作用 |
+| --- | --- |
+| `Dockerfile.v2.service` / `Dockerfile.v2.service.dockerignore` | 只构建并运行 `personal-agent-v2`（`v2-api` crate：HTTP API/控制台 + 可选内嵌 Worker gRPC 网关），运行镜像包含 curl 供健康检查、tini、ca-certificates，非 root UID 10002 |
+| `docker-compose.v2.prod.yml` | 单机生产 Compose：`brain`（HTTP 仅容器网络，发布 gRPC 50071，持久卷 `/data`，只读根，cap-drop ALL，健康检查）+ `proxy`（Caddy 终止 HTTPS，反代 8080，SSE 不缓冲） |
+| `deploy/v2/Caddyfile` | Caddy 站点配置，`PA_V2_SITE_ADDRESS` 为公网域名时自动申请 HTTPS；`flush_interval -1` 保证 `/v2/threads/{id}/events` SSE 流式转发 |
+| `deploy/v2/service.env.example` | 复制为 `deploy/v2/service.env`：模型 Provider/API key、单操作员登录密码、Worker 配对码、gRPC TLS 文件路径；gitignored |
+| `deploy/v2/prod.env.example` | 复制为 `deploy/v2/prod.env`：`PA_V2_IMAGE`、`PA_V2_SITE_ADDRESS`、HTTP/HTTPS/gRPC 发布端口、Caddy 镜像；gitignored |
+| `scripts/smoke_v2_service.sh` | CI 真实构建 `personal-agent-v2:ci` 后运行：Compose 启动 brain+proxy、经代理访问 `/healthz` 验证 `runtime=v2`、验证未认证 401 与登录 200、检查内嵌网关监听日志、真实 Worker 用配对码注册并校验凭据文件、SIGINT 优雅停机退出 0 |
+
+### 启动（单台 Linux 服务器）
+
+1. 准备 DNS：把 `PA_V2_SITE_ADDRESS` 指向服务器，并开放 80/443（Caddy 自动 HTTPS）与 Worker gRPC 端口 50071（需在 `service.env` 配置 gRPC TLS，公网不得明文暴露 gRPC）。
+2. 准备文件：
+
+```bash
+cp deploy/v2/prod.env.example deploy/v2/prod.env
+cp deploy/v2/service.env.example deploy/v2/service.env
+cp deploy/v2/worker-tools.example.json deploy/v2/worker-tools.json
+chmod 600 deploy/v2/prod.env deploy/v2/service.env deploy/v2/worker-tools.json
+mkdir -p deploy/v2/secrets
+# 编辑 prod.env：PA_V2_IMAGE / PA_V2_SITE_ADDRESS / 发布端口 / Caddy 镜像
+# 编辑 service.env：模型 Provider 与 API key、PA_V2_AUTH_PASSWORD、Worker 配对码
+# 若公网发布 50071：生成服务器证书/私钥与可选客户端 CA，放入 deploy/v2/secrets/，
+# 并在 service.env 设置 PA_V2_BRAIN_TLS_CERT_FILE / _KEY_FILE / 可选 _CLIENT_CA_FILE。
+docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml up -d --build
+docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml ps
+curl -fsS https://<PA_V2_SITE_ADDRESS>/healthz   # 期望 runtime=v2
+```
+
+3. 浏览器打开 `https://<PA_V2_SITE_ADDRESS>/`，用 `service.env` 中的 `PA_V2_AUTH_PASSWORD` 登录单操作员控制台。首次成功后从 `service.env` 删除或轮换已消费的配对码；`PA_V2_BRAIN_PAIRING_CODE` 是单次使用，Brain 只持久化其哈希/消费状态。
+4. 远端 Worker（Linux/Windows 二进制或 Linux 容器）显式配置：`PA_V2_WORKER_BRAIN_URL=https://<domain>:50071`、`PA_V2_WORKER_TLS_CA_FILE`（如用自签/私有 CA）、`PA_V2_WORKER_ID=worker-1`、`PA_V2_WORKER_PAIRING_CODE`、`PA_V2_WORKER_CREDENTIAL_FILE`（挂到受保护持久卷；重启复用凭据）。Worker 主动连出，不需要 Brain 反向连接 Worker；`worker-tools.json` 中工具的 `target_worker_id` 必须与 Worker ID 一致。
+5. 回滚/停止：`docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml down`（不加 `-v` 保留数据卷）；恢复时用相同卷和镜像重新 `up -d`。
+
+### 当前安全/运维边界（必须知道）
+
+* **TLS 由 Caddy 终止 HTTP**；`personal-agent-v2` 自身不监听 HTTPS。若绕过本 Compose 直接把 8080 暴露公网，Cookie/凭据将暴露；不要把 `brain` 的 8080 发布到公网。
+* **gRPC 的 TLS 必须显式配置在 `service.env`**（`PA_V2_BRAIN_TLS_CERT_FILE` + `_KEY_FILE`，可选 `_CLIENT_CA_FILE` 启用 mTLS）；未配置时 50071 为明文，仅适合本机/受信网络。
+* **单操作员**：仅一个 `PA_V2_AUTH_PASSWORD` / 操作员身份；没有 RBAC、多租户、密码找回/改密接口或独立审计表（见 `crates/v2-api/README.md` Security boundaries）。
+* **Worker 配对码管理仍是边界**：配对码由 `service.env` 预置并单次消费，Brain 没有内置配对 TTL、限流或吊销 API；务必使用高熵随机值、限制 `service.env` 权限、首次配对成功后立即移除该变量。Worker 凭据轮换也需手工完成。
+* **不是自动发布**：本仓库当前只有 `ci.yml`（测试、前端、容器冒烟）与上述生产镜像/Compose 冒烟；GitHub Actions 自动部署到服务器仍需单独工作流、主机/域名/凭据 Secrets 和真实主机联调。
+* **仍未完成：** Linux/Windows Worker 可下载发布包与签名、真实公网域名 TLS 验收、备份/恢复脚本与升级回滚演练、外部 API 的产物/密钥/审计/系统提示对齐、默认入口切换；`docs/V2_STATUS.md` 记录长期待办。

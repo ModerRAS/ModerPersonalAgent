@@ -147,6 +147,10 @@ jobs:
         shell: bash
         run: docker build -f Dockerfile.v2.worker -t personal-agent-v2-worker:ci .
 
+      - name: 真实构建 V2 生产服务镜像（HTTP API/控制台 + 内嵌 Worker 网关）
+        shell: bash
+        run: docker build -f Dockerfile.v2.service -t personal-agent-v2:ci .
+
       # 镜像 inspect（User/Entrypoint/StopSignal）、/bin/sh 内容检查（仅本角色
       # 二进制、无 Chromium）、真实入口 --help、Brain 只读容器 ready→SIGINT→exit 0。
       - name: 校验镜像元数据、内容与 Brain 最小运行冒烟
@@ -163,6 +167,12 @@ jobs:
       - name: 真实 Compose 分离部署、持久卷与 Worker 凭据重启冒烟
         shell: bash
         run: bash scripts/smoke_v2_compose.sh
+
+      # 生产 V2 服务：HTTP API/控制台经 Caddy 反向代理 + 内嵌 Worker gRPC 网关，
+      # 真实 Worker 用配对码注册并把凭据持久化到挂载目录，再验证优雅停机。
+      - name: 真实生产 V2 服务 Compose 冒烟（HTTP + Caddy + 内嵌网关 + Worker 配对）
+        shell: bash
+        run: bash scripts/smoke_v2_service.sh
 
       - name: 失败诊断（镜像、容器与日志）
         if: failure()

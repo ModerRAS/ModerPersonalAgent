@@ -1,0 +1,9 @@
+# Public TLS reverse proxy for the V2 HTTP service. PA_V2_SITE_ADDRESS is a
+# hostname (for example pa.example.com) for automatic HTTPS on ports 80/443.
+{$PA_V2_SITE_ADDRESS} {
+    encode zstd gzip
+    reverse_proxy brain:8080 {
+        # SSE (/v2/threads/{id}/events) must stream without proxy buffering.
+        flush_interval -1
+    }
+}

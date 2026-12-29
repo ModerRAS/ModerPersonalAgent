@@ -2,6 +2,9 @@
 # Patterns are relative to this directory (deploy/v2/).
 brain.env
 worker.env
+service.env
+prod.env
+worker-tools.json
 secrets/*
 !secrets/.gitkeep
 *.log
