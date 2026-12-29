@@ -2920,6 +2920,47 @@ fn worker_hello(pairing_code: &str, worker_id: &str, credential: &str) -> Worker
 }
 
 #[tokio::test]
+async fn worker_pairing_defaults_to_one_hour_and_expired_codes_are_rejected() {
+    let (db, _path) = setup().await;
+    ensure_builtin_tools(&db, now_ms(), "auto").await.unwrap();
+    let engine = runtime(
+        db.clone(),
+        Arc::new(MockProvider::echo()),
+        Arc::new(personal_agent_common::SystemClock),
+        config(),
+    );
+    let pairing = engine.create_worker_pairing("expired-desk").await.unwrap();
+    assert_eq!(
+        pairing.pairing.expires_at - pairing.pairing.created_at,
+        3_600_000
+    );
+    let id = pairing.pairing.id;
+    db.write(move |mut conn| async move {
+        let result = sqlx::query("UPDATE worker_pairing_codes SET expires_at = 1 WHERE id = ?1")
+            .bind(id.to_string())
+            .execute(&mut conn)
+            .await
+            .map(|_| ())
+            .map_err(personal_agent_database::DbError::from);
+        (conn, result)
+    })
+    .await
+    .unwrap();
+    let error = engine
+        .accept_worker_hello(worker_hello(&pairing.code, "", ""))
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("配对码"));
+    assert!(!text.contains(&pairing.code));
+    let workers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workers")
+        .fetch_one(db.read_pool())
+        .await
+        .unwrap();
+    assert_eq!(workers, 0);
+}
+
+#[tokio::test]
 async fn local_worker_runs_a_tool_then_replays_and_marks_a_started_job_unknown() {
     let (db, path) = setup().await;
     ensure_builtin_tools(&db, now_ms(), "auto").await.unwrap();
@@ -2932,6 +2973,10 @@ async fn local_worker_runs_a_tool_then_replays_and_marks_a_started_job_unknown()
         config(),
     );
     let pairing = engine.create_worker_pairing("desk").await.unwrap();
+    assert_eq!(
+        pairing.pairing.expires_at - pairing.pairing.created_at,
+        3_600_000
+    );
     let invalid = engine
         .accept_worker_hello(worker_hello("not-a-code", "", ""))
         .await

@@ -92,7 +92,7 @@ LOGIN=$(curl -fsS -c /tmp/pa.cookies -H 'Content-Type: application/json' \
   "$PA_URL/api/v1/session")
 CSRF=$(printf '%s' "$LOGIN" | jq -r .csrf_token)
 
-# 创建一次性配对码（V1 当前实现 10 分钟内有效，明文只在这一次响应里出现；V2 目标默认 1 小时，见 ADR-042，尚未实现）。
+# 创建一次性配对码（默认 1 小时内有效，明文只在这一次响应里出现；见 ADR-042）。
 PAIRING=$(curl -fsS -b /tmp/pa.cookies -H "X-CSRF-Token: $CSRF" \
   -H 'Content-Type: application/json' --data '{"name":"docker-worker"}' \
   "$PA_URL/api/v1/worker-pairings" | jq -r .code)

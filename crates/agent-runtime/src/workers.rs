@@ -20,7 +20,8 @@ use serde_json::{json, Value};
 
 use crate::{AgentRuntime, RunOutcome};
 
-const PAIRING_TTL_MS: i64 = 600_000;
+/// ADR-042 default: a pairing code expires one hour after creation.
+const PAIRING_TTL_MS: i64 = 3_600_000;
 
 #[derive(Debug, Clone)]
 pub struct WorkerHello {
