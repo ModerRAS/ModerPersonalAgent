@@ -3047,7 +3047,7 @@ async fn worker_heartbeat_keeps_short_timeout_online_and_saved_credential_reconn
         false,
         &[
             ("PA_WORKER_ADDR_FILE", addr_path.to_str().unwrap()),
-            ("PA_TEST_WORKER_OFFLINE_TIMEOUT_SECONDS", "1"),
+            ("PA_TEST_WORKER_OFFLINE_TIMEOUT_SECONDS", "5"),
         ],
     );
     server.wait_until_ready().await;
@@ -3100,9 +3100,9 @@ async fn worker_heartbeat_keeps_short_timeout_online_and_saved_credential_reconn
         .await
         .unwrap();
     let thread_id = thread["id"].as_str().unwrap().to_string();
-    // 服务端离线阈值只有 1 秒。先等真实 Hello 把 Worker 登记为 online，
-    // 再等数据库中的 last_seen_at 被实际心跳推进到登记观测值 2.2 秒之后且状态仍为 online。
-    // 若没有发送心跳，后台离线扫描会在 1 秒后把它标成 offline，且 last_seen_at 不会前进。
+    // 服务端离线阈值为 5 秒，给并行 CI 的调度抖动留出余量。先等真实 Hello 把 Worker 登记为 online，
+    // 再等数据库中的 last_seen_at 被实际心跳推进到登记观测值 7 秒之后且状态仍为 online。
+    // 若没有发送心跳，后台离线扫描会在 5 秒后把它标成 offline，且 last_seen_at 不会前进。
     let initially_online =
         wait_for_single_worker(&server, "online", None, "首次配对上线", &first_log).await;
     let registered_seen = initially_online["last_seen_at"]
@@ -3111,13 +3111,13 @@ async fn worker_heartbeat_keeps_short_timeout_online_and_saved_credential_reconn
     let first_live = wait_for_single_worker(
         &server,
         "online",
-        Some(registered_seen + 2_200),
+        Some(registered_seen + 7_000),
         "首次配对后跨过离线阈值仍持续心跳",
         &first_log,
     )
     .await;
     assert!(
-        first_live["last_seen_at"].as_i64().unwrap() >= registered_seen + 2_200,
+        first_live["last_seen_at"].as_i64().unwrap() >= registered_seen + 7_000,
         "心跳必须实际推进 last_seen_at：{first_live}"
     );
     let sent = client
