@@ -11,7 +11,9 @@ set -euo pipefail
 IMAGE="personal-agent-v2:ci"
 WORKER_IMAGE="personal-agent-v2-worker:ci"
 PROJECT="pa-v2-prod-smoke-${GITHUB_RUN_ID:-local}-$$"
-export PA_V2_DATA_VOLUME="${PROJECT}_v2-brain-data"
+DATA_VOLUME="${PROJECT}_v2-brain-data"
+RESTORE_VOLUME=""
+export PA_V2_DATA_VOLUME="$DATA_VOLUME"
 SERVICE_ENV="deploy/v2/service.env"
 TOOLS_FILE="deploy/v2/worker-tools.json"
 JAR=""
@@ -28,6 +30,7 @@ TLS_EXT="${TLS_DIR}/smoke-server.ext"
 TLS_MARKER="${TLS_DIR}/smoke-ca.srl"
 TLS_CREATED=0
 BACKUP_DIR=""
+RESTORE_JAR=""
 
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 section() { printf '\n== %s ==\n' "$*"; }
@@ -48,6 +51,9 @@ cleanup() {
   if [[ -n "$HEALTH_BODY" ]]; then rm -f "$HEALTH_BODY"; fi
   if [[ -n "$CRED_DIR" ]]; then rm -rf "$CRED_DIR"; fi
   if [[ -n "$BACKUP_DIR" ]]; then rm -rf "$BACKUP_DIR"; fi
+  if [[ -n "$RESTORE_JAR" ]]; then rm -f "$RESTORE_JAR"; fi
+  docker volume rm -f "$DATA_VOLUME" >/dev/null 2>&1 || true
+  if [[ -n "$RESTORE_VOLUME" ]]; then docker volume rm -f "$RESTORE_VOLUME" >/dev/null 2>&1 || true; fi
   if [[ "$TLS_CREATED" == 1 ]]; then
     rm -f "$TLS_CA_CERT" "$TLS_CA_KEY" "$TLS_SERVER_CERT" "$TLS_SERVER_KEY" "$TLS_SERVER_CSR" "$TLS_EXT" "$TLS_MARKER"
   fi
@@ -235,6 +241,8 @@ chmod 0777 "$BACKUP_DIR"
 compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup" brain --help >/dev/null
 compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup" brain v2-backup --data-dir /data/store --dest /backup/smoke-backup --json > "$BACKUP_DIR/backup.json"
 compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup" brain v2-verify --backup /backup/smoke-backup --json > "$BACKUP_DIR/verify.json"
+compose run --rm --no-deps --entrypoint sh -v "$BACKUP_DIR:/backup" brain -c 'for f in /data/brain.sqlite3*; do [ -e "$f" ] && cp -a "$f" /backup/; done'
+[[ -s "$BACKUP_DIR/brain.sqlite3" ]] || die 'gateway SQLite was not copied into the backup directory'
 python3 - "$BACKUP_DIR/backup.json" "$BACKUP_DIR/verify.json" <<'PY'
 import json
 import sys
@@ -248,4 +256,35 @@ assert manifest.get("files"), backup
 assert verify.get("manifest") == manifest, "verify manifest differs from backup manifest"
 PY
 
-printf '\nPASS: production V2 service image, Caddy proxy, auth boundary, embedded Worker gateway TLS and pairing credential, offline backup/verify OK\n'
+section 'restore engine and gateway state into an empty volume and start it'
+RESTORE_VOLUME="${PROJECT}_restore"
+docker volume create "$RESTORE_VOLUME" >/dev/null
+compose run --rm --no-deps --user 0:0 --entrypoint sh -v "$RESTORE_VOLUME:/restore" brain -c 'chown 10002:10002 /restore && chmod 700 /restore'
+compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup:ro" -v "$RESTORE_VOLUME:/restore" brain v2-restore --backup /backup/smoke-backup --dest /restore/store --json > "$BACKUP_DIR/restore.json"
+compose run --rm --no-deps --entrypoint sh -v "$BACKUP_DIR:/backup:ro" -v "$RESTORE_VOLUME:/restore" brain -c 'cp -a /backup/brain.sqlite3* /restore/'
+python3 - "$BACKUP_DIR/restore.json" <<'PY'
+import json
+import sys
+
+restore = json.load(open(sys.argv[1], encoding="utf-8"))
+assert restore.get("command") == "v2-restore", restore
+PY
+
+export PA_V2_DATA_VOLUME="$RESTORE_VOLUME"
+compose up -d --no-build brain proxy
+BRAIN_CID="$(compose ps -q brain)"
+health=''
+for _ in $(seq 1 90); do
+  health="$(docker inspect --format '{{.State.Health.Status}}' "$BRAIN_CID" 2>/dev/null || true)"
+  if [[ "$health" == healthy ]]; then break; fi
+  if [[ "$health" == unhealthy ]]; then die 'restored brain container became unhealthy'; fi
+  sleep 2
+done
+[[ "$health" == healthy ]] || die "restored brain did not become healthy (last=$health)"
+RESTORE_JAR="$(mktemp)"
+code="$(curl -sS -c "$RESTORE_JAR" -H 'Content-Type: application/json' -d "{\"password\":\"${PASSWORD}\"}" -o /dev/null -w '%{http_code}' "$BASE_URL/v2/session")"
+[[ "$code" == 200 ]] || die "login against restored brain returned $code"
+code="$(curl -sS -b "$RESTORE_JAR" -o /dev/null -w '%{http_code}' "$BASE_URL/v2/agents")"
+[[ "$code" == 200 ]] || die "authenticated /v2/agents against restored brain returned $code"
+
+printf '\nPASS: production V2 service image, Caddy proxy, auth boundary, embedded Worker gateway TLS and pairing credential, offline backup/verify and empty-volume restore OK\n'

@@ -226,7 +226,7 @@ sudo systemctl enable --now personal-agent-v2-brain.service personal-agent-v2-wo
 | `deploy/v2/Caddyfile` | Caddy 站点配置，`PA_V2_SITE_ADDRESS` 为公网域名时自动申请 HTTPS；`flush_interval -1` 保证 `/v2/threads/{id}/events` SSE 流式转发 |
 | `deploy/v2/service.env.example` | 复制为 `deploy/v2/service.env`：模型 Provider/API key、单操作员登录密码、Worker 配对码、gRPC TLS 文件路径；gitignored |
 | `deploy/v2/prod.env.example` | 复制为 `deploy/v2/prod.env`：`PA_V2_IMAGE`、`PA_V2_SITE_ADDRESS`、HTTP/HTTPS/gRPC 发布端口、Caddy 镜像、可选 `PA_V2_DATA_VOLUME`（恢复后的数据卷切换/回滚）；gitignored |
-| `scripts/smoke_v2_service.sh` | CI 真实构建 `personal-agent-v2:ci` 后运行：Compose 启动 brain+proxy、经代理访问 `/healthz` 验证 `runtime=v2`、验证未认证 401 与登录 200、检查内嵌网关监听日志、生成临时 CA 与服务端证书挂载到 Brain，内嵌网关以 TLS 监听；真实 Worker 用 `https://` + CA 校验完成配对并校验凭据文件、SIGINT 优雅停机退出 0，并在停机后用镜像内 `personal-agent-v2-ops` 完成 `v2-backup` 与 `v2-verify` |
+| `scripts/smoke_v2_service.sh` | CI 真实构建 `personal-agent-v2:ci` 后运行：Compose 启动 brain+proxy、经代理访问 `/healthz` 验证 `runtime=v2`、验证未认证 401 与登录 200、检查内嵌网关监听日志、生成临时 CA 与服务端证书挂载到 Brain，内嵌网关以 TLS 监听；真实 Worker 用 `https://` + CA 校验完成配对并校验凭据文件、SIGINT 优雅停机退出 0，并在停机后用镜像内 `personal-agent-v2-ops` 完成 `v2-backup`、`v2-verify`、网关 SQLite 复制，恢复到空命名卷并通过 `PA_V2_DATA_VOLUME` 启动恢复后的 Brain，验证 `/healthz`、登录与认证 API |
 
 ### 启动（单台 Linux 服务器）
 
@@ -256,7 +256,7 @@ curl -fsS https://<PA_V2_SITE_ADDRESS>/healthz   # 期望 runtime=v2
 
 ### 备份、校验、恢复与回滚（生产运维）
 
-生产服务镜像同时包含 `personal-agent-v2-ops`，支持离线 `v2-backup` / `v2-verify` / `v2-restore` / `v2-gc`。Engine 数据目录为 `/data/store`（维护锁 `/data/.store.maintenance.lock` 落在可写数据卷上），Worker 网关 SQLite 为 `/data/brain.sqlite3`；这两份状态都需要备份。这些命令必须先停止 `brain`（释放数据目录独占维护租约）；只停止 `proxy` 无效。真实 CI 冒烟已验证镜像内 `v2-backup` 与 `v2-verify`。
+生产服务镜像同时包含 `personal-agent-v2-ops`，支持离线 `v2-backup` / `v2-verify` / `v2-restore` / `v2-gc`。Engine 数据目录为 `/data/store`（维护锁 `/data/.store.maintenance.lock` 落在可写数据卷上），Worker 网关 SQLite 为 `/data/brain.sqlite3`；这两份状态都需要备份。这些命令必须先停止 `brain`（释放数据目录独占维护租约）；只停止 `proxy` 无效。真实 CI 冒烟已验证镜像内 `v2-backup`、`v2-verify`，以及把 Engine 备份与网关 SQLite 恢复到空卷后以 `PA_V2_DATA_VOLUME` 启动并完成登录/认证 API 检查。
 
 ```bash
 COMPOSE="docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml"
