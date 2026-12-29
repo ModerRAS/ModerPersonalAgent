@@ -8,6 +8,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -199,16 +200,71 @@ async fn start_durable(addr: SocketAddr, path: &Path, config: BrainGrpcConfig) -
     start_durable_with_listener(addr, listener, path, config).await
 }
 
-/// Initial Brain start: bind an OS-assigned loopback listener and hold it
-/// until the durable server adopts it, so no other test or process can claim
-/// the address between reservation and bind. Restarts still reuse the
-/// recorded address via `start_durable`.
+/// Initial Brain start: allocate from a private sequential block disjoint from
+/// the host's ephemeral range and hold the bound listener until the durable
+/// server adopts it. Restarts reuse the same non-ephemeral address via
+/// `start_durable`, so unrelated `bind("127.0.0.1:0")` callers cannot steal
+/// the port between Brain restarts.
 async fn start_initial_durable(path: &Path, config: BrainGrpcConfig) -> TestBrain {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral loopback listener");
-    let addr = listener.local_addr().expect("listener local_addr");
+    static NEXT_PORT: AtomicU32 = AtomicU32::new(0);
+    let (base, end) = test_loopback_port_range();
+    let span = u32::from(end - base) + 1;
+    let mut bound = None;
+    for _ in 0..span {
+        let slot = NEXT_PORT.fetch_add(1, Ordering::Relaxed) % span;
+        let addr = SocketAddr::from(([127, 0, 0, 1], base + slot as u16));
+        if let Ok(listener) = bind_loopback(addr).await {
+            bound = Some((addr, listener));
+            break;
+        }
+    }
+    let (addr, listener) = bound.unwrap_or_else(|| {
+        panic!("no free loopback port in the private {base}..={end} reconnect range")
+    });
     start_durable_with_listener(addr, listener, path, config).await
+}
+
+/// Keep reconnect test ports out of the host's ephemeral range; otherwise a
+/// restarted Brain can lose its recorded port to an unrelated `:0` bind.
+fn test_loopback_port_range() -> (u16, u16) {
+    const PREFERRED_LOW: u16 = 20_000;
+    const PREFERRED_HIGH: u16 = 31_999;
+    let ephemeral: Option<(u16, u16)> = {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+                .ok()
+                .and_then(|text| {
+                    let mut fields = text.split_whitespace();
+                    let low = fields.next()?.parse::<u16>().ok()?;
+                    let high = fields.next()?.parse::<u16>().ok()?;
+                    (low <= high).then_some((low, high))
+                })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    };
+    let Some((low, high)) = ephemeral else {
+        return (PREFERRED_LOW, PREFERRED_HIGH);
+    };
+    if high < PREFERRED_LOW || low > PREFERRED_HIGH {
+        return (PREFERRED_LOW, PREFERRED_HIGH);
+    }
+    if low > PREFERRED_LOW {
+        return (PREFERRED_LOW, low - 1);
+    }
+    if high < PREFERRED_HIGH {
+        return (high + 1, PREFERRED_HIGH);
+    }
+    if low > 10_000 {
+        return (10_000, low - 1);
+    }
+    if high < 65_535 {
+        return (high + 1, 65_535);
+    }
+    (PREFERRED_LOW, PREFERRED_HIGH)
 }
 
 async fn start_durable_with_listener(
