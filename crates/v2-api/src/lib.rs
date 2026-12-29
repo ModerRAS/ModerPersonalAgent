@@ -166,6 +166,7 @@ pub mod events;
 pub mod http;
 pub mod provider;
 pub mod service;
+mod web;
 pub mod worker_tools;
 
 pub use auth::{

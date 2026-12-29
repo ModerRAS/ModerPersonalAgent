@@ -22,6 +22,7 @@ axum.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+include_dir = "0.7"
 personal-agent-agent-loop.workspace = true
 personal-agent-engine = { path = "../engine" }
 personal-agent-pi-ai.workspace = true

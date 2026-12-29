@@ -394,6 +394,9 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
 
     panic_boundary(
         Router::new()
+            .route("/", get(crate::web::console_page))
+            .route("/console", get(crate::web::console_page))
+            .route("/assets/*path", get(crate::web::web_asset))
             .route("/healthz", get(healthz))
             .nest("/v2", v2)
             .fallback(not_found)

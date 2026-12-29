@@ -8,6 +8,22 @@ function readCookie(name) {
   return found ? decodeURIComponent(found.slice(name.length + 1)) : "";
 }
 
+function messageText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (part?.type === "text" && typeof part.text === "string") return part.text;
+      if (part?.type === "tool_result" && Array.isArray(part.content)) return messageText(part.content);
+      if (part?.type === "tool_call") return `[tool ${part.name}]`;
+      if (part?.type === "artifact_ref") return `[artifact ${part.artifact_id}]`;
+      if (part?.type === "json" && part.value !== undefined) return JSON.stringify(part.value);
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
 const VIEWS = [
   ["work", "工作台"],
   ["artifacts", "产物"],
@@ -18,6 +34,7 @@ const VIEWS = [
 export function App() {
   const [csrf, setCsrf] = useState(readCookie("pa_csrf"));
   const [session, setSession] = useState(null);
+  const [mode, setMode] = useState(null);
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [agents, setAgents] = useState([]);
@@ -39,7 +56,7 @@ export function App() {
   const [auditAction, setAuditAction] = useState("");
   const [auditResource, setAuditResource] = useState("");
 
-  async function api(method, path, body) {
+  async function rawApi(method, path, body) {
     const headers = {};
     if (body !== undefined) headers["content-type"] = "application/json";
     if (csrf && method !== "GET") headers["x-csrf-token"] = csrf;
@@ -57,9 +74,73 @@ export function App() {
       data = { raw: text };
     }
     if (!response.ok) {
-      throw new Error(data && data.error ? data.error.message : `请求失败 ${response.status}`);
+      const error = new Error(data && data.error ? data.error.message : `请求失败 ${response.status}`);
+      error.status = response.status;
+      throw error;
     }
     return data;
+  }
+
+  async function api(method, path, body) {
+    if (mode !== "v2") return rawApi(method, path, body);
+    if (method === "GET" && path === "/api/v1/agents") {
+      const agents = [];
+      let cursor = "";
+      do {
+        const query = new URLSearchParams({ limit: "200" });
+        if (cursor) query.set("cursor", cursor);
+        const page = await rawApi("GET", `/v2/agents?${query}`);
+        agents.push(...(page?.agents || []));
+        cursor = page?.next_cursor || "";
+      } while (cursor);
+      return agents;
+    }
+    if (method === "GET" && path === "/api/v1/approvals?status=pending") {
+      const approvals = [];
+      let cursor = "";
+      do {
+        const query = new URLSearchParams({ status: "pending", limit: "200" });
+        if (cursor) query.set("cursor", cursor);
+        const page = await rawApi("GET", `/v2/approvals?${query}`);
+        approvals.push(
+          ...(page?.approvals || []).map((approval) => ({
+            ...approval,
+            action_description: approval.tool_name || approval.tool_call_id || approval.id,
+          })),
+        );
+        cursor = page?.next_cursor || "";
+      } while (cursor);
+      return approvals;
+    }
+    if (method === "POST" && path === "/api/v1/agents") {
+      return rawApi("POST", "/v2/agents", { name: body.name });
+    }
+    if (method === "POST" && path === "/api/v1/threads") {
+      return rawApi("POST", "/v2/threads", { owner_agent_id: body.agent_id });
+    }
+    if (method === "POST" && /^\/api\/v1\/threads\/[^/]+\/messages$/.test(path)) {
+      return rawApi("POST", path.replace("/api/v1/", "/v2/"), { text: body.content });
+    }
+    if (method === "GET" && /^\/api\/v1\/threads\/[^/]+\/messages$/.test(path)) {
+      const v2Path = path.replace("/api/v1/", "/v2/");
+      const messages = [];
+      let after = null;
+      do {
+        const query = new URLSearchParams({ limit: "200" });
+        if (after !== null) query.set("after_seq", String(after));
+        const page = await rawApi("GET", `${v2Path}?${query}`);
+        messages.push(...(page?.messages || []));
+        after = page?.next_after_seq ?? null;
+      } while (after !== null);
+      return messages.map((item) => ({ ...item, content: messageText(item.content) }));
+    }
+    if (method === "POST" && /^\/api\/v1\/approvals\/[^/]+\/decide$/.test(path)) {
+      return rawApi("POST", path.replace("/api/v1/", "/v2/"), {
+        approve: body.decision === "approve",
+        decided_by: session?.operator || "web-operator",
+      });
+    }
+    return rawApi(method, path.replace(/^\/api\/v1/, "/v2"), body);
   }
 
   async function refresh(currentCsrf = csrf) {
@@ -94,23 +175,45 @@ export function App() {
   }
 
   useEffect(() => {
+    let active = true;
+    fetch("/healthz", { credentials: "same-origin" })
+      .then(async (response) => (response.ok ? response.json() : null))
+      .then((health) => {
+        if (active) setMode(health?.runtime === "v2" ? "v2" : "v1");
+      })
+      .catch(() => {
+        if (active) setMode("v1");
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!mode) return;
     api("GET", "/api/v1/session")
       .then(async (value) => {
         setSession(value);
         if (!value.auth_required || value.authenticated) await refresh();
       })
-      .catch((err) => setError(err.message));
-  }, []);
+      .catch((err) => {
+        if (err.status === 401) {
+          setSession({ auth_required: true, authenticated: false });
+        } else {
+          setError(err.message);
+        }
+      });
+  }, [mode]);
 
   useEffect(() => {
     if (!threadId) return;
     api("GET", `/api/v1/threads/${threadId}/messages`)
       .then(setMessages)
       .catch((err) => setError(err.message));
-  }, [threadId]);
+  }, [threadId, mode]);
 
   useEffect(() => {
-    if (!session || (session.auth_required && !session.authenticated)) return;
+    if (mode !== "v1" || !session || (session.auth_required && !session.authenticated)) return;
     if (view === "artifacts") {
       loadArtifacts().catch((err) => setError(err.message));
     } else if (view === "secrets") {
@@ -118,7 +221,31 @@ export function App() {
     } else if (view === "audit") {
       loadAudits().catch((err) => setError(err.message));
     }
-  }, [view, agentId, session]);
+  }, [view, agentId, session, mode]);
+
+  useEffect(() => {
+    if (mode !== "v2" || !threadId || !session || (session.auth_required && !session.authenticated)) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const nextMessages = await api("GET", `/api/v1/threads/${threadId}/messages`);
+        if (active) setMessages(nextMessages);
+      } catch {
+        // A later poll retries transient Engine or network failures.
+      }
+      try {
+        const pending = await api("GET", "/api/v1/approvals?status=pending");
+        if (active) setApprovals(pending);
+      } catch {
+        // A later poll retries transient Engine or network failures.
+      }
+    };
+    const timer = setInterval(poll, 1500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [mode, threadId, session]);
 
   async function login(event) {
     event.preventDefault();
@@ -158,7 +285,8 @@ export function App() {
     }
   }
 
-  const signedIn = session && (!session.auth_required || session.authenticated);
+  const signedIn = mode && session && (!session.auth_required || session.authenticated);
+  const visibleViews = mode === "v2" ? VIEWS.filter(([id]) => id === "work") : VIEWS;
 
   return (
     <>
@@ -166,7 +294,7 @@ export function App() {
         <h1>Personal Agent</h1>
         {signedIn ? (
           <nav>
-            {VIEWS.map(([id, label]) => (
+            {visibleViews.map(([id, label]) => (
               <button
                 key={id}
                 type="button"
@@ -184,7 +312,11 @@ export function App() {
           </nav>
         ) : null}
       </header>
-      {!signedIn ? (
+      {!mode ? (
+        <section className="login">
+          <p>正在连接…</p>
+        </section>
+      ) : !signedIn ? (
         <section className="login">
           <h2>登录</h2>
           <form onSubmit={login}>
@@ -226,7 +358,11 @@ export function App() {
                   }}
                 >
                   <label>名称 <input value={name} onChange={(event) => setName(event.target.value)} required /></label>
-                  <label>系统提示 <input value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label>
+                  {mode === "v2" ? (
+                    <p className="muted">V2 当前使用服务端配置的系统提示。</p>
+                  ) : (
+                    <label>系统提示 <input value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label>
+                  )}
                   <button type="submit">创建</button>
                 </form>
                 <ul>
@@ -295,7 +431,7 @@ export function App() {
                   {approvals.length === 0 ? <li>没有等待中的审批</li> : null}
                   {approvals.map((approval) => (
                     <li key={approval.id}>
-                      {approval.action_description} · {approval.status}{" "}
+                      {approval.action_description || approval.tool_name || "审批"} · {approval.status}{" "}
                       <button type="button" onClick={() => decide(approval, "approve")}>批准</button>{" "}
                       <button className="secondary" type="button" onClick={() => decide(approval, "reject")}>拒绝</button>
                     </li>

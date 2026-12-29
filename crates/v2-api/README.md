@@ -70,6 +70,8 @@ The `200` JSON object is `{"effect_key": ..., "status": "not_enqueued" | "non_te
 | Method | Path | Request | Success |
 | --- | --- | --- | --- |
 | GET | `/healthz` | — | `200 {status:"ok",runtime:"v2",db:"ok",version}` (never requires a token) |
+| GET | `/` or `/console` | — | `200` embedded React console `index.html` (public so the login page can load; `Cache-Control: no-store`) |
+| GET | `/assets/*path` | safe nested relative path | `200` embedded asset with `text/javascript` or `text/css` content type; missing, traversal-shaped or unsafe paths are a JSON `404 not_found` |
 | POST | `/v2/session` | `{password}` (4 KB body cap, no auth or CSRF needed) | `200 {operator, csrf_token, expires_at}` + `Set-Cookie: pa_session` (HttpOnly) and `pa_csrf`; see below |
 | GET | `/v2/session` | cookie session or static bearer | `200 {authenticated:true, auth_required, auth_mode, operator, expires_at, csrf_token}`; unauthenticated is `401 unauthorized` JSON |
 | DELETE | `/v2/session` | cookie session + `X-CSRF-Token` | `200 {"status":"logged_out"}`, revokes the session row and clears both cookies with `Max-Age=0` |
@@ -368,7 +370,11 @@ no wildcard origin or credential-sharing policy is added.
   are cleaned only on successful login; there is no background sweeper.
 - Static bearer remains an alternative when both are configured. An explicit
   `Authorization` header never falls back to cookie auth. `/healthz` is always
-  unauthenticated. No Web UI cutover is included.
+  unauthenticated. The shared React console is served from this process and
+  switches to the `/v2` contract when `/healthz` reports `runtime:"v2"`; this
+  does not change the default `PA_RUNTIME` cutover (still V1) and V2 mode
+  intentionally exposes only the workbench until artifact/secret/audit and
+  system-prompt APIs exist.
 
 ## Server-Sent Events stream
 
@@ -481,7 +487,7 @@ mailbox or any other durable store, and they are never replayed.
   source of truth. Not implemented: durable or replayable token-delta
   streaming, WebSocket transport, event filtering by run/type, historical
   cursor beyond durable message `seq`, token-level authorization changes, and
-  the Web UI cutover itself (this crate ships the HTTP/SSE API only).
+  a full V2 console with artifact/secret/audit panels or default cutover.
 
 ## Environment (binary / `run_from_env`)
 
@@ -547,7 +553,8 @@ $env:MY_LLM_KEY = '...'
   recovery flows, TLS termination in-process, persistent or per-client
   failed-login limiting, a background expired-session sweeper, per-agent or
   per-thread authorization, durable or replayable token-delta streaming,
-  resumable delta cursors, WebSocket transport, Web UI cutover, file/artifact
+  resumable delta cursors, WebSocket transport, a fully aligned V2 console and
+  default cutover, file/artifact
   endpoints, snapshot-consistent pagination across concurrent writers,
   multi-process/worker scheduling. Committed-state SSE plus ephemeral
   in-flight deltas, bounded keyset/streaming pagination (above), and the
@@ -563,8 +570,8 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **91 tests** in the current
-package run: 21 lib unit tests (3 `events` cursor/config/producer-panic supervision + 12 `worker_tools`
+`cargo test --offline -p personal-agent-v2-api` — **93 tests** in the current
+package run: 23 lib unit tests (3 `events` cursor/config/producer-panic supervision + 2 embedded-console asset/path tests + 12 `worker_tools`
 allowlist/approval/error/timeout/extreme-boundary/artifact-delivery/
 deterministic-effect-id pure-mapping tests + 4 DTO contracts for worker-effect, budget outstanding, budget reservation transitions and idempotent reserve request parsing + 2 production-http guards: the storage-boundary source guard and the panic-to-JSON-500 unit test), 34
 real-HTTP/SSE tests in `tests/api.rs`, 18 real-HTTP session-auth tests in
