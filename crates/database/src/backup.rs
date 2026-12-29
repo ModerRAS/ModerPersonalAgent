@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use personal_agent_common::{new_id, now_ms, AppError};
 use serde::{Deserialize, Serialize};
@@ -165,7 +166,7 @@ fn publish_backup(
             message: "备份目标在发布前出现新内容，拒绝覆盖".into(),
         });
     }
-    match fs::rename(staging, destination) {
+    match rename_directory_with_retry(staging, destination) {
         Ok(()) => Ok(()),
         Err(_) => {
             if destination_existed {
@@ -176,6 +177,30 @@ fn publish_backup(
             })
         }
     }
+}
+
+fn rename_directory_with_retry(staging: &Path, destination: &Path) -> std::io::Result<()> {
+    retry_transient_rename(|| fs::rename(staging, destination))
+}
+
+/// Windows 上杀毒扫描或短暂文件句柄可让目录改名暂时返回 5/32/33。
+/// 只在发布阶段对这些 OS 瞬态错误短退避重试，其他错误与最终失败原样返回。
+fn retry_transient_rename(mut rename: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: u32 = 8;
+    let mut delay_ms = 10;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < MAX_ATTEMPTS && matches!(err.raw_os_error(), Some(5 | 32 | 33)) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(80);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("rename loop always returns")
 }
 
 /// 恢复前校验清单、快照和产物真实计数；全部通过后才写入目标。
@@ -672,5 +697,36 @@ fn run_restore_after_snapshot_hook(artifact_root: &Path, stored: &Path) -> Resul
     match hook {
         Some(hook) => hook(artifact_root, stored),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_transient_rename;
+
+    #[test]
+    fn transient_publish_error_is_retried() {
+        let mut attempts = 0;
+        let result = retry_transient_rename(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn permanent_publish_error_is_not_retried() {
+        let mut attempts = 0;
+        let result = retry_transient_rename(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(2))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
     }
 }
