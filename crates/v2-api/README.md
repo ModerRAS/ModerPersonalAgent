@@ -397,7 +397,7 @@ mailbox or any other durable store, and they are never replayed.
   | `run` | `RunDto` (same shape as `GET /v2/runs/{id}`) | none | on connect for every current run (the run snapshot), then whenever a run appears or any durable field changes (`status`, wait fields, `cancel_requested`, `updated_at`, `terminal_reason`, timestamps, ...) |
   | `delta` | engine `RunStreamEvent`: `{"type":"delta","run_id","thread_id","sequence","kind","content_index","delta"?,"content"?,"tool_call_id"?,"tool_name"?,"arguments"?,"turn"?,"call"?}` | none | while a Provider stream is live, as chunks arrive; only for deltas published after this connection subscribed |
   | `delta_gap` | `{"type":"delta_gap","thread_id","run_id","expected_sequence":N,"received_sequence":M,"missed":K}` | none | best effort immediately before a `delta` whose per-run `sequence` jumped on a connection that already saw a delta for that run |
-  | `error` | `{"error":{"code":"stream_error","message":"..."}}` | none | best effort immediately before closing if an Engine read fails mid-stream |
+  | `error` | `{"error":{"code":"stream_error","message":"..."}}` | none | best effort immediately before closing if an Engine read fails mid-stream or the detached producer task panics; panic payloads are never echoed and panic message is fixed |
 
 - **`delta` kinds and fields:** `kind` is one of `text_start`, `text_delta`,
   `text_end`, `thinking_start`, `thinking_delta`, `thinking_end`,
@@ -563,8 +563,8 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **90 tests** in the current
-package run: 20 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
+`cargo test --offline -p personal-agent-v2-api` — **91 tests** in the current
+package run: 21 lib unit tests (3 `events` cursor/config/producer-panic supervision + 12 `worker_tools`
 allowlist/approval/error/timeout/extreme-boundary/artifact-delivery/
 deterministic-effect-id pure-mapping tests + 4 DTO contracts for worker-effect, budget outstanding, budget reservation transitions and idempotent reserve request parsing + 2 production-http guards: the storage-boundary source guard and the panic-to-JSON-500 unit test), 34
 real-HTTP/SSE tests in `tests/api.rs`, 18 real-HTTP session-auth tests in
@@ -682,7 +682,7 @@ with reqwest, bounded by timeouts):
    returns to 0), while health and another subscriber still work;
 7. model dispatch error reaches an `unknown` terminal `run` event;
 8. deterministic Engine lifecycle transitions `pending` -> `running` -> `failed`;
-9. mid-stream Engine read error emits one `error` event and closes the stream.
+9. mid-stream Engine read error emits one `error` event and closes the stream; the lib supervisor test panics a producer and verifies one fixed detail-free `stream_error` event before close.
 
 Ephemeral in-flight delta tests (also real HTTP/SSE, bounded by timeouts):
 

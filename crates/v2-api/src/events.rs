@@ -39,8 +39,9 @@
 //!   sets a baseline (joining mid-Run is not a gap).
 //! - `event: error` — best-effort JSON `{"error":{"code":"stream_error",
 //!   "message":"..."}}` emitted immediately before closing the stream if an
-//!   Engine read fails mid-stream. The stream never spins or stalls silently
-//!   on a read error.
+//!   Engine read fails mid-stream or the detached producer task panics. A panic
+//!   payload is never echoed (the message is fixed); the stream never spins or
+//!   stalls silently on a read error.
 //!
 //! Resume cursor precedence: query `?after_seq=<u64>` wins over the standard
 //! `Last-Event-ID` request header; if neither is present the cursor is `0`, so
@@ -83,6 +84,8 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,7 +94,7 @@ use axum::extract::{Extension, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use futures_util::stream;
+use futures_util::{stream, FutureExt};
 use personal_agent_engine::{Engine, RunDriver, RunStreamEvent};
 use serde::Deserialize;
 use serde_json::json;
@@ -263,7 +266,8 @@ pub(crate) async fn stream_thread_events(
     let guard = EventStreamGuard::new(service.event_stream_counter());
     let engine = service.engine().clone();
     let producer_config = config;
-    tokio::spawn(async move {
+    let failure_tx = tx.clone();
+    tokio::spawn(supervise_producer(
         run_producer(
             engine,
             thread_id,
@@ -272,9 +276,9 @@ pub(crate) async fn stream_thread_events(
             guard,
             producer_config,
             deltas,
-        )
-        .await;
-    });
+        ),
+        failure_tx,
+    ));
 
     let events = stream::unfold(rx, |mut rx| async move {
         rx.recv()
@@ -289,6 +293,24 @@ pub(crate) async fn stream_thread_events(
         .headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
     Ok(response)
+}
+
+/// Catch panics from the detached producer task and emit one best-effort
+/// terminal `error` event instead of leaving clients with an unexplained EOF.
+/// The fixed payload never includes panic text.
+async fn supervise_producer<F>(producer: F, failure_tx: mpsc::Sender<Event>)
+where
+    F: Future<Output = ()>,
+{
+    if AssertUnwindSafe(producer).catch_unwind().await.is_err() {
+        tracing::error!("event stream producer panicked; emitting error and closing");
+        let payload =
+            json!({"error": {"code": "stream_error", "message": "event stream producer failed"}});
+        let event = Event::default()
+            .event(EVENT_ERROR)
+            .data(payload.to_string());
+        let _ = failure_tx.try_send(event);
+    }
 }
 
 /// Background producer: poll committed state, enqueue SSE events on a bounded
@@ -567,5 +589,33 @@ mod tests {
         let custom = SseConfig::new(Duration::from_millis(10), Duration::from_millis(25));
         assert_eq!(custom.poll_interval, Duration::from_millis(10));
         assert_eq!(custom.keepalive_interval, Duration::from_millis(25));
+    }
+
+    #[tokio::test]
+    async fn panicking_producer_emits_terminal_error_event_without_leaking_payload() {
+        let (tx, mut rx) = mpsc::channel::<Event>(4);
+        let failure_tx = tx.clone();
+        supervise_producer(
+            async move {
+                drop(tx);
+                panic!("secret producer panic payload");
+            },
+            failure_tx,
+        )
+        .await;
+        let event = rx
+            .recv()
+            .await
+            .expect("terminal error event after producer panic");
+        assert!(rx.try_recv().is_err(), "stream closes after terminal error");
+        let response = Sse::new(stream::iter(vec![Ok::<Event, Infallible>(event)])).into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("event: error"), "{text}");
+        assert!(text.contains("\"code\":\"stream_error\""), "{text}");
+        assert!(text.contains("event stream producer failed"), "{text}");
+        assert!(!text.contains("secret producer panic payload"), "{text}");
     }
 }
