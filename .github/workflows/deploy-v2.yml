@@ -1,0 +1,160 @@
+name: deploy-v2
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v2-prod-*"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy-v2-production
+  cancel-in-progress: false
+
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7.0.1
+
+      - name: 计算 GHCR 镜像名
+        id: name
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')-v2-service"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送 V2 生产服务镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.v2.service
+          push: true
+          tags: ${{ steps.name.outputs.image }}:${{ github.sha }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+
+  deploy:
+    needs: build-image
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      V2_DEPLOY_HOST: ${{ secrets.V2_DEPLOY_HOST }}
+      V2_DEPLOY_USER: ${{ secrets.V2_DEPLOY_USER }}
+      V2_DEPLOY_SSH_KEY: ${{ secrets.V2_DEPLOY_SSH_KEY }}
+      V2_DEPLOY_PATH: ${{ secrets.V2_DEPLOY_PATH }}
+      V2_DEPLOY_PORT: ${{ secrets.V2_DEPLOY_PORT }}
+      V2_DEPLOY_KNOWN_HOSTS: ${{ secrets.V2_DEPLOY_KNOWN_HOSTS }}
+      V2_IMAGE: ${{ needs.build-image.outputs.image }}:${{ github.sha }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7.0.1
+
+      - name: 校验部署 Secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in V2_DEPLOY_HOST V2_DEPLOY_USER V2_DEPLOY_PATH V2_DEPLOY_SSH_KEY; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::missing repository secret $name"
+              missing=1
+            fi
+          done
+          test "$missing" -eq 0
+
+      - name: 配置 SSH
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$V2_DEPLOY_SSH_KEY" > ~/.ssh/v2_deploy
+          chmod 600 ~/.ssh/v2_deploy
+          port="${V2_DEPLOY_PORT:-22}"
+          if [ -n "${V2_DEPLOY_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$V2_DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$port" -H "$V2_DEPLOY_HOST" > ~/.ssh/known_hosts
+          fi
+          ssh -i ~/.ssh/v2_deploy -p "$port" "$V2_DEPLOY_USER@$V2_DEPLOY_HOST" true
+
+      - name: 同步 Compose 与 Caddy 配置
+        shell: bash
+        run: |
+          set -euo pipefail
+          port="${V2_DEPLOY_PORT:-22}"
+          remote_path="$(printf '%q' "$V2_DEPLOY_PATH")"
+          tar -czf - docker-compose.v2.prod.yml deploy/v2/Caddyfile | ssh -i ~/.ssh/v2_deploy -p "$port" "$V2_DEPLOY_USER@$V2_DEPLOY_HOST" "mkdir -p $remote_path/deploy/v2 && tar -xzf - -C $remote_path"
+
+      - name: 远端 GHCR 登录
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          port="${V2_DEPLOY_PORT:-22}"
+          actor="$(printf '%q' "$GITHUB_ACTOR")"
+          printf '%s' "$GHCR_TOKEN" | ssh -i ~/.ssh/v2_deploy -p "$port" "$V2_DEPLOY_USER@$V2_DEPLOY_HOST" "docker login ghcr.io -u $actor --password-stdin >/dev/null"
+
+      - name: 拉取并切换，失败自动回滚
+        shell: bash
+        run: |
+          set -euo pipefail
+          port="${V2_DEPLOY_PORT:-22}"
+          args="$(printf '%q %q %q' "$V2_DEPLOY_PATH" "$V2_IMAGE" "$GITHUB_ACTOR")"
+          ssh -i ~/.ssh/v2_deploy -p "$port" "$V2_DEPLOY_USER@$V2_DEPLOY_HOST" "bash -s -- $args" <<'REMOTE'
+          set -euo pipefail
+          DEPLOY_PATH="$1"
+          IMAGE="$2"
+          cd "$DEPLOY_PATH"
+          for f in deploy/v2/prod.env deploy/v2/service.env deploy/v2/worker-tools.json; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: missing $f; prepare server files first (see deploy/v2/README.md section 9/10)" >&2
+              exit 2
+            fi
+          done
+          compose() { docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml "$@"; }
+          PREVIOUS="$(docker inspect --format '{{.Config.Image}}' personal-agent-v2-prod-brain-1 2>/dev/null || true)"
+          echo "Deploying $IMAGE (previous: ${PREVIOUS:-none})"
+          export PA_V2_IMAGE="$IMAGE"
+          compose up -d --pull always --no-build brain proxy
+          wait_healthy() {
+            local i status proxy
+            for i in $(seq 1 60); do
+              status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' personal-agent-v2-prod-brain-1 2>/dev/null || true)"
+              proxy="$(docker inspect --format '{{.State.Status}}' personal-agent-v2-prod-proxy-1 2>/dev/null || true)"
+              if [ "$status" = healthy ] && [ "$proxy" = running ]; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+          if wait_healthy; then
+            echo "V2 production deploy healthy: $IMAGE"
+            exit 0
+          fi
+          echo "Health check failed for $IMAGE; recent logs:" >&2
+          compose logs --no-color --tail 60 brain proxy >&2 || true
+          if [ -n "$PREVIOUS" ] && [ "$PREVIOUS" != "$IMAGE" ]; then
+            echo "Rolling back to $PREVIOUS" >&2
+            export PA_V2_IMAGE="$PREVIOUS"
+            if compose up -d --no-build brain proxy && wait_healthy; then
+              echo "Rollback healthy: $PREVIOUS" >&2
+            else
+              echo "Rollback health check failed" >&2
+            fi
+          fi
+          exit 1
+          REMOTE

@@ -215,7 +215,7 @@ sudo systemctl enable --now personal-agent-v2-brain.service personal-agent-v2-wo
 
 ## 9. 生产 V2 服务镜像与单机 Compose（HTTP API/控制台 + 内嵌 Worker 网关 + Caddy TLS）
 
-> 这是在上述实验性节点镜像之外新增的**生产目标部署形态**，但仍需完成完整安全验收、Linux/Windows Worker 发布包与 GitHub 自动部署后才算生产就绪；不要把本节等同于已完成生产验收。
+> 这是在上述实验性节点镜像之外新增的**生产目标部署形态**。自动部署与 Linux/Windows Worker 发布工作流已加入（见第 10/11 节），但尚无真实公网主机联调、完整安全验收与默认入口切换；不要把本节等同于已完成生产验收。
 
 新增资产：
 
@@ -260,5 +260,64 @@ curl -fsS https://<PA_V2_SITE_ADDRESS>/healthz   # 期望 runtime=v2
 * **gRPC 的 TLS 必须显式配置在 `service.env`**（`PA_V2_BRAIN_TLS_CERT_FILE` + `_KEY_FILE`，可选 `_CLIENT_CA_FILE` 启用 mTLS）；未配置时 50071 为明文，仅适合本机/受信网络。
 * **单操作员**：仅一个 `PA_V2_AUTH_PASSWORD` / 操作员身份；没有 RBAC、多租户、密码找回/改密接口或独立审计表（见 `crates/v2-api/README.md` Security boundaries）。
 * **Worker 配对码管理仍是边界**：配对码由 `service.env` 预置并单次消费，Brain 没有内置配对 TTL、限流或吊销 API；务必使用高熵随机值、限制 `service.env` 权限、首次配对成功后立即移除该变量。Worker 凭据轮换也需手工完成。
-* **不是自动发布**：本仓库当前只有 `ci.yml`（测试、前端、容器冒烟）与上述生产镜像/Compose 冒烟；GitHub Actions 自动部署到服务器仍需单独工作流、主机/域名/凭据 Secrets 和真实主机联调。
-* **仍未完成：** Linux/Windows Worker 可下载发布包与签名、真实公网域名 TLS 验收、备份/恢复脚本与升级回滚演练、外部 API 的产物/密钥/审计/系统提示对齐、默认入口切换；`docs/V2_STATUS.md` 记录长期待办。
+* **自动发布（需 GitHub Secrets）：** `deploy-v2.yml` 在推送 `v2-prod-*` tag 或手动触发时构建 `Dockerfile.v2.service` 并推送 GHCR，SSH 到服务器同步 Compose/Caddyfile、登录 GHCR、`compose up -d` 并等待健康检查，失败自动回退上一个镜像。必须在仓库 Secrets 配置 `V2_DEPLOY_HOST`、`V2_DEPLOY_USER`、`V2_DEPLOY_PATH`、`V2_DEPLOY_SSH_KEY`，可选 `V2_DEPLOY_PORT`（默认 22）与 `V2_DEPLOY_KNOWN_HOSTS`（不填则 `ssh-keyscan`）。同步到服务器的 `prod.env`/`service.env`/`worker-tools.json`/`secrets` 不会被工作流覆盖，需按第 9 节预先准备；首次真实发布仍需在目标主机联调。
+* **Worker 发布包：** `release-v2-worker.yml` 在 `v2-prod-*` tag 或手动触发时用 Linux/Windows runner 构建 `personal-agent-v2-worker`，上传 `personal-agent-v2-worker-linux-x86_64.tar.gz` / `personal-agent-v2-worker-windows-x86_64.zip` 到 GitHub Release 并生成 `SHA256SUMS.txt`。二进制未签名；Windows 可能显示 SmartScreen 提示。
+* **仍未完成：** 真实公网域名 TLS/跨互联网 Worker 验收、备份/恢复脚本与升级回滚演练、外部 API 的产物/密钥/审计/系统提示对齐、默认入口切换；`docs/V2_STATUS.md` 记录长期待办。
+
+## 10. GitHub Actions 自动部署（单台 Linux 服务器）
+
+工作流：`.github/workflows/deploy-v2.yml`。触发方式：推送 `v2-prod-*` tag，或 GitHub Actions 页面手动 `workflow_dispatch`（当前提交的 SHA 镜像）。
+
+需要的 Repository Secrets：
+
+| Secret | 必填 | 含义 |
+| --- | --- | --- |
+| `V2_DEPLOY_HOST` | 是 | 服务器 SSH 地址（IP/域名） |
+| `V2_DEPLOY_USER` | 是 | 有 Docker 权限的 SSH 用户 |
+| `V2_DEPLOY_SSH_KEY` | 是 | 私钥全文（对应公钥加入服务器 authorized_keys） |
+| `V2_DEPLOY_PATH` | 是 | 服务器部署根目录（需含 `deploy/v2/prod.env`、`service.env`、`worker-tools.json`、`secrets/`） |
+| `V2_DEPLOY_PORT` | 否 | SSH 端口，默认 22 |
+| `V2_DEPLOY_KNOWN_HOSTS` | 否 | 预置 known_hosts 内容；不填则工作流用 `ssh-keyscan` |
+
+工作流流程：构建并推送 `ghcr.io/<owner>/<repo>-v2-service:<commit_sha>`（小写命名）→ SSH 上传 `docker-compose.v2.prod.yml` 与 `deploy/v2/Caddyfile`（不覆盖 env/secrets）→ 用本次 `GITHUB_TOKEN` 在远端 `docker login ghcr.io` → `PA_V2_IMAGE=<镜像> docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml up -d --pull always --no-build brain proxy` → 轮询 brain healthy 与 proxy running（最多 120s）→ 失败打印日志并把 `PA_V2_IMAGE` 恢复到上一个容器镜像、再次等待健康。
+
+服务器一次性准备：Docker Engine + Compose v2；按第 9 节放置 `deploy/v2/prod.env`、`deploy/v2/service.env`（600）、`deploy/v2/worker-tools.json`（644）、`deploy/v2/secrets/`（TLS 文件对 UID 10002 可读）；`PA_V2_SITE_ADDRESS` 指向服务器并开放 80/443 与已配置 TLS 的 gRPC 50071。
+
+## 11. Linux/Windows Worker 发布包与跨互联网接入
+
+工作流 `.github/workflows/release-v2-worker.yml` 在 `v2-prod-*` tag（或手动触发，仅产出 Actions artifact）构建 release 二进制，tag 触发时创建 GitHub Release，附带：
+
+- `personal-agent-v2-worker-linux-x86_64.tar.gz`（Linux x86_64）
+- `personal-agent-v2-worker-windows-x86_64.zip`（Windows x86_64，含 `.exe`）
+- `SHA256SUMS.txt`
+
+Worker 只需主动向 Brain 发起出站 gRPC 连接，不需要任何入站端口；Brain 通过该连接派发/取消/恢复 Job。跨互联网必须让 Brain 在公网发布 gRPC TLS 端口（例如 50071，`service.env` 设置 `PA_V2_BRAIN_TLS_CERT_FILE`/`PA_V2_BRAIN_TLS_KEY_FILE`，可选客户端 CA 开启 mTLS），**不得明文暴露**。
+
+Linux（可配 systemd）：
+
+```bash
+mkdir -p /opt/personal-agent-worker /var/lib/personal-agent-worker
+tar -xzf personal-agent-v2-worker-linux-x86_64.tar.gz -C /opt/personal-agent-worker
+chmod 700 /var/lib/personal-agent-worker
+export PA_V2_WORKER_BRAIN_URL=https://<brain-domain>:50071
+export PA_V2_WORKER_TLS_CA_FILE=/etc/personal-agent-worker/ca.pem    # 私有/自签 CA 时
+export PA_V2_WORKER_ID=linux-worker-1
+export PA_V2_WORKER_PAIRING_CODE=<一次性配对码>                     # 仅首次，之后从环境/配置移除
+export PA_V2_WORKER_CREDENTIAL_FILE=/var/lib/personal-agent-worker/worker-credential.json
+exec /opt/personal-agent-worker/personal-agent-v2-worker
+```
+
+Windows（PowerShell，可注册为服务/计划任务持久运行）：
+
+```powershell
+New-Item -ItemType Directory -Force 'C:\ProgramData\personal-agent-worker' | Out-Null
+Expand-Archive .\personal-agent-v2-worker-windows-x86_64.zip -DestinationPath 'C:\ProgramData\personal-agent-worker' -Force
+$env:PA_V2_WORKER_BRAIN_URL = 'https://<brain-domain>:50071'
+$env:PA_V2_WORKER_TLS_CA_FILE = 'C:\ProgramData\personal-agent-worker\ca.pem'
+$env:PA_V2_WORKER_ID = 'windows-worker-1'
+$env:PA_V2_WORKER_PAIRING_CODE = '<一次性配对码>'
+$env:PA_V2_WORKER_CREDENTIAL_FILE = 'C:\ProgramData\personal-agent-worker\worker-credential.json'
+& 'C:\ProgramData\personal-agent-worker\personal-agent-v2-worker.exe'
+```
+
+说明：`PA_V2_WORKER_TLS_DOMAIN` 可在证书 SAN 与 URL 主机名不同、需要显式覆盖时设置；mTLS 可加 `PA_V2_WORKER_TLS_CLIENT_CERT_FILE` 与 `PA_V2_WORKER_TLS_CLIENT_KEY_FILE`。`worker-tools.json` 中工具的 `target_worker_id` 必须等于对应 Worker 的 `PA_V2_WORKER_ID`。凭据文件原子持久化（0600），重启后复用；配对码由 `service.env` 预配置且一次性消费，首次成功后应移除并轮换。`release-v2-worker.yml` 尚未对二进制做代码签名，生产分发需要后续签名决策。

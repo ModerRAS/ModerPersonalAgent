@@ -1,0 +1,100 @@
+name: release-v2-worker
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v2-prod-*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-v2-worker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-worker:
+    name: build worker (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: personal-agent-v2-worker-linux-x86_64
+            asset: personal-agent-v2-worker-linux-x86_64.tar.gz
+          - os: windows-latest
+            artifact: personal-agent-v2-worker-windows-x86_64
+            asset: personal-agent-v2-worker-windows-x86_64.zip
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7.0.1
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 预取 Cargo 依赖（按 Cargo.lock）
+        run: cargo fetch --locked
+
+      - name: 安装 protoc（Linux）
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: 安装 protoc（Windows）
+        if: runner.os == 'Windows'
+        run: choco install protoc -y --no-progress
+
+      - name: 构建 V2 Worker（release）
+        run: cargo build --locked --release -p personal-agent-v2-node --bin personal-agent-v2-worker
+
+      - name: 打包（Linux）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/personal-agent-v2-worker dist/personal-agent-v2-worker
+          tar -C dist -czf personal-agent-v2-worker-linux-x86_64.tar.gz personal-agent-v2-worker
+
+      - name: 打包（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/personal-agent-v2-worker.exe dist/personal-agent-v2-worker.exe
+          Compress-Archive -Path dist/personal-agent-v2-worker.exe -DestinationPath personal-agent-v2-worker-windows-x86_64.zip -Force
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    needs: build-worker
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: 发布到 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v2-prod-')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cd ..
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --title "V2 production $GITHUB_REF_NAME" --generate-notes release-assets/*
+          fi
