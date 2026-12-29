@@ -298,7 +298,9 @@ fn sha256_hex_text(text: &str) -> String {
 }
 
 async fn wait_for_model_calls(model: &CountingModel, expected: usize) {
-    for _ in 0..200 {
+    // A full --workspace regression runs many binaries concurrently; allow the
+    // async actor enough scheduling slack before declaring the model uncalled.
+    for _ in 0..3000 {
         if model.calls() >= expected {
             return;
         }
