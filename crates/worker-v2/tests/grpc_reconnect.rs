@@ -8,7 +8,6 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -130,73 +129,6 @@ async fn bind_loopback(addr: SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(1024)
 }
 
-async fn reserve_loopback_addr() -> SocketAddr {
-    // These tests need a fixed address that can be re-bound after a Brain
-    // restart. Asking the OS for an ephemeral port and immediately dropping
-    // the socket is racy when tests run in parallel: the kernel can hand the
-    // just-released port to another test's `bind(":0")` or outgoing connect
-    // before the intended test re-binds it. Select from a private sequential
-    // block outside the host's actual ephemeral range instead; the CI runner
-    // may configure that range to include 20000..32000.
-    static NEXT_PORT: AtomicU32 = AtomicU32::new(0);
-    let (base, end) = test_loopback_port_range();
-    let span = u32::from(end - base) + 1;
-    for _ in 0..12_000 {
-        let slot = NEXT_PORT.fetch_add(1, Ordering::Relaxed) % span;
-        let addr = SocketAddr::from(([127, 0, 0, 1], base + slot as u16));
-        let socket = tokio::net::TcpSocket::new_v4().expect("create loopback socket");
-        if socket.set_reuseaddr(true).is_ok() && socket.bind(addr).is_ok() {
-            drop(socket);
-            return addr;
-        }
-    }
-    panic!("no free loopback port in the private {base}..={end} test range");
-}
-
-/// Choose a block of unprivileged loopback test ports disjoint from Linux's
-/// configured ephemeral range. Falls back to the historical 20000..32000 block
-/// on other platforms or when `/proc` is unavailable.
-fn test_loopback_port_range() -> (u16, u16) {
-    const PREFERRED_LOW: u16 = 20_000;
-    const PREFERRED_HIGH: u16 = 31_999;
-    let ephemeral: Option<(u16, u16)> = {
-        #[cfg(target_os = "linux")]
-        {
-            std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-                .ok()
-                .and_then(|text| {
-                    let mut fields = text.split_whitespace();
-                    let low = fields.next()?.parse::<u16>().ok()?;
-                    let high = fields.next()?.parse::<u16>().ok()?;
-                    (low <= high).then_some((low, high))
-                })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    };
-    let Some((low, high)) = ephemeral else {
-        return (PREFERRED_LOW, PREFERRED_HIGH);
-    };
-    if high < PREFERRED_LOW || low > PREFERRED_HIGH {
-        return (PREFERRED_LOW, PREFERRED_HIGH);
-    }
-    if low > PREFERRED_LOW {
-        return (PREFERRED_LOW, low - 1);
-    }
-    if high < PREFERRED_HIGH {
-        return (high + 1, PREFERRED_HIGH);
-    }
-    if low > 10_000 {
-        return (10_000, low - 1);
-    }
-    if high < 65_535 {
-        return (high + 1, 65_535);
-    }
-    (PREFERRED_LOW, PREFERRED_HIGH)
-}
-
 /// A tiny non-Brain loopback endpoint that accepts every TCP dial, records
 /// when it arrived and immediately closes the connection without speaking
 /// HTTP/2 or gRPC. It makes connect failures deterministic and observable
@@ -264,6 +196,27 @@ async fn start_durable(addr: SocketAddr, path: &Path, config: BrainGrpcConfig) -
         Ok(listener) => listener,
         Err(error) => panic!("bind loopback listener on {addr}: {error}"),
     };
+    start_durable_with_listener(addr, listener, path, config).await
+}
+
+/// Initial Brain start: bind an OS-assigned loopback listener and hold it
+/// until the durable server adopts it, so no other test or process can claim
+/// the address between reservation and bind. Restarts still reuse the
+/// recorded address via `start_durable`.
+async fn start_initial_durable(path: &Path, config: BrainGrpcConfig) -> TestBrain {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral loopback listener");
+    let addr = listener.local_addr().expect("listener local_addr");
+    start_durable_with_listener(addr, listener, path, config).await
+}
+
+async fn start_durable_with_listener(
+    addr: SocketAddr,
+    listener: TcpListener,
+    path: &Path,
+    config: BrainGrpcConfig,
+) -> TestBrain {
     let server = BrainGrpcServer::open(config.with_state_path(path))
         .await
         .expect("open durable Brain");
@@ -498,9 +451,8 @@ async fn reconnects_with_saved_credential_after_brain_restart_on_same_address() 
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("brain.sqlite3");
     let marker = dir.path().join("marker.txt");
-    let addr = reserve_loopback_addr().await;
-
-    let first = start_durable(addr, &db, brain_config()).await;
+    let first = start_initial_durable(&db, brain_config()).await;
+    let addr = first.addr;
     let worker = ReconnectWorker::spawn(worker_config(addr, "instance-r6-a"));
     wait_until_online(first.handle(), WORKER_ID).await;
 
@@ -730,9 +682,8 @@ async fn restart_during_running_attempt_recovers_unknown_without_redispatch() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("brain.sqlite3");
     let marker = dir.path().join("marker.txt");
-    let addr = reserve_loopback_addr().await;
-
-    let first = start_durable(addr, &db, brain_config()).await;
+    let first = start_initial_durable(&db, brain_config()).await;
+    let addr = first.addr;
     let worker = ReconnectWorker::spawn(worker_config(addr, "instance-r6-c"));
     wait_until_online(first.handle(), WORKER_ID).await;
 
@@ -870,8 +821,8 @@ async fn local_shutdown_during_backoff_is_prompt_and_stops_retrying() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("brain.sqlite3");
     let marker = dir.path().join("marker.txt");
-    let addr = reserve_loopback_addr().await;
-    let first = start_durable(addr, &db, brain_config()).await;
+    let first = start_initial_durable(&db, brain_config()).await;
+    let addr = first.addr;
     let policy = WorkerReconnectPolicy::default()
         .with_initial_backoff(Duration::from_secs(10))
         .with_max_backoff(Duration::from_secs(10))
@@ -991,7 +942,6 @@ async fn accept_then_drop_brain_is_backed_off_and_bounded_by_max_attempts() {
     let _permit = test_permit().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("brain.sqlite3");
-    let addr = reserve_loopback_addr().await;
     let backoff = Duration::from_millis(750);
     let policy = WorkerReconnectPolicy::default()
         .with_initial_backoff(backoff)
@@ -999,6 +949,8 @@ async fn accept_then_drop_brain_is_backed_off_and_bounded_by_max_attempts() {
         .with_multiplier(1.0)
         .with_max_attempts(3)
         .with_reset_after(Duration::from_secs(30));
+    let mut current = start_initial_durable(&db, brain_config()).await;
+    let addr = current.addr;
     let config = worker_config(addr, "instance-r6-flap").with_reconnect(policy);
     let started = Instant::now();
     let mut worker = ReconnectWorker::spawn(config);
@@ -1006,7 +958,6 @@ async fn accept_then_drop_brain_is_backed_off_and_bounded_by_max_attempts() {
     // Each Brain accepts the Worker and is stopped immediately after the
     // Worker comes online: every attached cycle is short-lived and ends with a
     // retryable server-shutdown error.
-    let mut current = start_durable(addr, &db, brain_config()).await;
     wait_until_online(current.handle(), WORKER_ID).await;
     // Let the Worker finish receiving RegisterAck and enter its run loop before
     // the Brain is stopped: an accept-then-drop, not a half-open handshake.
@@ -1091,9 +1042,8 @@ async fn invalid_credential_stops_with_permanent_error_without_retry() {
     let _permit = test_permit().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("brain.sqlite3");
-    let addr = reserve_loopback_addr().await;
     // The Brain only knows the pairing code, never this credential.
-    let brain = start_durable(addr, &db, brain_config()).await;
+    let brain = start_initial_durable(&db, brain_config()).await;
     let policy = WorkerReconnectPolicy::default()
         .with_initial_backoff(Duration::from_millis(20))
         .with_max_backoff(Duration::from_millis(40))
@@ -1203,8 +1153,8 @@ async fn pre_provisioned_credential_is_reused_across_restart_and_online_shutdown
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("brain.sqlite3");
     let marker = dir.path().join("marker.txt");
-    let addr = reserve_loopback_addr().await;
-    let first = start_durable(addr, &db, pre_credential_brain_config()).await;
+    let first = start_initial_durable(&db, pre_credential_brain_config()).await;
+    let addr = first.addr;
     let config = WorkerGrpcRunnerConfig::new(first.url(), "instance-r6-pre")
         .with_worker_id(WORKER_ID)
         .with_credential(PRE_CREDENTIAL)
