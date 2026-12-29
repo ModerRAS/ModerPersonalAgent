@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
@@ -449,7 +448,6 @@ struct Shared {
     sessions: Mutex<HashMap<String, LiveSession>>,
     next_connection_id: AtomicU64,
     next_auto_worker_id: AtomicU64,
-    next_credential_nonce: AtomicU64,
     shutdown: watch::Sender<bool>,
 }
 
@@ -516,7 +514,6 @@ impl BrainGrpcServer {
             sessions: Mutex::new(HashMap::new()),
             next_connection_id: AtomicU64::new(0),
             next_auto_worker_id: AtomicU64::new(0),
-            next_credential_nonce: AtomicU64::new(0),
             shutdown,
             config,
         });
@@ -674,7 +671,6 @@ impl BrainGrpcServer {
             sessions: Mutex::new(HashMap::new()),
             next_connection_id: AtomicU64::new(0),
             next_auto_worker_id: AtomicU64::new(next_auto_worker_id),
-            next_credential_nonce: AtomicU64::new(0),
             shutdown,
             config,
         });
@@ -1196,7 +1192,7 @@ impl Shared {
                 if self.sessions.lock().await.contains_key(&worker_id) {
                     return Err(Rejection::AlreadyConnected(worker_id));
                 }
-                let credential = self.mint_credential(code, &worker_id);
+                let credential = Self::mint_credential()?;
                 let credential_hash = credential_digest(&credential);
                 if let Some(store) = self.store.as_ref() {
                     // Durable mode: consume the pairing verifier and install the
@@ -1264,21 +1260,13 @@ impl Shared {
         }
     }
 
-    /// Deterministic, domain-separated SHA-256 credential derivation. This is a
-    /// loopback/slice stand-in for an OS CSPRNG and deliberately documented as
-    /// not cryptographically independent of the pairing code: production must
-    /// mint credentials from OS randomness and persist only their hashes.
-    fn mint_credential(&self, code: &str, worker_id: &str) -> String {
-        let nonce = self.next_credential_nonce.fetch_add(1, Ordering::Relaxed);
-        let mut digest = Sha256::new();
-        digest.update(b"personal-agent-worker-v2/credential/v1\0");
-        digest.update(code.as_bytes());
-        digest.update([0]);
-        digest.update(worker_id.as_bytes());
-        digest.update([0]);
-        digest.update(self.fence_epoch.to_le_bytes());
-        digest.update(nonce.to_le_bytes());
-        hex::encode(digest.finalize())
+    /// Mint a long-lived credential from OS randomness. Only its verifier is
+    /// persisted; the plaintext is returned once to the paired Worker.
+    fn mint_credential() -> Result<String, Rejection> {
+        let mut bytes = [0u8; 32];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|error| Rejection::Internal(format!("OS randomness unavailable: {error}")))?;
+        Ok(hex::encode(bytes))
     }
 
     async fn open_session(
@@ -2342,5 +2330,25 @@ fn apply_config_ack_to_monitor(
             ack_version: version,
             expected: monitor.pending_config().map(|pending| pending.version),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minted_credentials_are_fresh_os_random_hex_values() {
+        let first = Shared::mint_credential().expect("first credential");
+        let second = Shared::mint_credential().expect("second credential");
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        assert!(first
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+        assert!(second
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+        assert_ne!(first, second);
     }
 }

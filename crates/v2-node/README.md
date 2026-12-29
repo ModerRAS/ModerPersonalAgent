@@ -310,19 +310,19 @@ Unit tests in `src/lib.rs` cover parsing/validation, default values, redacted
 * **No admin API.** No HTTP endpoint, web UI, job submission API, metrics or
   health endpoint. Brain state is inspectable only through an embedding's
   `BrainGrpcHandle`; stdout events are the only standalone observability.
-* **Limited worker-side credential persistence.** With
+* **Limited worker-side credential lifecycle.** With
   `PA_V2_WORKER_CREDENTIAL_FILE`, a pairing-issued credential is persisted
-  atomically and reused on restart; there is still no rotation, revocation or
-  expiry policy, and no automatic cleanup of a stale credential file. Pairing
-  is single-use; once a credential is issued, the original pairing code is
-  consumed and is never replayed by the reconnect loop.
-* **Slice-grade security.** The underlying worker-v2 runtime documents that its
-  credential derivation is a deterministic stand-in rather than production key
-  management (no OS CSPRNG-derived credentials, pairing expiry or rate
-  limiting). Supplying a high-entropy pairing code limits guessing risk, but
-  treat this as an experimental loopback/local-network node. Plaintext is the
-  default; configure TLS/mTLS for untrusted networks and bind carefully when
-  overriding `PA_V2_BRAIN_BIND`.
+  atomically (mode `0600` on Unix) and reused on restart; there is still no
+  rotation, revocation or expiry policy, and no automatic cleanup of a stale
+  credential file. Pairing is single-use; once a credential is issued, the
+  original pairing code is consumed and is never replayed by the reconnect loop.
+* **Security baseline with remaining limits.** The Brain now mints paired
+  credentials from OS randomness (`getrandom`) instead of a deterministic
+  derivation, and credential-bearing Debug output is redacted. Pairing codes are
+  still pre-provisioned by the embedding (`BrainGrpcConfig::with_pairing_code`),
+  single-use, and have no built-in expiry or rate limiting. Use high-entropy
+  codes and TLS/mTLS for untrusted networks; plaintext is still the default,
+  and bind carefully when overriding `PA_V2_BRAIN_BIND`.
 * **Process supervision limits.** The Worker executes real OS commands through
   the worker-v2 process supervisor: Windows Job Objects, Linux cgroup v2 scopes
   when a delegated writable cgroup root is detected, otherwise an explicit
