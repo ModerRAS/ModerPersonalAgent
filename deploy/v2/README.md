@@ -46,7 +46,7 @@
 ## 2. 真实环境变量（不要发明 `_FILE` 或 CLI flag）
 
 两个二进制只接受 `--help` / `-h`，其余参数一律被拒绝；所有配置来自环境变量。
-凭据没有 `*_FILE` 支持，只能通过环境变量传入；只有 TLS 证书/密钥使用文件路径变量。
+Worker 已支持 `PA_V2_WORKER_CREDENTIAL_FILE` 持久化配对签发的凭据；Brain 的配对码/预置凭据仍只能通过环境变量传入，TLS 证书/密钥使用文件路径变量。
 以下变量名已由校验脚本与 `crates/v2-node/src/lib.rs` 交叉核对。
 
 ### Brain
@@ -70,6 +70,7 @@
 | `PA_V2_WORKER_PAIRING_CODE` | 一次性配对码；与 `PA_V2_WORKER_CREDENTIAL` 互斥。 |
 | `PA_V2_WORKER_ID` | 配对时可选请求 id（须与 Brain 绑定 id 相符）；预置凭据模式必填。 |
 | `PA_V2_WORKER_CREDENTIAL` | 预置长期凭据；需要 `PA_V2_WORKER_ID`，与配对码互斥。 |
+| `PA_V2_WORKER_CREDENTIAL_FILE` | Worker 凭据文件路径。带配对码时首次握手后原子写入 `{worker_id, credential}`（Unix 0600）并在重启后复用；不带配对码时必须已存在并同时提供 worker id 与凭据。与 `PA_V2_WORKER_CREDENTIAL` 互斥；文件内容/路径不回显。 |
 | `PA_V2_WORKER_RECONNECT_INITIAL_MS` / `PA_V2_WORKER_RECONNECT_MAX_MS` / `PA_V2_WORKER_RECONNECT_MAX_ATTEMPTS` | 可选重连退避与最大连续尝试次数；边界见 `crates/v2-node/README.md`。 |
 | `PA_V2_WORKER_TLS_CA_FILE` | `https://` 时必填的 CA PEM 路径；`http://` 时不应设置。 |
 | `PA_V2_WORKER_TLS_DOMAIN` | 可选，覆盖用于校验 Brain 证书的主机名。 |
@@ -134,11 +135,11 @@ docker compose -f docker-compose.v2.worker.yml logs -f worker
 
 ### 4.4 凭据、配对与内存/进程边界
 
-* Brain 侧可在启动时同时配置配对码与预置凭据；配对码一次性，durable 模式下消耗状态写入 SQLite。Brain 只存域分离 SHA-256 校验器，不存明文凭据。没有管理 API 可以动态发码/吊销。
-* Worker 可用两种认证之一：配对码，或预置凭据（`PA_V2_WORKER_ID` + `PA_V2_WORKER_CREDENTIAL`）。配对换得的长期凭据**只在 Worker 内存中**，进程退出即丢，`v2-node` 不把它写入磁盘；重启后的 Worker 需要另一个未消费的配对码，或改用预置凭据。可重启的服务建议用预置凭据（示例中已说明）。不要同时设置两种认证。
+* Brain 侧可在启动时同时配置配对码与预置凭据；配对码一次性，durable 模式下消耗状态写入 SQLite。Brain 只存 SHA-256 校验器，不存明文凭据；配对换得的长期凭据由 OS 随机数（`getrandom`，32 字节 hex）生成，不再使用确定性推导。配对码仍由嵌入配置提供，没有过期 TTL、限流或吊销管理 API。
+* Worker 可用两种认证之一：配对码，或预置凭据（`PA_V2_WORKER_ID` + `PA_V2_WORKER_CREDENTIAL`）。默认配对换得的长期凭据只在 Worker 内存中；若设置 `PA_V2_WORKER_CREDENTIAL_FILE`，首次配对后会原子写入该文件并在重启后复用。未配置文件时，重启后的 Worker 需要另一个未消费的配对码，或改用预置凭据。可重启的服务建议用预置凭据或凭据文件（示例中已说明）。不要同时设置两种认证。
 * 无论 `env_file` 还是 Compose `environment`，值最终都会出现在 Worker 进程环境和容器配置中（Docker daemon/root 可 `docker inspect`，宿主 root 可信）。systemd 的 `EnvironmentFile` 用 `0600` 保护静态文件，但值仍进入服务进程环境；系统的 root/管理员始终在信任边界内。TLS 私钥只作为文件挂载/读取，同样要收紧权限。
 * **Job 不是独立的低权限主体。** 默认情况下 Worker 启动的 Job 继承 Worker 环境（包括 `PA_V2_WORKER_CREDENTIAL` 等）。调度方可在 job 的 `arguments_json` 里放 `"clear_env": true` 并只传必要环境来降低直接继承；但 Job 仍以同一个 Worker UID 运行，Linux 同 UID 进程仍可读 `/proc/<worker-pid>/environ` 等，cgroup 隔离也不改变这一点。**不要把不可信代码交给当前 Worker 执行；这些部署资产不提供 Worker 与 Job 之间的凭据隔离。**
-* Worker 不把配对换得的凭据写盘，但 Job 可以按自己的行为写 `/workspace`、`/tmp` 或它有权写的任何位置；默认 Compose 用 tmpfs 让容器内位置不持久，不能阻止 Job 通过显式挂载/网络外传。
+* Worker 只有在显式设置 `PA_V2_WORKER_CREDENTIAL_FILE` 时才写凭据文件（文件应放在受保护持久卷并限制权限）；Job 仍可以按自己的行为写 `/workspace`、`/tmp` 或它有权写的任何位置；默认 Compose 用 tmpfs 让容器内位置不持久，不能阻止 Job 通过显式挂载/网络外传。
 
 ## 5. systemd 原生部署（Linux）
 
@@ -177,7 +178,7 @@ sudo systemctl enable --now personal-agent-v2-brain.service personal-agent-v2-wo
 ## 7. 可观测性、持久化与其它边界
 
 * Brain：durable SQLite 存在 named volume/`StateDirectory` 中；单进程单机，没有复制、HA、备份自动调度。stdout 事件行是唯一内建状态输出；没有 `/healthz`、metrics 或 admin enqueue。
-* Worker：没有持久卷，不写凭据到磁盘；tmpfs/runtime 输出易失；没有 artifact 上传/完整 stdout/stderr 捕获、没有资源限额、没有专用任务账号、没有任务 allowlist；只有 best-effort 启动清理过期 cgroup scope，**不是**强崩溃后孤儿保证。详见 `crates/worker-v2/README.md` 的 non-goals。
+* Worker：默认没有持久卷且不写凭据；显式启用 `PA_V2_WORKER_CREDENTIAL_FILE` 时必须为凭据提供受限持久卷（systemd 示例使用 `StateDirectory`）。tmpfs/runtime 输出易失；没有 artifact 上传/完整 stdout/stderr 捕获、没有资源限额、没有专用任务账号、没有任务 allowlist；只有 best-effort 启动清理过期 cgroup scope，**不是**强崩溃后孤儿保证。详见 `crates/worker-v2/README.md` 的 non-goals。
 * 两个节点的日志各自输出到 Docker json-file（已限 10m × 3）或 journald；生产环境请按自己的日志保留/脱敏策略处理。
 * 本目录不引入 TLS 证书签发、DNS、反向代理、主机防火墙、宿主机加固或密钥管理方案；这些是部署者/平台的责任。
 
