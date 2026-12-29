@@ -58,6 +58,7 @@ pub const NODE_ENV_VARS: &[&str] = &[
     "PA_V2_WORKER_ID",
     "PA_V2_WORKER_PAIRING_CODE",
     "PA_V2_WORKER_CREDENTIAL",
+    "PA_V2_WORKER_CREDENTIAL_FILE",
     "PA_V2_WORKER_RECONNECT_INITIAL_MS",
     "PA_V2_WORKER_RECONNECT_MAX_MS",
     "PA_V2_WORKER_RECONNECT_MAX_ATTEMPTS",
@@ -128,12 +129,18 @@ const WORKER_HELP: &str = concat!(
     "                                          <hostname>-pid<process id>.\n",
     "    PA_V2_WORKER_PAIRING_CODE             Single-use pairing code (one auth\n",
     "                                          mode). The Brain issues the credential;\n",
-    "                                          it is kept only in worker memory.\n",
+    "                                          it is kept in memory, or persisted\n",
+    "                                          atomically when CREDENTIAL_FILE is set.\n",
     "    PA_V2_WORKER_ID                       Worker id. Optional requested id\n",
     "                                          with pairing; required with a\n",
     "                                          pre-provisioned credential.\n",
     "    PA_V2_WORKER_CREDENTIAL               Pre-provisioned credential (other\n",
     "                                          auth mode); requires the worker id.\n",
+    "    PA_V2_WORKER_CREDENTIAL_FILE           Optional JSON file storing the\n",
+    "                                          issued worker_id and credential. With\n",
+    "                                          pairing it is written atomically on\n",
+    "                                          first pairing and reused on restart;\n",
+    "                                          it may also be the only auth mode.\n",
     "    PA_V2_WORKER_RECONNECT_INITIAL_MS     Initial reconnect backoff in ms.\n",
     "                                          Default: 250. Range: 10..=600000.\n",
     "    PA_V2_WORKER_RECONNECT_MAX_MS         Maximum backoff in ms. Default: 10000.\n",
@@ -158,7 +165,8 @@ const WORKER_HELP: &str = concat!(
     "echo tool with {\"argv\":[...]} arguments). It retries a lost Brain connection\n",
     "with bounded exponential backoff in the same process using the retained\n",
     "credential. A process restart must use a pre-provisioned credential; a\n",
-    "pairing code is single-use and the paired credential is not saved to disk.\n",
+    "pairing code is single-use; set PA_V2_WORKER_CREDENTIAL_FILE to persist the\n",
+    "paired credential for restart-safe pairing.\n",
     "Ctrl-C requests a graceful stop. Experimental; not the default V1 runtime.\n",
 );
 
@@ -579,6 +587,11 @@ pub enum WorkerAuthConfig {
         /// Long-lived credential issued out of band.
         credential: String,
     },
+    /// Read the long-lived credential from the persisted credential file.
+    CredentialFile {
+        /// Optional requested worker id that must match the stored file.
+        requested_worker_id: Option<String>,
+    },
 }
 
 impl WorkerAuthConfig {
@@ -586,6 +599,7 @@ impl WorkerAuthConfig {
         match self {
             Self::Pairing { .. } => "pairing",
             Self::Credential { .. } => "credential",
+            Self::CredentialFile { .. } => "credential_file",
         }
     }
 
@@ -596,6 +610,9 @@ impl WorkerAuthConfig {
                 ..
             } => requested_worker_id.as_deref(),
             Self::Credential { worker_id, .. } => Some(worker_id),
+            Self::CredentialFile {
+                requested_worker_id,
+            } => requested_worker_id.as_deref(),
         }
     }
 }
@@ -615,6 +632,13 @@ impl fmt::Debug for WorkerAuthConfig {
                 .debug_struct("Credential")
                 .field("worker_id", worker_id)
                 .field("credential", &"<redacted>")
+                .finish(),
+            Self::CredentialFile {
+                requested_worker_id,
+            } => f
+                .debug_struct("CredentialFile")
+                .field("requested_worker_id", requested_worker_id)
+                .field("credential", &"<from file>")
                 .finish(),
         }
     }
@@ -672,6 +696,8 @@ pub struct WorkerConfig {
     pub reconnect: ReconnectConfig,
     /// Optional TLS / mutual TLS files.
     pub tls: Option<WorkerTlsFiles>,
+    /// Optional file used to persist a paired credential and reuse it on restart.
+    pub credential_file: Option<PathBuf>,
 }
 
 impl fmt::Debug for WorkerConfig {
@@ -682,8 +708,75 @@ impl fmt::Debug for WorkerConfig {
             .field("auth", &self.auth)
             .field("reconnect", &self.reconnect)
             .field("tls", &self.tls)
+            .field(
+                "credential_file_configured",
+                &self.credential_file.is_some(),
+            )
             .finish()
     }
+}
+
+fn read_saved_worker_credential(path: &Path) -> Result<Option<(String, String)>, ConfigError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ConfigError::new(format!(
+                "cannot read PA_V2_WORKER_CREDENTIAL_FILE: {error}"
+            )))
+        }
+    };
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+        ConfigError::new(
+            "PA_V2_WORKER_CREDENTIAL_FILE must contain a JSON object with worker_id and credential",
+        )
+    })?;
+    let worker_id = value
+        .get("worker_id")
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .ok_or_else(|| ConfigError::new("PA_V2_WORKER_CREDENTIAL_FILE is missing worker_id"))?;
+    let credential = value
+        .get("credential")
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .ok_or_else(|| ConfigError::new("PA_V2_WORKER_CREDENTIAL_FILE is missing credential"))?;
+    Ok(Some((worker_id.to_owned(), credential.to_owned())))
+}
+
+fn save_worker_credential(path: &Path, worker_id: &str, credential: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create credential directory: {error}"))?;
+    }
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&temporary);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|error| format!("cannot create temporary credential file: {error}"))?;
+    let body = serde_json::json!({"worker_id": worker_id, "credential": credential}).to_string();
+    file.write_all(body.as_bytes())
+        .map_err(|error| format!("cannot write temporary credential file: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("cannot sync temporary credential file: {error}"))?;
+    drop(file);
+    std::fs::rename(&temporary, path)
+        .map_err(|error| format!("cannot install credential file: {error}"))?;
+    Ok(())
 }
 
 impl WorkerConfig {
@@ -702,6 +795,13 @@ impl WorkerConfig {
         let pairing_code = optional_secret(env, "PA_V2_WORKER_PAIRING_CODE")?;
         let credential = optional_secret(env, "PA_V2_WORKER_CREDENTIAL")?;
         let worker_id = optional_id(env, "PA_V2_WORKER_ID")?;
+        let credential_file =
+            optional_trimmed(env, "PA_V2_WORKER_CREDENTIAL_FILE")?.map(PathBuf::from);
+        if credential.is_some() && credential_file.is_some() {
+            return Err(ConfigError::new(
+                "PA_V2_WORKER_CREDENTIAL and PA_V2_WORKER_CREDENTIAL_FILE are mutually exclusive authentication modes",
+            ));
+        }
         let auth = match (pairing_code, credential, worker_id) {
             (Some(_), Some(_), _) => {
                 return Err(ConfigError::new(
@@ -720,6 +820,11 @@ impl WorkerConfig {
                 return Err(ConfigError::new(
                     "PA_V2_WORKER_CREDENTIAL requires PA_V2_WORKER_ID",
                 ));
+            }
+            (None, None, requested_worker_id) if credential_file.is_some() => {
+                WorkerAuthConfig::CredentialFile {
+                    requested_worker_id,
+                }
             }
             (None, None, Some(_)) => {
                 return Err(ConfigError::new(
@@ -829,6 +934,7 @@ impl WorkerConfig {
             auth,
             reconnect,
             tls,
+            credential_file,
         })
     }
 
@@ -855,14 +961,29 @@ impl WorkerConfig {
         let mut config =
             WorkerGrpcRunnerConfig::new(self.brain_url.clone(), self.instance_id.clone())
                 .with_reconnect(self.reconnect.to_policy());
+        let saved = self
+            .credential_file
+            .as_deref()
+            .map(read_saved_worker_credential)
+            .transpose()?
+            .flatten();
         match &self.auth {
             WorkerAuthConfig::Pairing {
                 code,
                 requested_worker_id,
             } => {
-                config = config.with_pairing_code(code.clone());
-                if let Some(worker_id) = requested_worker_id {
-                    config = config.with_worker_id(worker_id.clone());
+                if let Some((worker_id, credential)) = saved {
+                    config = config.with_worker_id(worker_id).with_credential(credential);
+                } else {
+                    config = config.with_pairing_code(code.clone());
+                    if let Some(worker_id) = requested_worker_id {
+                        config = config.with_worker_id(worker_id.clone());
+                    }
+                    if let Some(path) = self.credential_file.clone() {
+                        config = config.with_credential_observer(move |worker_id, credential| {
+                            save_worker_credential(&path, worker_id, credential)
+                        });
+                    }
                 }
             }
             WorkerAuthConfig::Credential {
@@ -872,6 +993,23 @@ impl WorkerConfig {
                 config = config
                     .with_worker_id(worker_id.clone())
                     .with_credential(credential.clone());
+            }
+            WorkerAuthConfig::CredentialFile {
+                requested_worker_id,
+            } => {
+                let (worker_id, credential) = saved.ok_or_else(|| {
+                    ConfigError::new(
+                        "PA_V2_WORKER_CREDENTIAL_FILE does not exist; configure PA_V2_WORKER_PAIRING_CODE for the first pairing",
+                    )
+                })?;
+                if let Some(requested) = requested_worker_id {
+                    if requested != &worker_id {
+                        return Err(ConfigError::new(
+                            "PA_V2_WORKER_ID does not match worker_id in PA_V2_WORKER_CREDENTIAL_FILE",
+                        ));
+                    }
+                }
+                config = config.with_worker_id(worker_id).with_credential(credential);
             }
         }
         if let Some(tls) = &self.tls {
@@ -1587,6 +1725,78 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("PA_V2_WORKER_TLS_CA_FILE"));
         assert!(!message.contains("secret-xyz"));
+    }
+
+    #[test]
+    fn worker_credential_file_persists_pairing_and_is_reused_after_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir
+            .path()
+            .join("credentials")
+            .join("worker-credential.json");
+        let path_text = path.display().to_string();
+
+        let saved_only = env(&[
+            ("PA_V2_WORKER_BRAIN_URL", "http://127.0.0.1:50071"),
+            ("PA_V2_WORKER_CREDENTIAL_FILE", &path_text),
+        ]);
+        let config = WorkerConfig::from_env(&saved_only).expect("credential file config");
+        assert!(matches!(
+            config.auth,
+            WorkerAuthConfig::CredentialFile { .. }
+        ));
+        let missing = config
+            .to_runner_config()
+            .expect_err("missing credential file must fail");
+        assert!(missing.to_string().contains("PA_V2_WORKER_CREDENTIAL_FILE"));
+
+        let pairing = env(&[
+            ("PA_V2_WORKER_BRAIN_URL", "http://127.0.0.1:50071"),
+            ("PA_V2_WORKER_PAIRING_CODE", "pair-secret-xyz"),
+            ("PA_V2_WORKER_CREDENTIAL_FILE", &path_text),
+        ]);
+        let config = WorkerConfig::from_env(&pairing).expect("pairing with credential file");
+        assert!(matches!(config.auth, WorkerAuthConfig::Pairing { .. }));
+        assert!(config.to_runner_config().is_ok());
+
+        save_worker_credential(&path, "worker-7", "cred-secret-xyz").expect("persist credential");
+        assert_eq!(
+            read_saved_worker_credential(&path).expect("read saved credential"),
+            Some(("worker-7".to_owned(), "cred-secret-xyz".to_owned()))
+        );
+        let persisted = WorkerConfig::from_env(&saved_only).expect("saved credential config");
+        let runner = persisted
+            .to_runner_config()
+            .expect("saved credential runner");
+        assert!(!format!("{runner:?}").contains("cred-secret-xyz"));
+        assert!(!format!("{persisted:?}").contains("cred-secret-xyz"));
+
+        let pair_then_restart = WorkerConfig::from_env(&pairing).expect("pairing config");
+        let pair_runner = pair_then_restart
+            .to_runner_config()
+            .expect("pairing runner");
+        assert!(!format!("{pair_runner:?}").contains("pair-secret-xyz"));
+        assert!(!format!("{pair_then_restart:?}").contains("pair-secret-xyz"));
+
+        let conflicting = env(&[
+            ("PA_V2_WORKER_BRAIN_URL", "http://127.0.0.1:50071"),
+            ("PA_V2_WORKER_CREDENTIAL", "cred-secret-xyz"),
+            ("PA_V2_WORKER_CREDENTIAL_FILE", &path_text),
+        ]);
+        let error = WorkerConfig::from_env(&conflicting).expect_err("conflicting auth");
+        assert!(error.to_string().contains("PA_V2_WORKER_CREDENTIAL_FILE"));
+        assert!(!error.to_string().contains("cred-secret-xyz"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]

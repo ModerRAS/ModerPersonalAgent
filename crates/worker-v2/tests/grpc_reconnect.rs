@@ -446,6 +446,55 @@ fn slow_marker_command(token: &str, marker: &Path, seconds: u32) -> String {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_observer_receives_issued_credential_and_failure_stops_reconnect() {
+    let _permit = test_permit().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("brain.sqlite3");
+    let first = start_initial_durable(&db, brain_config()).await;
+    let observed = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&observed);
+    let config = worker_config(first.addr, "instance-observer").with_credential_observer(
+        move |worker_id, credential| {
+            *sink.lock().expect("observer lock") =
+                Some((worker_id.to_owned(), credential.to_owned()));
+            Ok(())
+        },
+    );
+    let worker = ReconnectWorker::spawn(config);
+    wait_until_online(first.handle(), WORKER_ID).await;
+    let deadline = Instant::now() + WAIT;
+    let captured = loop {
+        if let Some(value) = observed.lock().expect("observer lock").clone() {
+            break value;
+        }
+        assert!(Instant::now() < deadline, "observer was not called");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(captured.0, WORKER_ID);
+    assert!(!captured.1.is_empty());
+    assert_ne!(captured.1, PAIRING_CODE);
+    let report = worker.shutdown().await;
+    assert!(report.credential_issued);
+    first.stop().await;
+
+    let failed_dir = tempfile::tempdir().expect("tempdir");
+    let failed_db = failed_dir.path().join("brain.sqlite3");
+    let failed = start_initial_durable(&failed_db, brain_config()).await;
+    let config = worker_config(failed.addr, "instance-observer-fail")
+        .with_credential_observer(|_, _| Err("disk full".to_owned()));
+    let worker = ReconnectWorker::spawn(config);
+    let error = worker.finish_with_error().await;
+    let text = error.to_string();
+    assert!(
+        text.contains("failed to persist issued Worker credential"),
+        "unexpected error: {text}"
+    );
+    assert!(text.contains("disk full"));
+    assert!(!text.contains(PAIRING_CODE));
+    failed.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnects_with_saved_credential_after_brain_restart_on_same_address() {
     let _permit = test_permit().await;
     let dir = tempfile::tempdir().expect("tempdir");

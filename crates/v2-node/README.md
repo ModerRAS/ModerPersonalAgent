@@ -112,7 +112,8 @@ $env:PA_V2_WORKER_CREDENTIAL = "<long-lived-credential>"
 | `PA_V2_WORKER_INSTANCE_ID` | no | Instance id reported at registration. Default `<hostname>-pid<pid>` (from `COMPUTERNAME` or `HOSTNAME`, sanitized; `worker-pid<pid>` if unavailable). 1–128 characters, no whitespace/control characters. |
 | `PA_V2_WORKER_PAIRING_CODE` | auth mode 1 | Single-use pairing code. Mutually exclusive with `PA_V2_WORKER_CREDENTIAL`. |
 | `PA_V2_WORKER_ID` | see auth | With pairing: optional requested worker id (must match a Brain-assigned pairing id). With credential: required expected worker id. |
-| `PA_V2_WORKER_CREDENTIAL` | auth mode 2 | Pre-provisioned credential; requires `PA_V2_WORKER_ID` and is mutually exclusive with `PA_V2_WORKER_PAIRING_CODE`. |
+| `PA_V2_WORKER_CREDENTIAL` | auth mode 2 | Pre-provisioned credential; requires `PA_V2_WORKER_ID` and is mutually exclusive with `PA_V2_WORKER_PAIRING_CODE` and `PA_V2_WORKER_CREDENTIAL_FILE`. |
+| `PA_V2_WORKER_CREDENTIAL_FILE` | auth mode 2/3 | Path to the Worker credential file. With a pairing code, the issued worker id and credential are persisted after a successful handshake (mode 0600 on Unix, atomic replace) and reused on restart; without a pairing code, the file must already exist and supplies both id and credential. If `PA_V2_WORKER_ID` is also set it must match the stored id. Mutually exclusive with `PA_V2_WORKER_CREDENTIAL`; the file is never printed. |
 | `PA_V2_WORKER_RECONNECT_INITIAL_MS` | no | Initial backoff, integer `10..=600000`. Default `250`. |
 | `PA_V2_WORKER_RECONNECT_MAX_MS` | no | Backoff cap, integer `10..=3600000`, must be `>=` initial. Default `10000`. |
 | `PA_V2_WORKER_RECONNECT_MAX_ATTEMPTS` | no | Cap on consecutive failed connects / retryable attached cycles, integer `1..=1000000`. **Unset means unlimited retries until shutdown.** |
@@ -309,10 +310,11 @@ Unit tests in `src/lib.rs` cover parsing/validation, default values, redacted
 * **No admin API.** No HTTP endpoint, web UI, job submission API, metrics or
   health endpoint. Brain state is inspectable only through an embedding's
   `BrainGrpcHandle`; stdout events are the only standalone observability.
-* **No worker-side credential persistence/rotation policy.** Pairing is
-  single-use; reconnecting within the same Worker process uses the retained
-  credential; restarting the Worker requires a pre-provisioned credential or a
-  fresh pairing code. Once a credential is issued, the original pairing code is
+* **Limited worker-side credential persistence.** With
+  `PA_V2_WORKER_CREDENTIAL_FILE`, a pairing-issued credential is persisted
+  atomically and reused on restart; there is still no rotation, revocation or
+  expiry policy, and no automatic cleanup of a stale credential file. Pairing
+  is single-use; once a credential is issued, the original pairing code is
   consumed and is never replayed by the reconnect loop.
 * **Slice-grade security.** The underlying worker-v2 runtime documents that its
   credential derivation is a deterministic stand-in rather than production key

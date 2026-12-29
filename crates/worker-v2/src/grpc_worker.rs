@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -202,13 +203,22 @@ impl WorkerReconnectPolicy {
 }
 
 /// Authentication material sent in `Hello`. Exactly one is required.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum WorkerAuth {
     /// Single-use pairing code exchanged for a long-lived credential in
     /// `RegisterAck.credential`.
     PairingCode(String),
     /// Long-lived credential from an earlier pairing.
     Credential(String),
+}
+
+impl std::fmt::Debug for WorkerAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PairingCode(_) => f.write_str("PairingCode(<redacted>)"),
+            Self::Credential(_) => f.write_str("Credential(<redacted>)"),
+        }
+    }
 }
 
 /// Configuration for [`WorkerGrpcRunner::connect`]. Build with the chained
@@ -231,6 +241,21 @@ pub enum WorkerAuth {
 ///   [`WorkerGrpcError::InvalidConfig`] by [`WorkerGrpcRunner::connect`] before
 ///   any connection attempt. Certificate and hostname verification uses
 ///   rustls' standard verifier and is never disabled.
+///
+/// Observer invoked when a pairing handshake issues a long-lived credential.
+/// The callback runs before the first attached cycle starts; returning an error
+/// stops reconnecting so a consumed pairing code is never silently lost.
+type CredentialObserverFn = dyn Fn(&str, &str) -> Result<(), String> + Send + Sync;
+
+#[derive(Clone)]
+struct CredentialObserver(Arc<CredentialObserverFn>);
+
+impl std::fmt::Debug for CredentialObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CredentialObserver(<redacted>)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerGrpcRunnerConfig {
     brain_url: String,
@@ -249,6 +274,7 @@ pub struct WorkerGrpcRunnerConfig {
     tls_domain: Option<String>,
     tls_client_identity: Option<WorkerTlsIdentity>,
     reconnect: Option<WorkerReconnectPolicy>,
+    credential_observer: Option<CredentialObserver>,
 }
 
 /// Client certificate chain and private key for mutual TLS. The manual
@@ -292,6 +318,7 @@ impl WorkerGrpcRunnerConfig {
             tls_domain: None,
             tls_client_identity: None,
             reconnect: None,
+            credential_observer: None,
         }
     }
 
@@ -326,6 +353,17 @@ impl WorkerGrpcRunnerConfig {
     /// Authenticate with a previously issued long-lived credential.
     pub fn with_credential(mut self, credential: impl Into<String>) -> Self {
         self.auth = Some(WorkerAuth::Credential(credential.into()));
+        self
+    }
+
+    /// Register a callback for a credential issued by a pairing handshake.
+    /// It receives the assigned worker id and the long-lived credential. The
+    /// callback is used only by [`WorkerGrpcRunner::run_reconnecting`].
+    pub fn with_credential_observer<F>(mut self, observer: F) -> Self
+    where
+        F: Fn(&str, &str) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.credential_observer = Some(CredentialObserver(Arc::new(observer)));
         self
     }
 
@@ -1590,6 +1628,19 @@ impl WorkerGrpcRunner {
                     worker_id: worker_id.clone(),
                     credential: credential.to_owned(),
                 });
+                if credential_issued {
+                    if let Some(observer) = attempt_config.credential_observer.as_ref() {
+                        if let Err(message) = (observer.0)(&worker_id, credential) {
+                            return Err(WorkerReconnectError::Stopped {
+                                report,
+                                error: WorkerGrpcError::InvalidConfig(format!(
+                                    "failed to persist issued Worker credential: {message}"
+                                )),
+                                exhausted: false,
+                            });
+                        }
+                    }
+                }
             }
             let credential_reused =
                 report.connected_cycles > 0 && attempt_uses_saved && saved_auth.is_some();
