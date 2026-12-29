@@ -1431,6 +1431,7 @@ dependencies = [
  "personal-agent-agent-loop",
  "personal-agent-engine",
  "personal-agent-pi-ai",
+ "personal-agent-v2-node",
  "personal-agent-worker-v2",
  "reqwest",
  "serde",

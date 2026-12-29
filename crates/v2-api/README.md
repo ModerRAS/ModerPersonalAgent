@@ -513,12 +513,32 @@ mailbox or any other durable store, and they are never replayed.
 | `PA_V2_API` | `openai-completions` | custom endpoint wire family: `openai-completions` or `anthropic-messages` |
 | `PA_V2_API_KEY_ENV` | preset default, else `PA_V2_API_KEY` | name of the environment variable holding the API key |
 | `RUST_LOG` | `info` | tracing filter |
+| `PA_V2_WORKER_GATEWAY` | unset (off) | `1`/`true`/`on` starts an embedded durable Worker gRPC Brain and installs the declared Worker tools into the same V2 service; any other non-empty value fails startup |
+| `PA_V2_WORKER_TOOLS_FILE` | required when gateway enabled | path to a JSON array of declared Worker tools (`name`, `description`, `parameters`, `target_worker_id`, `timeout_ms`, optional `approval`/`policy_version`/`utf8_text_max_bytes`); the model cannot choose or change the Worker |
 
 API keys are never accepted in values: presets read `OPENAI_API_KEY` /
 `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`; custom endpoints read `PA_V2_API_KEY` or the
 variable named by `PA_V2_API_KEY_ENV`. If that variable is missing, empty, or has
 surrounding whitespace, startup fails with a message naming the provider and the
 variable only. There is no fabricated/echo fallback model.
+
+### Embedded Worker gateway (optional)
+
+With `PA_V2_WORKER_GATEWAY=1` and `PA_V2_WORKER_TOOLS_FILE=...`, `run_from_env`
+starts a durable `BrainGrpcServer` plus `WorkerToolBackend` before opening the
+HTTP listener, and closes the gateway after HTTP exits or on service/auth/bind
+startup errors. Brain settings reuse the `PA_V2_BRAIN_*` contract of
+`personal-agent-v2-brain` (bind, durable SQLite, pairing/pre-provisioned
+credential, TLS/mTLS); here `PA_V2_BRAIN_DB` is mandatory so Worker state is
+never memory-only. The Brain gRPC TLS files are independent of the HTTP TLS
+termination in front of the API.
+
+Tool declarations bind one explicit `target_worker_id` and are loaded once at
+startup; malformed or empty files fail startup. Use `approval: "required"` for
+shell tools unless a pre-authorized, narrow tool is intended. `deploy/v2/worker-tools.example.json`
+shows an argv-based local shell declaration. A Worker still runs the existing
+`personal-agent-v2-worker run` binary and connects outbound to `PA_V2_BRAIN_BIND`
+(same address as the embedded gateway's gRPC listener, default `127.0.0.1:50071`).
 
 ### Examples
 

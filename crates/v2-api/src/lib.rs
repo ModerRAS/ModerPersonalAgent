@@ -167,6 +167,7 @@ pub mod http;
 pub mod provider;
 pub mod service;
 mod web;
+pub mod worker_gateway;
 pub mod worker_tools;
 
 pub use auth::{
@@ -184,6 +185,10 @@ pub use service::{
     init_tracing, run_from_env, serve, serve_from_env, serve_with_shutdown, V2App, V2Config,
     V2ServerConfig, V2Service, DEFAULT_BIND, DEFAULT_SYSTEM_PROMPT, ENV_API_TOKEN, ENV_BIND,
     ENV_DATA_DIR, ENV_SYSTEM_PROMPT,
+};
+pub use worker_gateway::{
+    load_worker_tools, WorkerGatewayConfig, WorkerGatewayRuntime, ENV_WORKER_GATEWAY,
+    ENV_WORKER_TOOLS_FILE,
 };
 pub use worker_tools::{
     WorkerArtifactDelivery, WorkerTool, WorkerToolApproval, WorkerToolBackend,

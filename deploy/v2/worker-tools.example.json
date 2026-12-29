@@ -1,0 +1,27 @@
+[
+  {
+    "name": "worker_shell",
+    "description": "Run an argv command on the explicitly targeted V2 Worker (worker-1). Workspace/cwd and OS policy are enforced by the Worker.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "argv": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1
+        },
+        "cwd": { "type": "string" },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "clear_env": { "type": "boolean" }
+      },
+      "required": ["argv"]
+    },
+    "target_worker_id": "worker-1",
+    "timeout_ms": 60000,
+    "approval": "required",
+    "policy_version": "v1"
+  }
+]

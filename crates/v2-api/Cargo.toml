@@ -26,6 +26,7 @@ include_dir = "0.7"
 personal-agent-agent-loop.workspace = true
 personal-agent-engine = { path = "../engine" }
 personal-agent-pi-ai.workspace = true
+personal-agent-v2-node = { path = "../v2-node" }
 personal-agent-worker-v2 = { path = "../worker-v2" }
 serde.workspace = true
 serde_json.workspace = true

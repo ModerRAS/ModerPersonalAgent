@@ -290,6 +290,30 @@ impl V2Service {
         Self::from_provider_config(config, provider).await
     }
 
+    /// Build a real service and install the given Worker tool backend. Used
+    /// by [`run_from_env`] when the embedded Worker gateway is enabled.
+    pub async fn from_config_with_worker_tools(
+        config: V2Config,
+        worker_tools: Arc<WorkerToolBackend>,
+    ) -> Result<Self> {
+        let provider = build_provider(&config.provider)?;
+        let engine = Engine::open(EngineOptions::new(&config.data_dir))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to open V2 data directory {} (it must be a clean V2 data directory, not a V1 database)",
+                    config.data_dir.display()
+                )
+            })?;
+        let model: Arc<dyn ModelClient> = Arc::new(ProviderModelClient::new(provider));
+        Ok(Self::with_worker_tools(
+            engine,
+            model,
+            config.system_prompt,
+            worker_tools,
+        ))
+    }
+
     /// Same as [`V2Service::from_config`], but resolves credentials/selector
     /// values from an injected in-memory environment (tests, embedders).
     pub async fn from_config_with_env(config: V2Config, env: &MemoryEnv) -> Result<Self> {
@@ -468,15 +492,42 @@ pub async fn run_from_env() -> Result<()> {
         session_auth,
         service: service_config,
     } = config;
+    let gateway_config = crate::worker_gateway::WorkerGatewayConfig::from_env()?;
+    let mut gateway = match gateway_config {
+        Some(gateway_config) => {
+            Some(crate::worker_gateway::WorkerGatewayRuntime::start(gateway_config).await?)
+        }
+        None => None,
+    };
     // Build the service before binding so bad provider config never opens a port.
-    let mut service = V2Service::from_config(service_config)
-        .await?
-        .with_optional_api_token(api_token);
+    let built_service = match &gateway {
+        Some(runtime) => {
+            V2Service::from_config_with_worker_tools(service_config, runtime.backend()).await
+        }
+        None => V2Service::from_config(service_config).await,
+    };
+    let mut service = match built_service {
+        Ok(service) => service.with_optional_api_token(api_token),
+        Err(error) => {
+            if let Some(gateway) = gateway.take() {
+                gateway.shutdown().await;
+            }
+            return Err(error);
+        }
+    };
     if let Some(session_auth) = session_auth {
         let operator = session_auth.operator.clone();
         let secure_cookie = session_auth.secure_cookie;
         let session_ttl_secs = session_auth.session_ttl_secs;
-        service = service.with_session_auth(session_auth)?;
+        service = match service.with_session_auth(session_auth) {
+            Ok(service) => service,
+            Err(error) => {
+                if let Some(gateway) = gateway.take() {
+                    gateway.shutdown().await;
+                }
+                return Err(error);
+            }
+        };
         tracing::info!(
             %operator,
             secure_cookie,
@@ -484,10 +535,22 @@ pub async fn run_from_env() -> Result<()> {
             "operator session authentication enabled"
         );
     }
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind {addr}; set {ENV_BIND} to another address"))?;
-    serve_with_shutdown(service, listener, shutdown_signal()).await
+    let listener = match TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            if let Some(gateway) = gateway.take() {
+                gateway.shutdown().await;
+            }
+            return Err(error).with_context(|| {
+                format!("failed to bind {addr}; set {ENV_BIND} to another address")
+            });
+        }
+    };
+    let result = serve_with_shutdown(service, listener, shutdown_signal()).await;
+    if let Some(gateway) = gateway.take() {
+        gateway.shutdown().await;
+    }
+    result
 }
 
 /// Alias for [`run_from_env`] for hosts that name the entry point `serve_*`.
