@@ -380,7 +380,9 @@ no wildcard origin or credential-sharing policy is added.
   existing threads through paginated `GET /v2/threads` (latest thread
   auto-selected, older threads selectable), and the current thread's recent
   runs are refreshed from `GET /v2/threads/{id}/runs` alongside messages and
-  pending approvals.
+  pending approvals. The console header visibly marks V2 as single-operator mode
+  (one password/token with full privileges); production security boundaries and
+  acceptance evidence live in [`docs/V2_SECURITY.md`](../../docs/V2_SECURITY.md).
 
 ## Server-Sent Events stream
 

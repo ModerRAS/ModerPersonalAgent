@@ -148,6 +148,22 @@ mod tests {
         assert_console_security_headers(response.headers());
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(bytes.as_ref(), file.contents());
+        let script = WEB
+            .get_dir("assets")
+            .expect("web/dist/assets exists")
+            .files()
+            .find(|file| {
+                file.path()
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    == Some("js")
+            })
+            .expect("web/dist/assets has a JS bundle");
+        let script = String::from_utf8_lossy(script.contents());
+        assert!(
+            script.contains("单操作员模式"),
+            "V2 console must disclose the single-operator boundary"
+        );
     }
 
     #[tokio::test]

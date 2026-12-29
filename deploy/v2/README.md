@@ -258,7 +258,7 @@ curl -fsS https://<PA_V2_SITE_ADDRESS>/healthz   # 期望 runtime=v2
 
 * **TLS 由 Caddy 终止 HTTP**；`personal-agent-v2` 自身不监听 HTTPS。若绕过本 Compose 直接把 8080 暴露公网，Cookie/凭据将暴露；不要把 `brain` 的 8080 发布到公网。
 * **gRPC 的 TLS 必须显式配置在 `service.env`**（`PA_V2_BRAIN_TLS_CERT_FILE` + `_KEY_FILE`，可选 `_CLIENT_CA_FILE` 启用 mTLS）；未配置时 50071 为明文，仅适合本机/受信网络。CI 生产冒烟 `scripts/smoke_v2_service.sh` 已用临时 CA 与 `127.0.0.1/localhost` SAN 证书验证内嵌网关 TLS 及 Worker `https://` + CA 校验；公网域名证书需在目标主机验证。
-* **单操作员**：仅一个 `PA_V2_AUTH_PASSWORD` / 操作员身份；没有 RBAC、多租户、密码找回/改密接口或独立审计表（见 `crates/v2-api/README.md` Security boundaries）。
+* **单操作员**：仅一个 `PA_V2_AUTH_PASSWORD` / 操作员身份或一个 `PA_V2_API_TOKEN`；没有 RBAC、多租户、密码找回/改密接口或独立审计表。V2 控制台 header 固定显示“单操作员模式 · 单一密码/Token 拥有全部权限”。完整边界、验收清单与残余风险见 [`docs/V2_SECURITY.md`](../../docs/V2_SECURITY.md)（实现细节见 `crates/v2-api/README.md` Security boundaries）。
 * **Worker 配对码管理仍是边界**：配对码由 `service.env` 预置并单次消费，Brain 没有内置配对 TTL、限流或吊销 API；务必使用高熵随机值、限制 `service.env` 权限、首次配对成功后立即移除该变量。Worker 凭据轮换也需手工完成。
 * **自动发布（需 GitHub Secrets）：** `deploy-v2.yml` 在推送 `v2-prod-*` tag 或手动触发时构建 `Dockerfile.v2.service` 并推送 GHCR，SSH 到服务器同步 Compose/Caddyfile、登录 GHCR、`compose up -d` 并等待健康检查，失败自动回退上一个镜像。必须在仓库 Secrets 配置 `V2_DEPLOY_HOST`、`V2_DEPLOY_USER`、`V2_DEPLOY_PATH`、`V2_DEPLOY_SSH_KEY`，可选 `V2_DEPLOY_PORT`（默认 22）与 `V2_DEPLOY_KNOWN_HOSTS`（不填则 `ssh-keyscan`）。同步到服务器的 `prod.env`/`service.env`/`worker-tools.json`/`secrets` 不会被工作流覆盖，需按第 9 节预先准备；首次真实发布仍需在目标主机联调。
 * **Worker 发布包：** `release-v2-worker.yml` 在 `v2-prod-*` tag 或手动触发时用 Linux/Windows runner 构建 `personal-agent-v2-worker`，上传 `personal-agent-v2-worker-linux-x86_64.tar.gz` / `personal-agent-v2-worker-windows-x86_64.zip` 到 GitHub Release 并生成 `SHA256SUMS.txt`。二进制未签名；Windows 可能显示 SmartScreen 提示。

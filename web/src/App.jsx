@@ -384,7 +384,12 @@ export function App() {
   return (
     <>
       <header>
-        <h1>Personal Agent</h1>
+        <div className="brand">
+          <h1>Personal Agent</h1>
+          {mode === "v2" ? (
+            <p className="operator-boundary">单操作员模式 · 单一密码/Token 拥有全部权限</p>
+          ) : null}
+        </div>
         {signedIn ? (
           <nav>
             {visibleViews.map(([id, label]) => (

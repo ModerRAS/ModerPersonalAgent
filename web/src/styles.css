@@ -5,6 +5,8 @@ header { display: flex; justify-content: space-between; align-items: center; gap
 nav { display: flex; flex-wrap: wrap; gap: 8px; }
 header button { border-color: transparent; }
 h1 { font-size: 1.2rem; margin: 0; }
+.brand { display: grid; gap: 2px; }
+.operator-boundary { margin: 0; color: #d6cfc3; font-size: 0.78rem; }
 h2 { font-size: 1rem; margin: 0 0 8px; }
 main { display: grid; gap: 16px; max-width: 960px; }
 form, .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
