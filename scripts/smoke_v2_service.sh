@@ -17,6 +17,15 @@ JAR=""
 CRED_DIR=""
 WORKER_NAME=""
 HEALTH_BODY=""
+TLS_DIR="deploy/v2/secrets"
+TLS_CA_CERT="${TLS_DIR}/smoke-ca.crt"
+TLS_CA_KEY="${TLS_DIR}/smoke-ca.key"
+TLS_SERVER_CERT="${TLS_DIR}/smoke-server.crt"
+TLS_SERVER_KEY="${TLS_DIR}/smoke-server.key"
+TLS_SERVER_CSR="${TLS_DIR}/smoke-server.csr"
+TLS_EXT="${TLS_DIR}/smoke-server.ext"
+TLS_MARKER="${TLS_DIR}/smoke-ca.srl"
+TLS_CREATED=0
 
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 section() { printf '\n== %s ==\n' "$*"; }
@@ -36,6 +45,9 @@ cleanup() {
   if [[ -n "$JAR" ]]; then rm -f "$JAR"; fi
   if [[ -n "$HEALTH_BODY" ]]; then rm -f "$HEALTH_BODY"; fi
   if [[ -n "$CRED_DIR" ]]; then rm -rf "$CRED_DIR"; fi
+  if [[ "$TLS_CREATED" == 1 ]]; then
+    rm -f "$TLS_CA_CERT" "$TLS_CA_KEY" "$TLS_SERVER_CERT" "$TLS_SERVER_KEY" "$TLS_SERVER_CSR" "$TLS_EXT" "$TLS_MARKER"
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -51,6 +63,29 @@ cp deploy/v2/worker-tools.example.json "$TOOLS_FILE"
 # Tool definitions are not secrets; the non-root service user (UID 10002)
 # must be able to read the read-only bind mount.
 chmod 644 "$TOOLS_FILE"
+
+# Ephemeral CA and server certificate for the embedded Worker gRPC gateway.
+# The certificate has an IP SAN so a Worker on the host can verify it while
+# connecting to https://127.0.0.1:<port>. Files are world-readable only for
+# this disposable smoke (the production image runs as UID 10002).
+for f in "$TLS_CA_CERT" "$TLS_CA_KEY" "$TLS_SERVER_CERT" "$TLS_SERVER_KEY" "$TLS_SERVER_CSR" "$TLS_EXT" "$TLS_MARKER"; do
+  [[ ! -e "$f" ]] || die "refusing to overwrite $f"
+done
+TLS_CREATED=1
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TLS_CA_KEY" -out "$TLS_CA_CERT" -days 2 \
+  -subj '/CN=Personal Agent Smoke CA' -addext 'basicConstraints=critical,CA:TRUE' \
+  -addext 'keyUsage=critical,keyCertSign,cRLSign' >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes -keyout "$TLS_SERVER_KEY" -out "$TLS_SERVER_CSR" \
+  -subj '/CN=127.0.0.1' >/dev/null 2>&1
+cat > "$TLS_EXT" <<'EOF'
+subjectAltName=IP:127.0.0.1,DNS:localhost
+extendedKeyUsage=serverAuth
+keyUsage=critical,digitalSignature,keyEncipherment
+basicConstraints=critical,CA:FALSE
+EOF
+openssl x509 -req -in "$TLS_SERVER_CSR" -CA "$TLS_CA_CERT" -CAkey "$TLS_CA_KEY" \
+  -CAcreateserial -out "$TLS_SERVER_CERT" -days 2 -extfile "$TLS_EXT" >/dev/null 2>&1
+chmod 644 "$TLS_CA_CERT" "$TLS_SERVER_CERT" "$TLS_SERVER_KEY"
 
 # Distinct free loopback host ports for HTTP (through Caddy), unused HTTPS mapping
 # and the embedded Worker gRPC gateway.
@@ -85,6 +120,8 @@ PA_V2_AUTH_OPERATOR=smoke-operator
 PA_V2_AUTH_COOKIE_SECURE=false
 PA_V2_BRAIN_PAIRING_CODE=${PAIRING_CODE}
 PA_V2_BRAIN_PAIRING_WORKER=worker-1
+PA_V2_BRAIN_TLS_CERT_FILE=/run/secrets/smoke-server.crt
+PA_V2_BRAIN_TLS_KEY_FILE=/run/secrets/smoke-server.key
 EOF
 umask 022
 
@@ -141,10 +178,14 @@ done
 
 CRED_DIR="$(mktemp -d)"
 chmod 0777 "$CRED_DIR"
+cp "$TLS_CA_CERT" "${CRED_DIR}/smoke-ca.crt"
+chmod 644 "${CRED_DIR}/smoke-ca.crt"
 WORKER_NAME="pa-v2-prod-smoke-worker-$$"
 docker run -d --name "$WORKER_NAME" --network host \
   -v "${CRED_DIR}:/credentials" \
-  -e "PA_V2_WORKER_BRAIN_URL=http://127.0.0.1:${GRPC_PORT}" \
+  -e "PA_V2_WORKER_BRAIN_URL=https://127.0.0.1:${GRPC_PORT}" \
+  -e 'PA_V2_WORKER_TLS_CA_FILE=/credentials/smoke-ca.crt' \
+  -e 'PA_V2_WORKER_TLS_DOMAIN=localhost' \
   -e 'PA_V2_WORKER_ID=worker-1' \
   -e "PA_V2_WORKER_PAIRING_CODE=${PAIRING_CODE}" \
   -e 'PA_V2_WORKER_CREDENTIAL_FILE=/credentials/worker-credential.json' \
@@ -172,7 +213,7 @@ done
 [[ "$credential_ok" == 1 ]] || die 'Worker did not persist a paired credential'
 running="$(docker inspect --format '{{.State.Running}}' "$WORKER_NAME")"
 [[ "$running" == true ]] || die 'Worker container is not running after pairing'
-docker logs "$WORKER_NAME" 2>&1 | grep -q 'personal-agent-v2-worker: starting brain_scheme=http' || die 'Worker starting log line missing'
+docker logs "$WORKER_NAME" 2>&1 | grep -q 'personal-agent-v2-worker: starting brain_scheme=https' || die 'Worker starting log line missing brain_scheme=https'
 
 section 'graceful brain stop'
 compose stop -t 30 brain >/dev/null
@@ -185,4 +226,4 @@ for _ in $(seq 1 30); do
 done
 [[ "$running" == false && "$exit_code" == 0 ]] || die "brain graceful stop failed (running=$running exit=$exit_code)"
 
-printf '\nPASS: production V2 service image, Caddy proxy, auth boundary, embedded Worker gateway and pairing credential OK\n'
+printf '\nPASS: production V2 service image, Caddy proxy, auth boundary, embedded Worker gateway TLS and pairing credential OK\n'
