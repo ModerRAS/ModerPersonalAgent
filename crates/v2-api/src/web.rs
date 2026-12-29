@@ -6,13 +6,17 @@
 //! all `/v2` control-plane routes remain authenticated by their own layer.
 
 use axum::extract::Path;
-use axum::http::{header, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use include_dir::{include_dir, Dir};
 
 use crate::error::ApiError;
 
 static WEB: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../web/dist");
+
+const CONSOLE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+const CONSOLE_PERMISSIONS_POLICY: &str =
+    "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
 
 /// `GET /` and `GET /console`: the tracked React console entry page.
 pub(crate) async fn console_page() -> Result<Response, ApiError> {
@@ -51,9 +55,13 @@ fn web_response(path: &str) -> Result<Response, ApiError> {
     Ok((
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ("content-type", content_type),
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+            ("content-security-policy", CONSOLE_CSP),
+            ("permissions-policy", CONSOLE_PERMISSIONS_POLICY),
         ],
         file.contents(),
     )
@@ -78,6 +86,20 @@ fn content_type(path: &str) -> &'static str {
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+    use axum::http::header;
+
+    fn assert_console_security_headers(headers: &header::HeaderMap) {
+        let value = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        assert_eq!(value("cache-control"), Some("no-store"));
+        assert_eq!(value("x-content-type-options"), Some("nosniff"));
+        assert_eq!(value("x-frame-options"), Some("DENY"));
+        assert_eq!(value("referrer-policy"), Some("no-referrer"));
+        assert_eq!(value("content-security-policy"), Some(CONSOLE_CSP));
+        assert_eq!(
+            value("permissions-policy"),
+            Some(CONSOLE_PERMISSIONS_POLICY)
+        );
+    }
 
     #[tokio::test]
     async fn console_and_assets_are_served_from_embedded_dist() {
@@ -92,6 +114,7 @@ mod tests {
             response.headers()[header::X_CONTENT_TYPE_OPTIONS],
             "nosniff"
         );
+        assert_console_security_headers(response.headers());
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("assets/"), "{html}");
@@ -122,6 +145,7 @@ mod tests {
             response.headers()[header::X_CONTENT_TYPE_OPTIONS],
             "nosniff"
         );
+        assert_console_security_headers(response.headers());
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(bytes.as_ref(), file.contents());
     }

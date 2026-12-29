@@ -70,8 +70,8 @@ The `200` JSON object is `{"effect_key": ..., "status": "not_enqueued" | "non_te
 | Method | Path | Request | Success |
 | --- | --- | --- | --- |
 | GET | `/healthz` | — | `200 {status:"ok",runtime:"v2",db:"ok",version}` (never requires a token) |
-| GET | `/` or `/console` | — | `200` embedded React console `index.html` (public so the login page can load; `Cache-Control: no-store`) |
-| GET | `/assets/*path` | safe nested relative path | `200` embedded asset with `text/javascript` or `text/css` content type; missing, traversal-shaped or unsafe paths are a JSON `404 not_found` |
+| GET | `/` or `/console` | — | `200` embedded React console `index.html` (public so the login page can load); `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, a self-only CSP and a permissions policy |
+| GET | `/assets/*path` | safe nested relative path | `200` embedded asset with `text/javascript` or `text/css` content type and the same console security headers; missing, traversal-shaped or unsafe paths are a JSON `404 not_found` |
 | POST | `/v2/session` | `{password}` (4 KB body cap, no auth or CSRF needed) | `200 {operator, csrf_token, expires_at}` + `Set-Cookie: pa_session` (HttpOnly) and `pa_csrf`; see below |
 | GET | `/v2/session` | cookie session or static bearer | `200 {authenticated:true, auth_required, auth_mode, operator, expires_at, csrf_token}`; unauthenticated is `401 unauthorized` JSON |
 | DELETE | `/v2/session` | cookie session + `X-CSRF-Token` | `200 {"status":"logged_out"}`, revokes the session row and clears both cookies with `Max-Age=0` |

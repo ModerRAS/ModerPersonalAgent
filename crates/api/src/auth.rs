@@ -316,8 +316,19 @@ fn web_response(path: &str) -> Response {
     };
     (
         [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-store"),
+            ("content-type", content_type),
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+            (
+                "content-security-policy",
+                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+            ),
+            (
+                "permissions-policy",
+                "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+            ),
         ],
         file.contents(),
     )
@@ -339,4 +350,34 @@ fn cookie_value(value: &str) -> Result<header::HeaderValue, ApiError> {
         }
         .into()
     })
+}
+
+#[cfg(test)]
+mod web_security_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn console_html_carries_security_headers() {
+        let response = console_page().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        let value = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        assert_eq!(value("content-type"), Some("text/html; charset=utf-8"));
+        assert_eq!(value("cache-control"), Some("no-store"));
+        assert_eq!(value("x-content-type-options"), Some("nosniff"));
+        assert_eq!(value("x-frame-options"), Some("DENY"));
+        assert_eq!(value("referrer-policy"), Some("no-referrer"));
+        assert_eq!(
+            value("content-security-policy"),
+            Some("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+        );
+        assert_eq!(
+            value("permissions-policy"),
+            Some("camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("assets/"), "{html}");
+    }
 }
