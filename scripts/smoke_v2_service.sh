@@ -48,7 +48,9 @@ command -v python3 >/dev/null || die 'python3 is required for JSON assertions'
 command -v openssl >/dev/null || die 'openssl is required for random smoke secrets'
 mkdir -p deploy/v2/secrets
 cp deploy/v2/worker-tools.example.json "$TOOLS_FILE"
-chmod 600 "$TOOLS_FILE"
+# Tool definitions are not secrets; the non-root service user (UID 10002)
+# must be able to read the read-only bind mount.
+chmod 644 "$TOOLS_FILE"
 
 # Distinct free loopback host ports for HTTP (through Caddy), unused HTTPS mapping
 # and the embedded Worker gRPC gateway.

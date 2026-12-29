@@ -237,12 +237,14 @@ sudo systemctl enable --now personal-agent-v2-brain.service personal-agent-v2-wo
 cp deploy/v2/prod.env.example deploy/v2/prod.env
 cp deploy/v2/service.env.example deploy/v2/service.env
 cp deploy/v2/worker-tools.example.json deploy/v2/worker-tools.json
-chmod 600 deploy/v2/prod.env deploy/v2/service.env deploy/v2/worker-tools.json
+chmod 600 deploy/v2/prod.env deploy/v2/service.env
+chmod 644 deploy/v2/worker-tools.json   # 非密钥；容器以 UID 10002 只读挂载，需可读
 mkdir -p deploy/v2/secrets
 # 编辑 prod.env：PA_V2_IMAGE / PA_V2_SITE_ADDRESS / 发布端口 / Caddy 镜像
 # 编辑 service.env：模型 Provider 与 API key、PA_V2_AUTH_PASSWORD、Worker 配对码
 # 若公网发布 50071：生成服务器证书/私钥与可选客户端 CA，放入 deploy/v2/secrets/，
 # 并在 service.env 设置 PA_V2_BRAIN_TLS_CERT_FILE / _KEY_FILE / 可选 _CLIENT_CA_FILE。
+# TLS 文件同样需容器 UID 10002 可读（例如 chown 10002:10002 后私钥 600、证书/CA 644）。
 docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml up -d --build
 docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml ps
 curl -fsS https://<PA_V2_SITE_ADDRESS>/healthz   # 期望 runtime=v2
