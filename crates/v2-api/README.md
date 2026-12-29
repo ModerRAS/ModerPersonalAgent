@@ -376,7 +376,11 @@ no wildcard origin or credential-sharing policy is added.
   switches to the `/v2` contract when `/healthz` reports `runtime:"v2"`; this
   does not change the default `PA_RUNTIME` cutover (still V1) and V2 mode
   intentionally exposes only the workbench until artifact/secret/audit and
-  system-prompt APIs exist.
+  system-prompt APIs exist. In V2 workbench mode, selecting an Agent loads its
+  existing threads through paginated `GET /v2/threads` (latest thread
+  auto-selected, older threads selectable), and the current thread's recent
+  runs are refreshed from `GET /v2/threads/{id}/runs` alongside messages and
+  pending approvals.
 
 ## Server-Sent Events stream
 

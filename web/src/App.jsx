@@ -42,6 +42,8 @@ export function App() {
   const [prompt, setPrompt] = useState("只根据用户消息回答。");
   const [agentId, setAgentId] = useState("");
   const [threadId, setThreadId] = useState("");
+  const [threads, setThreads] = useState([]);
+  const [runs, setRuns] = useState([]);
   const [message, setMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [approvals, setApprovals] = useState([]);
@@ -143,6 +145,32 @@ export function App() {
     return rawApi(method, path.replace(/^\/api\/v1/, "/v2"), body);
   }
 
+  async function fetchV2Threads(ownerId) {
+    const rows = [];
+    let cursor = "";
+    do {
+      const query = new URLSearchParams({ owner_agent_id: ownerId, limit: "200" });
+      if (cursor) query.set("cursor", cursor);
+      const page = await rawApi("GET", `/v2/threads?${query}`);
+      rows.push(...(page?.threads || []));
+      cursor = page?.next_cursor || "";
+    } while (cursor);
+    return rows;
+  }
+
+  async function fetchV2ThreadRuns(id) {
+    const rows = [];
+    let cursor = "";
+    do {
+      const query = new URLSearchParams({ limit: "200" });
+      if (cursor) query.set("cursor", cursor);
+      const page = await rawApi("GET", `/v2/threads/${id}/runs?${query}`);
+      rows.push(...(page?.runs || []));
+      cursor = page?.next_cursor || "";
+    } while (cursor);
+    return rows;
+  }
+
   async function refresh(currentCsrf = csrf) {
     const nextAgents = await api("GET", "/api/v1/agents");
     setAgents(nextAgents);
@@ -206,11 +234,68 @@ export function App() {
   }, [mode]);
 
   useEffect(() => {
-    if (!threadId) return;
+    if (!threadId) {
+      setMessages([]);
+      return;
+    }
     api("GET", `/api/v1/threads/${threadId}/messages`)
       .then(setMessages)
       .catch((err) => setError(err.message));
   }, [threadId, mode]);
+
+  useEffect(() => {
+    if (
+      mode !== "v2" ||
+      !session ||
+      (session.auth_required && !session.authenticated)
+    ) {
+      setThreads([]);
+      return;
+    }
+    if (!agentId) {
+      setThreads([]);
+      setThreadId("");
+      return;
+    }
+    let active = true;
+    fetchV2Threads(agentId)
+      .then((rows) => {
+        if (!active) return;
+        setThreads(rows);
+        setThreadId((current) =>
+          rows.some((thread) => thread.id === current) ? current : rows.at(-1)?.id || "",
+        );
+      })
+      .catch((err) => {
+        if (active) setError(err.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode, session, agentId]);
+
+  useEffect(() => {
+    if (
+      mode !== "v2" ||
+      !threadId ||
+      !session ||
+      (session.auth_required && !session.authenticated)
+    ) {
+      setRuns([]);
+      return;
+    }
+    let active = true;
+    fetchV2ThreadRuns(threadId)
+      .then((rows) => {
+        if (active) setRuns(rows);
+      })
+      .catch((err) => {
+        if (active) setError(err.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode, threadId, session]);
 
   useEffect(() => {
     if (mode !== "v1" || !session || (session.auth_required && !session.authenticated)) return;
@@ -230,6 +315,12 @@ export function App() {
       try {
         const nextMessages = await api("GET", `/api/v1/threads/${threadId}/messages`);
         if (active) setMessages(nextMessages);
+      } catch {
+        // A later poll retries transient Engine or network failures.
+      }
+      try {
+        const nextRuns = await fetchV2ThreadRuns(threadId);
+        if (active) setRuns(nextRuns);
       } catch {
         // A later poll retries transient Engine or network failures.
       }
@@ -267,6 +358,8 @@ export function App() {
     await api("DELETE", "/api/v1/session");
     setCsrf("");
     setThreadId("");
+    setThreads([]);
+    setRuns([]);
     setSession({ auth_required: true, authenticated: false });
   }
 
@@ -376,7 +469,15 @@ export function App() {
                 <div className="row">
                   <label>
                     Agent
-                    <select value={agentId} onChange={(event) => setAgentId(event.target.value)}>
+                    <select
+                      value={agentId}
+                      onChange={(event) => {
+                        setAgentId(event.target.value);
+                        setThreadId("");
+                        setMessages([]);
+                        setRuns([]);
+                      }}
+                    >
                       {agents.map((agent) => (
                         <option key={agent.id} value={agent.id}>{agent.name}</option>
                       ))}
@@ -389,6 +490,9 @@ export function App() {
                       try {
                         const thread = await api("POST", "/api/v1/threads", { agent_id: agentId });
                         setThreadId(thread.id);
+                        setMessages([]);
+                        setRuns([]);
+                        setThreads((current) => [thread, ...current.filter((item) => item.id !== thread.id)]);
                       } catch (err) {
                         setError(err.message);
                       }
@@ -396,6 +500,19 @@ export function App() {
                   >
                     新对话
                   </button>
+                  {mode === "v2" ? (
+                    <label>
+                      已有对话
+                      <select value={threadId} onChange={(event) => setThreadId(event.target.value)}>
+                        <option value="">选择对话</option>
+                        {threads.map((thread) => (
+                          <option key={thread.id} value={thread.id}>
+                            {thread.id.slice(0, 8)} · {thread.purpose || "对话"}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
                 </div>
                 <label>
                   消息
@@ -419,6 +536,21 @@ export function App() {
                   发送
                 </button>
                 <p className="muted">{threadId ? `对话 ${threadId}` : ""}</p>
+                {mode === "v2" && threadId ? (
+                  <div>
+                    <p className="muted">最近运行</p>
+                    {runs.length === 0 ? <p className="muted">还没有运行</p> : (
+                      <ul>
+                        {[...runs].reverse().slice(0, 5).map((run) => (
+                          <li key={run.id}>
+                            {run.id.slice(0, 8)} · {run.status}
+                            {run.terminal_reason ? ` · ${run.terminal_reason}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ) : null}
                 <div>
                   {messages.map((item) => (
                     <pre key={item.id}>{item.role}： {item.content}</pre>
