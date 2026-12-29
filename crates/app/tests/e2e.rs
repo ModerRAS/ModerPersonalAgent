@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -282,8 +283,62 @@ fn bin_path() -> &'static str {
 }
 
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    // Child processes need a port they can bind after this helper returns.
+    // Asking the OS for `:0` and immediately dropping the probe races with
+    // other parallel e2e tests and OS ephemeral allocations. Allocate from a
+    // private sequential block disjoint from the host's ephemeral range.
+    static NEXT_PORT: AtomicU32 = AtomicU32::new(0);
+    let (base, end) = test_loopback_port_range();
+    let span = u32::from(end - base) + 1;
+    for _ in 0..span {
+        let slot = NEXT_PORT.fetch_add(1, Ordering::Relaxed) % span;
+        let port = base + slot as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free loopback port in the private {base}..={end} e2e range");
+}
+
+fn test_loopback_port_range() -> (u16, u16) {
+    const PREFERRED_LOW: u16 = 20_000;
+    const PREFERRED_HIGH: u16 = 31_999;
+    let ephemeral: Option<(u16, u16)> = {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+                .ok()
+                .and_then(|text| {
+                    let mut fields = text.split_whitespace();
+                    let low = fields.next()?.parse::<u16>().ok()?;
+                    let high = fields.next()?.parse::<u16>().ok()?;
+                    (low <= high).then_some((low, high))
+                })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    };
+    let Some((low, high)) = ephemeral else {
+        return (PREFERRED_LOW, PREFERRED_HIGH);
+    };
+    if high < PREFERRED_LOW || low > PREFERRED_HIGH {
+        return (PREFERRED_LOW, PREFERRED_HIGH);
+    }
+    if low > PREFERRED_LOW {
+        return (PREFERRED_LOW, low - 1);
+    }
+    if high < PREFERRED_HIGH {
+        return (high + 1, PREFERRED_HIGH);
+    }
+    if low > 10_000 {
+        return (10_000, low - 1);
+    }
+    if high < 65_535 {
+        return (high + 1, 65_535);
+    }
+    (PREFERRED_LOW, PREFERRED_HIGH)
 }
 
 fn http_client() -> reqwest::Client {

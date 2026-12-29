@@ -44,6 +44,8 @@ struct NodeChild {
     child: Option<Child>,
     stdout: Arc<Mutex<Vec<String>>>,
     stderr: Arc<Mutex<Vec<String>>>,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl NodeChild {
@@ -65,13 +67,15 @@ impl NodeChild {
         let mut child = command
             .spawn()
             .unwrap_or_else(|error| panic!("failed to spawn {label}: {error}"));
-        let stdout = collect_lines(child.stdout.take().expect("stdout pipe"));
-        let stderr = collect_lines(child.stderr.take().expect("stderr pipe"));
+        let (stdout, stdout_reader) = collect_lines(child.stdout.take().expect("stdout pipe"));
+        let (stderr, stderr_reader) = collect_lines(child.stderr.take().expect("stderr pipe"));
         Self {
             label,
             child: Some(child),
             stdout,
             stderr,
+            stdout_reader: Some(stdout_reader),
+            stderr_reader: Some(stderr_reader),
         }
     }
 
@@ -112,6 +116,12 @@ impl NodeChild {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = self.try_wait_status() {
+                if let Some(reader) = self.stdout_reader.take() {
+                    let _ = reader.join();
+                }
+                if let Some(reader) = self.stderr_reader.take() {
+                    let _ = reader.join();
+                }
                 return Some(status);
             }
             if Instant::now() >= deadline {
@@ -135,10 +145,12 @@ impl Drop for NodeChild {
     }
 }
 
-fn collect_lines<R: Read + Send + 'static>(reader: R) -> Arc<Mutex<Vec<String>>> {
+fn collect_lines<R: Read + Send + 'static>(
+    reader: R,
+) -> (Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&lines);
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         for line in BufReader::new(reader).lines() {
             match line {
                 Ok(line) => sink
@@ -149,7 +161,7 @@ fn collect_lines<R: Read + Send + 'static>(reader: R) -> Arc<Mutex<Vec<String>>>
             }
         }
     });
-    lines
+    (lines, reader)
 }
 
 async fn wait_for_line(child: &NodeChild, needle: &str, timeout: Duration) -> Option<String> {

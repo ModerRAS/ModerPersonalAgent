@@ -485,7 +485,11 @@ where
 }
 
 async fn wait_for_status(app: &Router, run_id: &str, expected: &str) -> Value {
-    wait_for_run(app, run_id, Duration::from_secs(10), |run| {
+    // Loaded CI/local runners can briefly starve the actor tasks; a false 10s
+    // timeout here looked like an approval-resume failure even though the
+    // persisted run still progressed. Keep a generous bound while the normal
+    // path returns on the first few polls.
+    wait_for_run(app, run_id, Duration::from_secs(30), |run| {
         run["status"] == expected
     })
     .await
