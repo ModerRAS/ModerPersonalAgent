@@ -233,7 +233,7 @@ section 'offline backup and verify inside service image'
 BACKUP_DIR="$(mktemp -d)"
 chmod 0777 "$BACKUP_DIR"
 compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup" brain --help >/dev/null
-compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup" brain v2-backup --data-dir /data --dest /backup/smoke-backup --json > "$BACKUP_DIR/backup.json"
+compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup" brain v2-backup --data-dir /data/store --dest /backup/smoke-backup --json > "$BACKUP_DIR/backup.json"
 compose run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops -v "$BACKUP_DIR:/backup" brain v2-verify --backup /backup/smoke-backup --json > "$BACKUP_DIR/verify.json"
 python3 - "$BACKUP_DIR/backup.json" "$BACKUP_DIR/verify.json" <<'PY'
 import json

@@ -256,7 +256,7 @@ curl -fsS https://<PA_V2_SITE_ADDRESS>/healthz   # 期望 runtime=v2
 
 ### 备份、校验、恢复与回滚（生产运维）
 
-生产服务镜像同时包含 `personal-agent-v2-ops`，支持离线 `v2-backup` / `v2-verify` / `v2-restore` / `v2-gc`。这些命令必须先停止 `brain`（释放数据目录独占维护租约）；只停止 `proxy` 无效。真实 CI 冒烟已验证镜像内 `v2-backup` 与 `v2-verify`。
+生产服务镜像同时包含 `personal-agent-v2-ops`，支持离线 `v2-backup` / `v2-verify` / `v2-restore` / `v2-gc`。Engine 数据目录为 `/data/store`（维护锁 `/data/.store.maintenance.lock` 落在可写数据卷上），Worker 网关 SQLite 为 `/data/brain.sqlite3`；这两份状态都需要备份。这些命令必须先停止 `brain`（释放数据目录独占维护租约）；只停止 `proxy` 无效。真实 CI 冒烟已验证镜像内 `v2-backup` 与 `v2-verify`。
 
 ```bash
 COMPOSE="docker compose --env-file deploy/v2/prod.env -f docker-compose.v2.prod.yml"
@@ -266,15 +266,17 @@ sudo install -d -o 10002 -g 10002 -m 700 "$BACKUP_DIR"
 # 1) 停止 brain（保留 proxy 和所有卷）
 $COMPOSE stop -t 30 brain
 
-# 2) 备份到宿主目录；容器内路径 /backup/data
+# 2) 备份 Engine 数据目录（/data/store）到宿主目录，并复制 Worker 网关 SQLite
 $COMPOSE run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops \
   -v "$BACKUP_DIR:/backup" brain \
-  v2-backup --data-dir /data --dest /backup/data --json > "$BACKUP_DIR/backup.json"
+  v2-backup --data-dir /data/store --dest /backup/engine --json > "$BACKUP_DIR/backup.json"
+$COMPOSE run --rm --no-deps --entrypoint sh -v "$BACKUP_DIR:/backup" brain \
+  -c 'for f in /data/brain.sqlite3*; do [ -e "$f" ] && cp -a "$f" /backup/; done'
 
 # 3) 只读校验备份（可随时执行）
 $COMPOSE run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops \
   -v "$BACKUP_DIR:/backup:ro" brain \
-  v2-verify --backup /backup/data --json > "$BACKUP_DIR/verify.json"
+  v2-verify --backup /backup/engine --json > "$BACKUP_DIR/verify.json"
 
 # 4) 重新启动服务
 $COMPOSE up -d brain proxy
@@ -293,10 +295,13 @@ $COMPOSE run --rm --no-deps --user root --entrypoint sh \
   -v "$NEW_VOLUME:/restore" brain -c 'chown 10002:10002 /restore && chmod 700 /restore'
 $COMPOSE run --rm --no-deps --entrypoint /usr/local/bin/personal-agent-v2-ops \
   -v "$BACKUP_DIR:/backup:ro" -v "$NEW_VOLUME:/restore" brain \
-  v2-restore --backup /backup/data --dest /restore --json > "$BACKUP_DIR/restore.json"
+  v2-restore --backup /backup/engine --dest /restore/store --json > "$BACKUP_DIR/restore.json"
+$COMPOSE run --rm --no-deps --entrypoint sh \
+  -v "$BACKUP_DIR:/backup:ro" -v "$NEW_VOLUME:/restore" brain \
+  -c 'cp -a /backup/brain.sqlite3* /restore/'
 ```
 
-2. 在 `deploy/v2/prod.env` 设置 `PA_V2_DATA_VOLUME=$NEW_VOLUME`，启动 `brain proxy` 并检查 `/healthz` 与核心读写流程。旧数据卷保持不动；若新卷验证失败，把 `PA_V2_DATA_VOLUME` 改回旧卷名（默认 `personal-agent-v2-prod_v2-brain-data`）后重新 `up -d`。
+2. 在 `deploy/v2/prod.env` 设置 `PA_V2_DATA_VOLUME=$NEW_VOLUME`，启动 `brain proxy` 并检查 `/healthz`、已有线程与 Worker 重连。旧数据卷保持不动；若新卷验证失败，把 `PA_V2_DATA_VOLUME` 改回旧卷名（默认 `personal-agent-v2-prod_v2-brain-data`）后重新 `up -d`。`service.env`、`secrets/` 和 `worker-tools.json` 不在数据卷内，按配置单独备份/恢复。
 
 **应用版本回滚**：自动发布工作流在健康检查失败时会把 `PA_V2_IMAGE` 回退到运行前的上一镜像并再次 `compose up`；手工回滚时把 `prod.env` 的 `PA_V2_IMAGE` 设置为上一 GHCR 镜像 tag/sha，执行 `$COMPOSE up -d --no-build brain proxy`。数据迁移前先做上面的备份；回滚应用版本不会回退数据卷，若数据也已切换，需同时把 `PA_V2_DATA_VOLUME` 指回旧卷。
 
