@@ -154,15 +154,17 @@ CRED_FILE="${CRED_DIR}/worker-credential.json"
 credential_ok=''
 for _ in $(seq 1 60); do
   if [[ -s "$CRED_FILE" ]]; then
-    if python3 - "$CRED_FILE" <<'PY'
+    # The Worker writes its credential as its container UID (0600); read it
+    # through the Worker container instead of requiring host-side read access.
+    if docker exec "$WORKER_NAME" test -s /credentials/worker-credential.json 2>/dev/null &&
+      docker exec "$WORKER_NAME" cat /credentials/worker-credential.json | python3 -c '
 import json
 import sys
-with open(sys.argv[1], encoding="utf-8") as handle:
-    data = json.load(handle)
+data = json.load(sys.stdin)
 assert data.get("worker_id") == "worker-1", "unexpected worker_id"
 credential = data.get("credential")
 assert isinstance(credential, str) and len(credential) >= 32, "missing credential"
-PY
+'
     then credential_ok=1; break; fi
   fi
   sleep 1
