@@ -34,12 +34,12 @@ use crate::auth;
 use crate::dto::{
     AgentDto, AgentListDto, ApprovalDto, ApprovalListDto, BudgetOutstandingDto,
     BudgetReservationDto, BudgetReservationListDto, CreateAgentRequest, CreateThreadRequest,
-    DecideApprovalRequest, GlobalApprovalListDto, HealthDto, ListAgentsQuery, ListApprovalsQuery,
-    ListBudgetReservationsQuery, ListGlobalApprovalsQuery, ListMessagesQuery, ListRunsQuery,
-    ListThreadsQuery, MessageListDto, MessageSearchDto, MessageSearchHitDto, ReserveBudgetRequest,
-    RunDto, RunListDto, SearchMessagesQuery, SettleBudgetRequest, SubmitMessageRequest,
-    SubmitMessageResponse, ThreadDto, ThreadListDto, WorkerToolEffectDto, WorkerToolEffectQuery,
-    WorkerToolEffectResponse,
+    DecideApprovalRequest, GlobalApprovalListDto, GlobalRunListDto, HealthDto, ListAgentsQuery,
+    ListApprovalsQuery, ListBudgetReservationsQuery, ListGlobalApprovalsQuery, ListGlobalRunsQuery,
+    ListMessagesQuery, ListRunsQuery, ListThreadsQuery, MessageListDto, MessageSearchDto,
+    MessageSearchHitDto, ReserveBudgetRequest, RunDto, RunListDto, SearchMessagesQuery,
+    SettleBudgetRequest, SubmitMessageRequest, SubmitMessageResponse, ThreadDto, ThreadListDto,
+    WorkerToolEffectDto, WorkerToolEffectQuery, WorkerToolEffectResponse,
 };
 use crate::error::ApiError;
 use crate::events::{stream_thread_events, SseConfig};
@@ -359,6 +359,7 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         .route("/threads/:id/runs", get(list_runs))
         .route("/threads/:id/events", get(stream_thread_events))
         .route("/search/messages", get(search_messages))
+        .route("/runs", get(list_global_runs))
         .route("/runs/:id", get(get_run))
         .route("/runs/:id/cancel", post(cancel_run))
         .route("/runs/:id/approvals", get(list_run_approvals))
@@ -851,6 +852,81 @@ async fn list_runs(
     let runs = page.items.into_iter().map(RunDto::from).collect();
     Ok(Json(RunListDto {
         thread_id,
+        runs,
+        has_more: page.has_more,
+        next_cursor,
+    }))
+}
+
+/// `GET /v2/runs?thread_id=&status=&limit=&cursor=` -> `GlobalRunListDto`.
+/// Ordered by `(created_at, id)` ascending; keyset cursor pagination with
+/// default limit 100 and max 200. Filters are optional and combined with AND;
+/// an unknown thread filter simply produces an empty page.
+async fn list_global_runs(
+    State(service): State<V2Service>,
+    ApiQuery(query): ApiQuery<ListGlobalRunsQuery>,
+) -> Result<Json<GlobalRunListDto>, ApiError> {
+    let ListGlobalRunsQuery {
+        thread_id,
+        status,
+        limit,
+        cursor,
+    } = query;
+    if thread_id
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "invalid_query",
+            "thread_id must not be empty",
+        ));
+    }
+    let status = match status.as_deref() {
+        Some(value)
+            if matches!(
+                value,
+                "pending"
+                    | "running"
+                    | "waiting"
+                    | "cancelling"
+                    | "completed"
+                    | "failed"
+                    | "cancelled"
+                    | "unknown"
+            ) =>
+        {
+            Some(value.to_owned())
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "invalid_query",
+                "status must be pending, running, waiting, cancelling, completed, failed, cancelled or unknown",
+            ));
+        }
+        None => None,
+    };
+    let limit = parse_limit(limit.as_deref(), MAX_LIST_PAGE_LIMIT)?;
+    let after = cursor.as_deref().map(decode_cursor).transpose()?;
+    let page = service
+        .engine()
+        .list_runs_global_page(
+            thread_id.as_deref(),
+            status.as_deref(),
+            after.as_ref(),
+            limit,
+        )
+        .await?;
+    let next_cursor = if page.has_more {
+        page.items
+            .last()
+            .map(|run| encode_cursor(run.created_at, &run.id))
+    } else {
+        None
+    };
+    let runs = page.items.into_iter().map(RunDto::from).collect();
+    Ok(Json(GlobalRunListDto {
+        thread_id,
+        status,
         runs,
         has_more: page.has_more,
         next_cursor,

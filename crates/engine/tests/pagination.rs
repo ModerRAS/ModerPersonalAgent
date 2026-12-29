@@ -727,6 +727,163 @@ async fn run_and_approval_list_pages_are_bounded_and_stable() {
 }
 
 #[tokio::test]
+async fn global_run_pages_filter_threads_and_status_with_stable_ties() {
+    let (_dir, engine) = open().await;
+    let agent = engine.create_agent("global runs agent").await.unwrap();
+    let first_thread = engine.create_thread(&agent.id, None).await.unwrap();
+    let second_thread = engine.create_thread(&agent.id, None).await.unwrap();
+    for index in 0..3 {
+        engine
+            .submit_user_message(&first_thread.id, format!("first {index}"))
+            .await
+            .unwrap();
+    }
+    for index in 0..2 {
+        engine
+            .submit_user_message(&second_thread.id, format!("second {index}"))
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE runs SET created_at = 800")
+        .execute(&engine.test_db())
+        .await
+        .unwrap();
+    let first_runs = engine.list_runs(&first_thread.id).await.unwrap();
+    let second_runs = engine.list_runs(&second_thread.id).await.unwrap();
+    sqlx::query("UPDATE runs SET status = 'running' WHERE id = ?")
+        .bind(&first_runs[0].id)
+        .execute(&engine.test_db())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
+        .bind(&second_runs[0].id)
+        .execute(&engine.test_db())
+        .await
+        .unwrap();
+    let mut expected: Vec<(i64, String)> = first_runs
+        .iter()
+        .chain(second_runs.iter())
+        .map(|run| (run.created_at, run.id.clone()))
+        .collect();
+    expected.sort();
+    assert_eq!(expected.len(), 5);
+
+    let all = engine
+        .list_runs_global_page(None, None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        all.items
+            .iter()
+            .map(|run| (run.created_at, run.id.clone()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(!all.has_more);
+
+    let first_page = engine
+        .list_runs_global_page(Some(&first_thread.id), None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        first_page
+            .items
+            .iter()
+            .map(|run| run.id.clone())
+            .collect::<Vec<_>>(),
+        first_runs
+            .iter()
+            .map(|run| run.id.clone())
+            .collect::<Vec<_>>()
+    );
+    let running = engine
+        .list_runs_global_page(Some(&first_thread.id), Some("running"), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(running.items.len(), 1);
+    assert_eq!(running.items[0].id, first_runs[0].id);
+    let completed = engine
+        .list_runs_global_page(Some(&second_thread.id), Some("completed"), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(completed.items.len(), 1);
+    assert_eq!(completed.items[0].id, second_runs[0].id);
+    let pending = engine
+        .list_runs_global_page(None, Some("pending"), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(pending.items.len(), 3);
+    let mismatched = engine
+        .list_runs_global_page(Some(&second_thread.id), Some("running"), None, 10)
+        .await
+        .unwrap();
+    assert!(mismatched.items.is_empty());
+    assert!(!mismatched.has_more);
+    let missing = engine
+        .list_runs_global_page(Some("missing-thread"), None, None, 10)
+        .await
+        .unwrap();
+    assert!(missing.items.is_empty());
+
+    let mut collected = Vec::new();
+    let mut sizes = Vec::new();
+    let mut after: Option<ListCursor> = None;
+    for _ in 0..8 {
+        let page = engine
+            .list_runs_global_page(None, None, after.as_ref(), 2)
+            .await
+            .unwrap();
+        sizes.push(page.items.len());
+        collected.extend(
+            page.items
+                .iter()
+                .map(|run| (run.created_at, run.id.clone())),
+        );
+        if !page.has_more {
+            break;
+        }
+        let last = page.items.last().unwrap();
+        after = Some(ListCursor {
+            at: last.created_at,
+            id: last.id.clone(),
+        });
+    }
+    assert_eq!(sizes, vec![2, 2, 1]);
+    assert_eq!(collected, expected);
+
+    for bad in ["", "PENDING", "bogus"] {
+        let error = engine
+            .list_runs_global_page(None, Some(bad), None, 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EngineError::Conflict(_)),
+            "{bad}: {error:?}"
+        );
+    }
+    for bad_thread in ["", "   "] {
+        let error = engine
+            .list_runs_global_page(Some(bad_thread), None, None, 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EngineError::Conflict(_)),
+            "{bad_thread:?}: {error:?}"
+        );
+    }
+    for bad in [0, MAX_LIST_PAGE_LIMIT + 1] {
+        let error = engine
+            .list_runs_global_page(None, None, None, bad)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EngineError::Conflict(_)),
+            "{bad}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn global_approval_pages_filter_status_tie_break_and_reject_invalid_bounds() {
     let (_dir, engine) = open().await;
     let agent = engine.create_agent("approval feed agent").await.unwrap();

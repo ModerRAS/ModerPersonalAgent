@@ -783,6 +783,8 @@ async fn paginated_routes_still_enforce_authentication() {
         format!("/v2/threads?owner_agent_id={}&limit=1", agent.id),
         format!("/v2/threads/{}/runs?limit=1", run_thread.id),
         format!("/v2/runs/{}/approvals?limit=1", submitted.run_id),
+        "/v2/runs?limit=1".to_owned(),
+        "/v2/runs?status=pending&limit=1".to_owned(),
         "/v2/approvals?limit=1".to_owned(),
         "/v2/approvals?status=pending&limit=1".to_owned(),
         "/v2/agents?limit=1".to_owned(),
@@ -997,6 +999,145 @@ async fn global_approvals_are_filtered_ordered_and_keyset_paginated() {
         "status=pending&cursor=",
     ] {
         let (status, body) = get_json(&app, &format!("/v2/approvals?{query}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_query", "{query}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn global_runs_are_filtered_ordered_and_keyset_paginated() {
+    let app = PaginationApp::new(None).await;
+    let agent = app
+        .engine
+        .create_agent("global runs feed agent")
+        .await
+        .unwrap();
+    let first_thread = app.engine.create_thread(&agent.id, None).await.unwrap();
+    let second_thread = app.engine.create_thread(&agent.id, None).await.unwrap();
+    for index in 0..3 {
+        app.engine
+            .submit_user_message(&first_thread.id, format!("first {index}"))
+            .await
+            .unwrap();
+    }
+    for index in 0..2 {
+        app.engine
+            .submit_user_message(&second_thread.id, format!("second {index}"))
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE runs SET created_at = 800")
+        .execute(&app.engine.test_db())
+        .await
+        .unwrap();
+    let first_runs = app.engine.list_runs(&first_thread.id).await.unwrap();
+    let second_runs = app.engine.list_runs(&second_thread.id).await.unwrap();
+    sqlx::query("UPDATE runs SET status = 'running' WHERE id = ?")
+        .bind(&first_runs[0].id)
+        .execute(&app.engine.test_db())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
+        .bind(&second_runs[0].id)
+        .execute(&app.engine.test_db())
+        .await
+        .unwrap();
+    let mut expected_ids: Vec<String> = first_runs
+        .iter()
+        .chain(second_runs.iter())
+        .map(|run| run.id.clone())
+        .collect();
+    expected_ids.sort();
+    assert_eq!(expected_ids.len(), 5);
+
+    let (status, all) = get_json(&app, "/v2/runs?limit=10", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(ids(&all, "runs"), expected_ids);
+    assert!(all["thread_id"].is_null());
+    assert!(all["status"].is_null());
+    assert_eq!(all["has_more"], false);
+    assert!(all["next_cursor"].is_null());
+
+    let mut collected = Vec::new();
+    let mut sizes = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..8 {
+        let uri = match cursor.as_deref() {
+            Some(value) => format!("/v2/runs?limit=2&cursor={value}"),
+            None => "/v2/runs?limit=2".to_owned(),
+        };
+        let (status, body) = get_json(&app, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        let page_ids = ids(&body, "runs");
+        sizes.push(page_ids.len());
+        collected.extend(page_ids);
+        if !body["has_more"].as_bool().unwrap() {
+            assert!(body["next_cursor"].is_null());
+            break;
+        }
+        cursor = body["next_cursor"].as_str().map(str::to_owned);
+        assert!(cursor.is_some(), "{body}");
+    }
+    assert_eq!(sizes, vec![2, 2, 1]);
+    assert_eq!(collected, expected_ids);
+
+    let (status, pending) = get_json(&app, "/v2/runs?status=pending&limit=10", None).await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert_eq!(pending["status"], "pending");
+    assert!(pending["thread_id"].is_null());
+    assert_eq!(ids(&pending, "runs").len(), 3);
+    let (status, first) = get_json(
+        &app,
+        &format!("/v2/runs?thread_id={}&limit=10", first_thread.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["thread_id"], first_thread.id.as_str());
+    assert_eq!(
+        ids(&first, "runs"),
+        first_runs
+            .iter()
+            .map(|run| run.id.clone())
+            .collect::<Vec<_>>()
+    );
+    let (status, completed) = get_json(
+        &app,
+        &format!("/v2/runs?thread_id={}&status=completed", second_thread.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["thread_id"], second_thread.id.as_str());
+    assert_eq!(ids(&completed, "runs"), vec![second_runs[0].id.clone()]);
+    let (status, mismatched) = get_json(
+        &app,
+        &format!("/v2/runs?thread_id={}&status=running", second_thread.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mismatched}");
+    assert!(ids(&mismatched, "runs").is_empty());
+    assert_eq!(mismatched["has_more"], false);
+    let (status, missing) = get_json(&app, "/v2/runs?thread_id=missing-thread", None).await;
+    assert_eq!(status, StatusCode::OK, "{missing}");
+    assert!(ids(&missing, "runs").is_empty());
+
+    for query in [
+        "thread_id=",
+        "thread_id=%20",
+        "status=",
+        "status=PENDING",
+        "status=bogus",
+        "limit=0",
+        "limit=201",
+        "limit=abc",
+        "cursor=",
+        "cursor=zz",
+        "status=pending&cursor=",
+    ] {
+        let (status, body) = get_json(&app, &format!("/v2/runs?{query}"), None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
         assert_eq!(body["error"]["code"], "invalid_query", "{query}: {body}");
     }

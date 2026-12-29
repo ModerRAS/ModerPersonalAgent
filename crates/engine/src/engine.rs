@@ -932,6 +932,57 @@ impl Engine {
         finish_list_page(rows, limit, RunRow::into_run)
     }
 
+    /// Bounded keyset page of all runs, optionally filtered by thread and/or
+    /// status. Ordered by `(created_at, id)` ascending; `after` is the position
+    /// of the previous page's last item. Unknown status values and empty
+    /// thread filters are rejected, and `limit` must be in
+    /// `1..=MAX_LIST_PAGE_LIMIT`.
+    pub async fn list_runs_global_page(
+        &self,
+        thread_id: Option<&str>,
+        status: Option<&str>,
+        after: Option<&ListCursor>,
+        limit: usize,
+    ) -> Result<ListPage<Run>, EngineError> {
+        validate_list_limit(limit)?;
+        if let Some(status) = status {
+            if !matches!(
+                status,
+                "pending"
+                    | "running"
+                    | "waiting"
+                    | "cancelling"
+                    | "completed"
+                    | "failed"
+                    | "cancelled"
+                    | "unknown"
+            ) {
+                return Err(EngineError::Conflict(
+                    "run status must be pending, running, waiting, cancelling, completed, failed, cancelled or unknown"
+                        .into(),
+                ));
+            }
+        }
+        if thread_id.is_some_and(|value| value.trim().is_empty()) {
+            return Err(EngineError::Conflict(
+                "thread_id filter must not be empty".into(),
+            ));
+        }
+        let fetch = (limit + 1) as i64;
+        let sql = format!(
+            "SELECT {RUN_COLUMNS} FROM runs WHERE (?1 IS NULL OR thread_id = ?1) AND (?2 IS NULL OR status = ?2) AND (?3 IS NULL OR created_at > ?3 OR (created_at = ?3 AND id > ?4)) ORDER BY created_at, id LIMIT ?5"
+        );
+        let rows = sqlx::query_as::<_, RunRow>(&sql)
+            .bind(thread_id)
+            .bind(status)
+            .bind(after.map(|cursor| cursor.at))
+            .bind(after.map(|cursor| cursor.id.as_str()))
+            .bind(fetch)
+            .fetch_all(&self.inner.db)
+            .await?;
+        finish_list_page(rows, limit, RunRow::into_run)
+    }
+
     pub async fn renew_run_lease(
         &self,
         run_id: &str,

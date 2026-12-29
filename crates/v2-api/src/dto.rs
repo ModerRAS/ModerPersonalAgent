@@ -141,6 +141,25 @@ pub struct ListRunsQuery {
     pub cursor: Option<String>,
 }
 
+/// Query for `GET /v2/runs`.
+#[derive(Debug, Deserialize)]
+pub struct ListGlobalRunsQuery {
+    /// Optional exact thread id filter; must not be empty when present.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Optional run status filter in the closed set `pending`, `running`,
+    /// `waiting`, `cancelling`, `completed`, `failed`, `cancelled` or
+    /// `unknown`; any other value is `invalid_query`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Page size as a decimal string (`1..=200`, default 100).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Opaque keyset cursor copied from a previous `next_cursor`.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
 /// Query for `GET /v2/runs/{id}/approvals`.
 #[derive(Debug, Deserialize)]
 pub struct ListApprovalsQuery {
@@ -397,6 +416,17 @@ impl From<Run> for RunDto {
 #[derive(Debug, Serialize)]
 pub struct RunListDto {
     pub thread_id: String,
+    pub runs: Vec<RunDto>,
+    /// True when at least one further run exists after this page.
+    pub has_more: bool,
+    /// Opaque cursor for the next page; `null` when `has_more` is false.
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GlobalRunListDto {
+    pub thread_id: Option<String>,
+    pub status: Option<String>,
     pub runs: Vec<RunDto>,
     /// True when at least one further run exists after this page.
     pub has_more: bool,
