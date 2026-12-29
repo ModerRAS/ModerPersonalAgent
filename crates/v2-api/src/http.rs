@@ -34,10 +34,10 @@ use crate::auth;
 use crate::dto::{
     AgentDto, AgentListDto, ApprovalDto, ApprovalListDto, BudgetOutstandingDto,
     BudgetReservationDto, BudgetReservationListDto, CreateAgentRequest, CreateThreadRequest,
-    DecideApprovalRequest, HealthDto, ListAgentsQuery, ListApprovalsQuery,
-    ListBudgetReservationsQuery, ListMessagesQuery, ListRunsQuery, ListThreadsQuery,
-    MessageListDto, MessageSearchDto, MessageSearchHitDto, ReserveBudgetRequest, RunDto,
-    RunListDto, SearchMessagesQuery, SettleBudgetRequest, SubmitMessageRequest,
+    DecideApprovalRequest, GlobalApprovalListDto, HealthDto, ListAgentsQuery, ListApprovalsQuery,
+    ListBudgetReservationsQuery, ListGlobalApprovalsQuery, ListMessagesQuery, ListRunsQuery,
+    ListThreadsQuery, MessageListDto, MessageSearchDto, MessageSearchHitDto, ReserveBudgetRequest,
+    RunDto, RunListDto, SearchMessagesQuery, SettleBudgetRequest, SubmitMessageRequest,
     SubmitMessageResponse, ThreadDto, ThreadListDto, WorkerToolEffectDto, WorkerToolEffectQuery,
     WorkerToolEffectResponse,
 };
@@ -362,6 +362,7 @@ pub fn router_with_sse_config(service: V2Service, sse: SseConfig) -> Router {
         .route("/runs/:id", get(get_run))
         .route("/runs/:id/cancel", post(cancel_run))
         .route("/runs/:id/approvals", get(list_run_approvals))
+        .route("/approvals", get(list_approvals))
         .route("/approvals/:id", get(get_approval))
         .route("/approvals/:id/decide", post(decide_approval))
         .route("/budgets/outstanding", get(get_budget_outstanding))
@@ -901,6 +902,52 @@ async fn probe_worker_tool_effect(
     Ok(Json(WorkerToolEffectResponse {
         effect_key: effect_key.clone(),
         effect: WorkerToolEffectDto::from(probe),
+    }))
+}
+
+/// `GET /v2/runs/{id}/approvals?limit=...&cursor=...` -> `ApprovalListDto`.
+/// Ordered by `(requested_at, id)` ascending; keyset cursor pagination with
+/// default limit 100 and max 200.
+async fn list_approvals(
+    State(service): State<V2Service>,
+    ApiQuery(query): ApiQuery<ListGlobalApprovalsQuery>,
+) -> Result<Json<GlobalApprovalListDto>, ApiError> {
+    let status = match query.status.as_deref() {
+        Some(value)
+            if matches!(
+                value,
+                "pending" | "approved" | "denied" | "expired" | "cancelled"
+            ) =>
+        {
+            Some(value)
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "invalid_query",
+                "status must be one of pending, approved, denied, expired, cancelled",
+            ));
+        }
+        None => None,
+    };
+    let limit = parse_limit(query.limit.as_deref(), MAX_LIST_PAGE_LIMIT)?;
+    let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
+    let page = service
+        .engine()
+        .list_approvals_page(status, after.as_ref(), limit)
+        .await?;
+    let next_cursor = if page.has_more {
+        page.items
+            .last()
+            .map(|approval| encode_cursor(approval.requested_at, &approval.id))
+    } else {
+        None
+    };
+    let approvals = page.items.into_iter().map(ApprovalDto::from).collect();
+    Ok(Json(GlobalApprovalListDto {
+        status: status.map(str::to_owned),
+        approvals,
+        has_more: page.has_more,
+        next_cursor,
     }))
 }
 

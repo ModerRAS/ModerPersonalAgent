@@ -1507,6 +1507,78 @@ impl Engine {
         finish_list_page(rows, limit, ApprovalRow::into_approval)
     }
 
+    /// Bounded keyset page of all approvals, optionally filtered to one
+    /// status. Ordered by `(requested_at, id)` ascending; `after` is the
+    /// position of the previous page's last item. Unknown status values are
+    /// rejected, and `limit` must be in `1..=MAX_LIST_PAGE_LIMIT`.
+    pub async fn list_approvals_page(
+        &self,
+        status: Option<&str>,
+        after: Option<&ListCursor>,
+        limit: usize,
+    ) -> Result<ListPage<Approval>, EngineError> {
+        validate_list_limit(limit)?;
+        if let Some(status) = status {
+            if !matches!(
+                status,
+                "pending" | "approved" | "denied" | "expired" | "cancelled"
+            ) {
+                return Err(EngineError::Conflict(
+                    "approval status must be pending, approved, denied, expired or cancelled"
+                        .into(),
+                ));
+            }
+        }
+        let fetch = (limit + 1) as i64;
+        let rows = match (status, after) {
+            (Some(status), Some(cursor)) => {
+                let sql = format!(
+                    "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE status = ? AND (requested_at > ? OR (requested_at = ? AND id > ?)) ORDER BY requested_at, id LIMIT ?"
+                );
+                sqlx::query_as::<_, ApprovalRow>(&sql)
+                    .bind(status)
+                    .bind(cursor.at)
+                    .bind(cursor.at)
+                    .bind(&cursor.id)
+                    .bind(fetch)
+                    .fetch_all(&self.inner.db)
+                    .await?
+            }
+            (Some(status), None) => {
+                let sql = format!(
+                    "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE status = ? ORDER BY requested_at, id LIMIT ?"
+                );
+                sqlx::query_as::<_, ApprovalRow>(&sql)
+                    .bind(status)
+                    .bind(fetch)
+                    .fetch_all(&self.inner.db)
+                    .await?
+            }
+            (None, Some(cursor)) => {
+                let sql = format!(
+                    "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE (requested_at > ? OR (requested_at = ? AND id > ?)) ORDER BY requested_at, id LIMIT ?"
+                );
+                sqlx::query_as::<_, ApprovalRow>(&sql)
+                    .bind(cursor.at)
+                    .bind(cursor.at)
+                    .bind(&cursor.id)
+                    .bind(fetch)
+                    .fetch_all(&self.inner.db)
+                    .await?
+            }
+            (None, None) => {
+                let sql = format!(
+                    "SELECT {APPROVAL_COLUMNS} FROM approvals ORDER BY requested_at, id LIMIT ?"
+                );
+                sqlx::query_as::<_, ApprovalRow>(&sql)
+                    .bind(fetch)
+                    .fetch_all(&self.inner.db)
+                    .await?
+            }
+        };
+        finish_list_page(rows, limit, ApprovalRow::into_approval)
+    }
+
     /// Decide a pending approval exactly once. Expiry is checked at the decision
     /// boundary, so an approval whose deadline elapsed can never authorize a new Job.
     pub async fn decide_approval(

@@ -725,3 +725,145 @@ async fn run_and_approval_list_pages_are_bounded_and_stable() {
         );
     }
 }
+
+#[tokio::test]
+async fn global_approval_pages_filter_status_tie_break_and_reject_invalid_bounds() {
+    let (_dir, engine) = open().await;
+    let agent = engine.create_agent("approval feed agent").await.unwrap();
+    let thread = engine.create_thread(&agent.id, None).await.unwrap();
+    engine
+        .submit_user_message(&thread.id, "approval feed run")
+        .await
+        .unwrap();
+    let running = engine
+        .begin_next_run(&thread.id, "driver", 30_000)
+        .await
+        .unwrap()
+        .expect("a pending run exists");
+    for index in 0..6 {
+        let payload = sha256_json(&json!(format!("global-approval-{index}"))).unwrap();
+        engine
+            .request_approval(
+                &running.id,
+                &format!("call-{index}"),
+                "local_shell",
+                Some("worker"),
+                Some("/work"),
+                &payload,
+                "policy-v1",
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE approvals SET requested_at = 800 WHERE run_id = ?")
+        .bind(&running.id)
+        .execute(&engine.test_db())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE approvals SET status = 'denied' WHERE tool_call_id = 'call-4'")
+        .execute(&engine.test_db())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE approvals SET status = 'approved' WHERE tool_call_id = 'call-5'")
+        .execute(&engine.test_db())
+        .await
+        .unwrap();
+    let rows = engine.approvals_for_run(&running.id).await.unwrap();
+    let mut all_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    all_ids.sort();
+    let mut pending_ids: Vec<String> = rows
+        .iter()
+        .filter(|row| row.status.as_str() == "pending")
+        .map(|row| row.id.clone())
+        .collect();
+    pending_ids.sort();
+    let denied_id = rows
+        .iter()
+        .find(|row| row.status.as_str() == "denied")
+        .unwrap()
+        .id
+        .clone();
+    let approved_id = rows
+        .iter()
+        .find(|row| row.status.as_str() == "approved")
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(all_ids.len(), 6);
+    assert_eq!(pending_ids.len(), 4);
+
+    let all = engine.list_approvals_page(None, None, 10).await.unwrap();
+    assert!(!all.has_more);
+    assert_eq!(
+        all.items
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+        all_ids
+    );
+    let denied = engine
+        .list_approvals_page(Some("denied"), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(denied.items.len(), 1);
+    assert_eq!(denied.items[0].id, denied_id);
+    let approved = engine
+        .list_approvals_page(Some("approved"), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(approved.items.len(), 1);
+    assert_eq!(approved.items[0].id, approved_id);
+    for empty_status in ["expired", "cancelled"] {
+        let empty = engine
+            .list_approvals_page(Some(empty_status), None, 10)
+            .await
+            .unwrap();
+        assert!(empty.items.is_empty(), "{empty_status}");
+        assert!(!empty.has_more, "{empty_status}");
+    }
+
+    let mut after: Option<ListCursor> = None;
+    let mut seen = Vec::new();
+    let mut sizes = Vec::new();
+    for _ in 0..8 {
+        let page = engine
+            .list_approvals_page(Some("pending"), after.as_ref(), 2)
+            .await
+            .unwrap();
+        assert!(page.items.len() <= 2);
+        sizes.push(page.items.len());
+        seen.extend(page.items.iter().map(|row| row.id.clone()));
+        if !page.has_more {
+            break;
+        }
+        let last = page.items.last().expect("has_more implies a full page");
+        after = Some(ListCursor {
+            at: last.requested_at,
+            id: last.id.clone(),
+        });
+    }
+    assert_eq!(seen, pending_ids);
+    assert_eq!(sizes, vec![2, 2]);
+
+    for bad in ["", "PENDING", "unknown"] {
+        let error = engine
+            .list_approvals_page(Some(bad), None, 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EngineError::Conflict(_)),
+            "{bad}: {error:?}"
+        );
+    }
+    for bad in [0, MAX_LIST_PAGE_LIMIT + 1] {
+        let error = engine
+            .list_approvals_page(None, None, bad)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EngineError::Conflict(_)),
+            "{bad}: {error:?}"
+        );
+    }
+}

@@ -783,6 +783,8 @@ async fn paginated_routes_still_enforce_authentication() {
         format!("/v2/threads?owner_agent_id={}&limit=1", agent.id),
         format!("/v2/threads/{}/runs?limit=1", run_thread.id),
         format!("/v2/runs/{}/approvals?limit=1", submitted.run_id),
+        "/v2/approvals?limit=1".to_owned(),
+        "/v2/approvals?status=pending&limit=1".to_owned(),
         "/v2/agents?limit=1".to_owned(),
         format!("/v2/agents/{}", agent.id),
     ];
@@ -870,4 +872,132 @@ async fn real_tcp_listener_serves_paginated_messages_with_bearer_auth() {
         .expect("server task did not stop after shutdown signal");
     assert!(joined.is_ok(), "server task panicked: {joined:?}");
     joined.unwrap().expect("server returned an error");
+}
+
+#[tokio::test]
+async fn global_approvals_are_filtered_ordered_and_keyset_paginated() {
+    let app = PaginationApp::new(None).await;
+    let agent = app
+        .engine
+        .create_agent("approval feed agent")
+        .await
+        .unwrap();
+    let thread = app.engine.create_thread(&agent.id, None).await.unwrap();
+    app.engine
+        .submit_user_message(&thread.id, "approval listing")
+        .await
+        .unwrap();
+    let running = app
+        .engine
+        .begin_next_run(&thread.id, "driver", 30_000)
+        .await
+        .unwrap()
+        .expect("a pending run exists");
+    for index in 0..6 {
+        let payload = sha256_json(&json!(format!("http-global-approval-{index}"))).unwrap();
+        app.engine
+            .request_approval(
+                &running.id,
+                &format!("call-{index}"),
+                "local_shell",
+                Some("worker"),
+                Some("/work"),
+                &payload,
+                "policy-v1",
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE approvals SET requested_at = 800 WHERE run_id = ?")
+        .bind(&running.id)
+        .execute(&app.engine.test_db())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE approvals SET status = 'denied' WHERE tool_call_id = 'call-4'")
+        .execute(&app.engine.test_db())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE approvals SET status = 'approved' WHERE tool_call_id = 'call-5'")
+        .execute(&app.engine.test_db())
+        .await
+        .unwrap();
+    let rows = app.engine.approvals_for_run(&running.id).await.unwrap();
+    let mut all_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    all_ids.sort();
+    let mut pending_ids: Vec<String> = rows
+        .iter()
+        .filter(|row| row.status.as_str() == "pending")
+        .map(|row| row.id.clone())
+        .collect();
+    pending_ids.sort();
+    let denied_id = rows
+        .iter()
+        .find(|row| row.status.as_str() == "denied")
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(all_ids.len(), 6);
+    assert_eq!(pending_ids.len(), 4);
+
+    let (status, body) = get_json(&app, "/v2/approvals?limit=3", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["status"].is_null());
+    assert_eq!(ids(&body, "approvals"), all_ids[..3].to_vec());
+    assert_eq!(body["has_more"], true);
+    assert!(body["next_cursor"].is_string());
+
+    let mut cursor: Option<String> = None;
+    let mut collected = Vec::new();
+    let mut pages = Vec::new();
+    for _ in 0..8 {
+        let uri = match &cursor {
+            Some(value) => format!("/v2/approvals?status=pending&limit=2&cursor={value}"),
+            None => "/v2/approvals?status=pending&limit=2".to_owned(),
+        };
+        let (status, body) = get_json(&app, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(body["status"], "pending");
+        let page = ids(&body, "approvals");
+        assert!(!page.is_empty() && page.len() <= 2, "{body}");
+        pages.push(page.len());
+        collected.extend(page);
+        if body["has_more"] == true {
+            cursor = Some(body["next_cursor"].as_str().unwrap().to_owned());
+        } else {
+            assert!(body["next_cursor"].is_null(), "{body}");
+            break;
+        }
+    }
+    assert_eq!(collected, pending_ids);
+    assert_eq!(pages, vec![2, 2]);
+
+    let (status, body) = get_json(&app, "/v2/approvals?status=denied", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "denied");
+    assert_eq!(ids(&body, "approvals"), vec![denied_id]);
+    assert_eq!(body["has_more"], false);
+    assert!(body["next_cursor"].is_null());
+    for empty_status in ["expired", "cancelled"] {
+        let (status, body) =
+            get_json(&app, &format!("/v2/approvals?status={empty_status}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{empty_status}: {body}");
+        assert!(ids(&body, "approvals").is_empty(), "{empty_status}: {body}");
+        assert_eq!(body["status"], empty_status);
+    }
+    for query in [
+        "status=",
+        "status=PENDING",
+        "status=unknown",
+        "limit=0",
+        "limit=201",
+        "limit=abc",
+        "cursor=",
+        "cursor=zz",
+        "status=pending&cursor=",
+    ] {
+        let (status, body) = get_json(&app, &format!("/v2/approvals?{query}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_query", "{query}: {body}");
+    }
 }

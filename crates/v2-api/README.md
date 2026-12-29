@@ -93,6 +93,7 @@ The `200` JSON object is `{"effect_key": ..., "status": "not_enqueued" | "non_te
 | POST | `/v2/budgets/reservations/{id}/release` | — | `200 BudgetReservationDto`; authenticated conditional write on an existing hold. Repeat release is idempotent; settled or unknown id → `409 conflict` / `404 not_found`. Caller must have proven no charge; cannot create or release a settled reservation |
 | POST | `/v2/runs/{id}/cancel` | — | `200 RunDto` (durable cancel + live driver token via the thread actor) |
 | GET | `/v2/runs/{id}/approvals?limit=&cursor=` | optional `limit`, opaque `cursor` | `200 {run_id, approvals, has_more, next_cursor}` ordered by `(requested_at, id)`; see Pagination |
+| GET | `/v2/approvals?status=&limit=&cursor=` | optional status (`pending`/`approved`/`denied`/`expired`/`cancelled`), `limit`, opaque `cursor` | `200 {status, approvals, has_more, next_cursor}` globally ordered by `(requested_at, id)`, unfiltered when `status` omitted; see Pagination |
 | GET | `/v2/approvals/{id}` | — | `200 ApprovalDto` |
 | POST | `/v2/approvals/{id}/decide` | `{approve, decided_by}` | `200 ApprovalDto`; the owning actor auto-resumes the waiting run |
 | GET | `/v2/worker-tool-effects?effect_key=...` | only registered by `V2Service::with_worker_tools`; authenticated read-only `probe_effect` result | `200 {effect_key, status, job_id, state?\|outcome?}`; see Opt-in inspection above |
@@ -113,6 +114,7 @@ fields below are additive.
 | `GET /v2/threads/{id}/messages` | `seq` ascending | `after_seq`, `limit` | `has_more`, `next_after_seq` |
 | `GET /v2/threads/{id}/runs` | `(created_at, id)` ascending | `limit`, `cursor` | `has_more`, `next_cursor` |
 | `GET /v2/runs/{id}/approvals` | `(requested_at, id)` ascending | `limit`, `cursor` | `has_more`, `next_cursor` |
+| `GET /v2/approvals` | `(requested_at, id)` ascending | `status`, `limit`, `cursor` | `has_more`, `next_cursor` |
 
 - `limit` — optional ASCII decimal integer in `1..=200`; default `100`.
   `0`, over `200`, negative/signed, empty or non-numeric values are
@@ -561,12 +563,12 @@ $env:MY_LLM_KEY = '...'
 
 ## Tests
 
-`cargo test --offline -p personal-agent-v2-api` — **89 tests** in the current
+`cargo test --offline -p personal-agent-v2-api` — **90 tests** in the current
 package run: 20 lib unit tests (2 `events` cursor/config + 12 `worker_tools`
 allowlist/approval/error/timeout/extreme-boundary/artifact-delivery/
 deterministic-effect-id pure-mapping tests + 4 DTO contracts for worker-effect, budget outstanding, budget reservation transitions and idempotent reserve request parsing + 2 production-http guards: the storage-boundary source guard and the panic-to-JSON-500 unit test), 34
 real-HTTP/SSE tests in `tests/api.rs`, 18 real-HTTP session-auth tests in
-`tests/auth.rs`, 8 pagination tests in `tests/pagination.rs`, and 9 real Brain
+`tests/auth.rs`, 9 pagination tests in `tests/pagination.rs`, and 9 real Brain
 gRPC / router integration tests in `tests/worker_tools.rs`. The real-HTTP suite includes `/healthz` returning 200 while the in-process maintenance gate is held, then the stable, detail-free 503 `unavailable` response after the Engine SQLite pool is closed. `budget_outstanding_reflects_durable_ledger_states_but_never_changes_them` drives real durable Engine runs and holds on two threads, then verifies bearer protection, zero sums, unresolved holds versus settled charges, partial and idempotent settlement, release of an uncharged hold, and unchanged ledgers after public GETs; it also checks the fail-closed internal error after closing the Engine pool. `budget_reservation_settlement_and_release_are_authenticated_idempotent_and_conflict_safe` seeds two reservations in real durable runs and drives the authenticated POST endpoints: missing/wrong bearer and negative actual usage never mutate, a partial settlement returns the complete explicit DTO and replay is idempotent, conflicting amounts and settled-then-release are `409`, release is idempotent with a null settlement, unknown ids are `404`, the global outstanding snapshot reflects every transition, and a closed Engine maps to the detail-free `500 internal_error`. `budget_reservation_creation_idempotency_auth_replay_and_ledger_contract` drives the authenticated reserve endpoint with a real durable Engine: it verifies missing/invalid keys are rejected before any ledger write, first admission is `201`, identical retries return `200` with the original id and current reserved/settled state without double charging, changed identity is `409`, invalid/negative inputs and cap failures keep the ledger unchanged, and rejected keys remain retryable; the Engine integration suite separately covers same-key replay across a closed and newly opened handle. The limit is intentionally not part of replay identity, and rejected requests create no durable row. `budget_reservation_lookup_is_authenticated_readonly_and_reflects_current_state` seeds reserved holds through the real Engine, checks missing/wrong bearer never disclose the reservation, compares the exact public `BudgetReservationDto` before and after a repeated GET, then observes the same id through settlement and release: state, `settled_micros`, and timestamps match the durable Engine row, unknown ids are `404`, GET never mutates either hold, and a closed pool maps to the detail-free `500 internal_error`. `budget_reservation_list_is_authenticated_paginated_filterable_and_read_only` seeds durable holds across two real active runs and checks missing/wrong bearer rejection, exact DTO pages in `(created_at, id)` order, `has_more`/`next_cursor` and a disjoint second page that ends with no cursor, `run_id` and post-settlement/release `state` filters plus their AND combination, unchanged Engine rows across repeated reads, `400 invalid_query` for empty `run_id` or unsupported state/zero/over-max/non-numeric limit/malformed cursor, `404 not_found` for an unknown run, and detail-free `500 internal_error` after pool close. The list reads existing holds only; resizing, spending policy and automatic charging are not introduced. Settle/release remain conditional operations on existing holds; creating a reservation now has an idempotency contract. `message_search_is_authenticated_owner_scoped_bounded_and_read_only` writes committed durable messages through the real Engine and verifies missing/wrong bearer rejection, exact hit fields/order/snippets, lowercase and Unicode multi-term AND matching, exclusion of hidden thinking/tool-call arguments/JSON from results, owner-only scope, default limit 20 versus explicit limit 100 with `has_more`, `400 invalid_query` for missing/blank filters or invalid limit, `404 not_found` for an unknown owner, unchanged Engine transcripts after repeated searches, and detail-free `500 internal_error` after pool close. Search is a read-only committed-JSONL scan; no search index, memory-object scanning or context compression is introduced. The direct-process test uses the actual Worker runner
 and OS processes for inline success (zero exit), definitive failure (nonzero
 exit), and cancellation only after confirmed process exit; it also checks the
@@ -642,14 +644,16 @@ Worker queue. Only the opted-in strict UTF-8 textual subset is delivered; binary
 `after_seq`/`limit` message pages (multi-page walk, non-contiguous and exact
 boundary cursors, empty/terminal pages, mid-walk append, trailing partial line,
 malformed middle line -> `500 integrity_error`, strict 400 validation), default
-100/max 200 behaviour, keyset thread/run/approval walks with tied timestamps,
+100/max 200 behaviour, keyset agent/thread/run/approval and global approval walks
+with tied timestamps, closed-set status filtering and invalid status/cursor 400s,
 opaque invalid cursors, bearer-token enforcement on all paginated routes, and a
 real ephemeral TCP listener with reqwest. All pre-existing tests are kept green
 unchanged in behaviour. On the engine side, `crates/engine/tests/pagination.rs`
-adds 6 tests (streaming message pages, partial tail, malformed middle, seq gap /
-duplicate id, thread keyset ties, run + approval keyset ties) and
+adds 8 tests (streaming message pages, partial tail, malformed middle, seq gap /
+duplicate id, thread keyset ties, run + approval keyset ties, agent keyset ties,
+and global approval status filtering with keyset ties) and
 `RunDriver::subscribe_stream()` has 5 dedicated tests in
-`crates/engine/tests/runtime_stream.rs`; the engine suite is 118 passed, 1 ignored. Transcript search coverage in `tests/search.rs` and `tests/api.rs` exercises committed-only JSONL reads, Chinese and other Unicode literal matching, multi-term AND across visible text blocks, owner scoping, hidden-field exclusion, bounded snippets, integrity errors, invalid bounds, and keyset cursor pagination across threads and within a thread with replay-safe, no-repeat/no-gap walks and strict 400 rejection for malformed cursors.
+`crates/engine/tests/runtime_stream.rs`; the engine suite is 120 passed, 1 ignored. Transcript search coverage in `tests/search.rs` and `tests/api.rs` exercises committed-only JSONL reads, Chinese and other Unicode literal matching, multi-term AND across visible text blocks, owner scoping, hidden-field exclusion, bounded snippets, integrity errors, invalid bounds, and keyset cursor pagination across threads and within a thread with replay-safe, no-repeat/no-gap walks and strict 400 rejection for malformed cursors.
 
 Original 15 (all still green): health; agent/thread create/list/get; submission
 returns before a gated model completes and transcript updates; second submission

@@ -115,6 +115,21 @@ pub struct SearchMessagesQuery {
     pub cursor: Option<String>,
 }
 
+/// Query for `GET /v2/approvals`.
+#[derive(Debug, Deserialize)]
+pub struct ListGlobalApprovalsQuery {
+    /// Optional approval status filter in the closed set `pending`, `approved`,
+    /// `denied`, `expired` or `cancelled`; any other value is `invalid_query`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Page size as a decimal string (`1..=200`, default 100).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Opaque keyset cursor copied from a previous `next_cursor`.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
 /// Query for `GET /v2/threads/{id}/runs`.
 #[derive(Debug, Deserialize)]
 pub struct ListRunsQuery {
@@ -454,6 +469,16 @@ pub struct ApprovalListDto {
     /// True when at least one further approval exists after this page.
     pub has_more: bool,
     /// Opaque cursor for the next page; `null` when `has_more` is false.
+    pub next_cursor: Option<String>,
+}
+
+/// Global approval discovery result. `status` echoes the applied closed-set
+/// filter (`null` when unfiltered); items are ordered by `(requested_at, id)`.
+#[derive(Debug, Serialize)]
+pub struct GlobalApprovalListDto {
+    pub status: Option<String>,
+    pub approvals: Vec<ApprovalDto>,
+    pub has_more: bool,
     pub next_cursor: Option<String>,
 }
 /// Query for `GET /v2/worker-tool-effects`. The key is passed through exactly
